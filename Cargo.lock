@@ -2961,6 +2961,7 @@ dependencies = [
  "reqwest",
  "ring",
  "roostbot-agent",
+ "roostbot-api-core",
  "roostbot-billing",
  "roostbot-compaction",
  "roostbot-core",
@@ -3003,6 +3004,13 @@ dependencies = [
  "url",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "roostbot-api-core"
+version = "0.1.0"
+dependencies = [
+ "axum",
 ]
 
 [[package]]

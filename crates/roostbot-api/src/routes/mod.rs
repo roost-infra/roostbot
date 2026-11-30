@@ -61,47 +61,17 @@ pub mod workspace_ops;
 pub mod workspace_tool_surface;
 pub mod workspaces;
 
-use axum::http::Method;
-use axum::routing::MethodRouter;
-
 use crate::state::AppState;
 
-/// 一条路由：方法 + 路径 + 构造 `MethodRouter` 的闭包。
+/// API 的路由/模块类型：用 `AppState` 实例化 api-core 的泛型定义。
 ///
-/// 用 `fn` 指针而不是 `MethodRouter` 值，是为了让各模块的表是 `const`，
-/// 也方便同一路径的多个方法在组装时合并。
-pub struct Route {
-    pub method: Method,
-    pub path: &'static str,
-    pub make: fn() -> MethodRouter<AppState>,
-}
+/// 各路由模块仍然 `use crate::routes::{Route, Module, route}`，不需要知道泛型参数。
+pub type Route = roostbot_api_core::Route<AppState>;
+/// 一个模块拥有的路由集合（`AppState` 实例）。
+pub type Module = roostbot_api_core::Module<AppState>;
 
 /// 构造一条路由（`const` 上下文可用）。
-pub const fn route(
-    method: Method,
-    path: &'static str,
-    make: fn() -> MethodRouter<AppState>,
-) -> Route {
-    Route { method, path, make }
-}
-
-/// 一个模块拥有的路由集合。
-#[derive(Clone, Copy)]
-pub struct Module {
-    routes: &'static [Route],
-}
-
-impl Module {
-    #[must_use]
-    pub const fn new(routes: &'static [Route]) -> Self {
-        Self { routes }
-    }
-
-    #[must_use]
-    pub const fn routes(self) -> &'static [Route] {
-        self.routes
-    }
-}
+pub use roostbot_api_core::route;
 
 /// 全部模块，**顺序即路由顺序**（`--dump-routes` 逐字节依赖它）。
 ///

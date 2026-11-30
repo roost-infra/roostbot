@@ -39,6 +39,7 @@ function forbid(pkg, forbidden, why) {
 forbid('roostbot-agent', ['roostbot-api', 'roostbot-market', 'roostbot-market-stream', 'roostbot-tools', 'roostbot-sandbox', 'roostbot-identity', 'roostbot-billing', 'roostbot-models', 'roostbot-finance-tools'], 'harness 内核不能依赖平台/领域/执行面');
 forbid('roostbot-protocol', ['roostbot-api', 'roostbot-market', 'roostbot-market-stream', 'roostbot-tools', 'roostbot-sandbox', 'roostbot-identity', 'roostbot-billing', 'roostbot-models', 'roostbot-finance-tools'], '协议层不能依赖平台/领域/执行面');
 forbid('roostbot-core', ['roostbot-api', 'roostbot-market', 'roostbot-market-stream', 'roostbot-tools', 'roostbot-sandbox', 'roostbot-identity', 'roostbot-billing', 'roostbot-models', 'roostbot-finance-tools'], 'core 不能依赖平台/领域/执行面');
+forbid('roostbot-api-core', ['roostbot-api'], 'api-core 不能反向依赖 API');
 forbid('roostbot-tools', ['roostbot-api', 'roostbot-market', 'roostbot-market-stream', 'roostbot-sandbox', 'roostbot-identity', 'roostbot-billing', 'roostbot-models', 'roostbot-finance-tools'], '工具运行时不能依赖 HTTP 面/平台/行情适配');
 
 // 金融路由只能归 packs/finance；routes/ 里出现即说明有人把边界挪回去了。

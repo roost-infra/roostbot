@@ -1,0 +1,14 @@
+[package]
+name = "roostbot-api-core"
+description = "HTTP 路由抽象：Route/Module，与具体 AppState 解耦。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true }

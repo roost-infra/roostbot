@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 roostbot-core = { workspace = true }
+roostbot-api-core = { workspace = true }
 roostbot-identity = { workspace = true }
 roostbot-billing = { workspace = true }
 roostbot-models = { workspace = true }

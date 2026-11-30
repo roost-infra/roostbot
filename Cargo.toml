@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/roostbot-core",
+    "crates/roostbot-api-core",
     "crates/roostbot-identity",
     "crates/roostbot-billing",
     "crates/roostbot-models",
@@ -46,6 +47,7 @@ repository = "https://github.com/roost-infra/roostbot"
 
 [workspace.dependencies]
 roostbot-core = { path = "crates/roostbot-core" }
+roostbot-api-core = { path = "crates/roostbot-api-core" }
 roostbot-identity = { path = "crates/roostbot-identity" }
 roostbot-billing = { path = "crates/roostbot-billing" }
 roostbot-models = { path = "crates/roostbot-models" }
