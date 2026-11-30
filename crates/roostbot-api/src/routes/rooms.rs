@@ -1036,6 +1036,11 @@ pub async fn stream_room(
         let mut guard = guard;
         let mut rx = live;
         for frame in replay {
+            // PR #308 review（issue #306）：房间 SSE 有意不转发子代理卡片帧（见
+            // `is_subagent_frame`）。回放段与实时段必须用同一套过滤。
+            if is_subagent_frame(&frame) {
+                continue;
+            }
             let terminal = is_terminal(&frame);
             yield Ok::<_, Infallible>(sse_event(&frame));
             if terminal {
@@ -1046,6 +1051,9 @@ pub async fn stream_room(
         loop {
             match rx.recv().await {
                 Ok(frame) => {
+                    if is_subagent_frame(&frame) {
+                        continue;
+                    }
                     let terminal = is_terminal(&frame);
                     yield Ok::<_, Infallible>(sse_event(&frame));
                     if terminal {
@@ -1086,6 +1094,23 @@ pub async fn stream_room(
 
 fn is_terminal(frame: &roostbot_protocol::Frame) -> bool {
     matches!(frame.notification, Notification::TurnCompleted { .. })
+}
+
+/// 房间 SSE 有意**不**转发子代理卡片帧（PR #308 review（issue #306））。
+///
+/// `subagent_*` 携带子代理的工具参数/结果、正文与推理；子线程历史是 owner-only
+/// （`owned_child`），而房间 SSE 的受众是**所有房间成员**。转发会扩大读取面，
+/// 所以房间流在回放段与实时段都过滤掉它们；父 run 自己的帧照常发。
+fn is_subagent_frame(frame: &roostbot_protocol::Frame) -> bool {
+    matches!(
+        frame.notification,
+        Notification::SubAgentStarted { .. }
+            | Notification::SubAgentToolCall { .. }
+            | Notification::SubAgentToolResult { .. }
+            | Notification::SubAgentMessage { .. }
+            | Notification::SubAgentStatus { .. }
+            | Notification::SubAgentDone { .. }
+    )
 }
 
 fn sse_event(frame: &roostbot_protocol::Frame) -> SseEvent {

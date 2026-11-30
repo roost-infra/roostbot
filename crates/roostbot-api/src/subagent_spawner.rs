@@ -46,7 +46,7 @@ use roostbot_agent::subagent::{
 };
 use roostbot_core::{CheckpointWrite, RunId, SubAgentCheckpoint, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
-use roostbot_protocol::{Notification, Thread, TurnStatus};
+use roostbot_protocol::{Frame, Notification, Thread, TurnStatus};
 use roostbot_store::{
     InboxKind, NewInboxItem, NewSubAgent, SubAgentRecord, SubAgentStatus, SubAgentStoreError,
     ThreadEvent,
@@ -70,6 +70,13 @@ pub const DEFAULT_MAX_DEPTH: u32 = 2;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// 完成通知的后台等待上限（引擎卡死时的兜底；正常回合远小于它）。
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+/// 收口时给**展示转发任务**的宽限（PR #308 review（issue #306））。
+///
+/// 内容帧正常随子 run 的 `turn_completed` 帧瞬间发完；这里只等一个很小的上限，
+/// 超时直接取消转发，登记终态 / 唤醒父回合因此永远不会被展示路径拖住。取 2s
+/// 而不是无界等待：卡住的唯一已知原因是转发订阅 `Lagged` 丢帧，丢帧后内容展示
+/// 本来就不完整，及时收工比继续等更有用。
+const RELAY_GRACE: Duration = Duration::from_secs(2);
 
 /// 两条硬上限（可配）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -556,9 +563,15 @@ impl RealSubAgentSpawner {
     /// 后台等终态 → 登记终态 + 通知父线程。`send` / `resume` 起的回合也走这里。
     ///
     /// `card` 只在 `spawn` 时给出：它决定是否发 `subagent_started`（issue #306）。
-    /// 转发（[`Self::forward_child_frames`]）与等终态用 `tokio::join!` 并发：
-    /// **所有子帧都在终态 status/done 之前发出**，而两条路径互不阻塞。转发拿不到
-    /// 订阅就直接返回，不影响下面的落库与通知。
+    ///
+    /// ## 展示路径与登记路径解耦（PR #308 review（issue #306））
+    ///
+    /// 起跑帧（started / running）在这里**同步**发；内容转发（工具 / 正文）是
+    /// 独立 `tokio::spawn` 任务。登记终态与唤醒父回合**绝不**无界等待转发：
+    /// 转发只是卡片展示，若它因 `Lagged` 丢掉终态帧而卡在 `recv()`，旧实现的
+    /// `join!` 会让子代理一直停在 `running`（直到 6h 兜底超时），而子回合其实
+    /// 早已结束。现在只给转发一个很小的有界宽限（[`RELAY_GRACE`]），超时直接
+    /// 取消，再发终态帧、写登记、唤醒父回合。
     fn watch(
         &self,
         handle: SubAgentHandle,
@@ -574,19 +587,21 @@ impl RealSubAgentSpawner {
                     turn_id: handle.parent_turn_id,
                 })
                 .await;
-            let (_, outcome) = tokio::join!(
-                tokio::time::timeout(
-                    NOTIFY_TIMEOUT,
-                    spawner.forward_child_frames(parent_run, &handle, run_id, card.as_ref()),
-                ),
-                spawner.wait_for_turn(handle.thread_id, run_id, turn_id, Some(NOTIFY_TIMEOUT)),
-            );
-            let outcome = outcome.unwrap_or_else(|err| WaitOutcome::Failed {
-                error: err.to_string(),
-            });
+            // 起跑帧同步发（内部先订阅子 run），内容转发交给独立任务。
+            let mut relay = spawner.start_relay(parent_run, &handle, run_id, card.as_ref());
+            let outcome = spawner
+                .wait_for_turn(handle.thread_id, run_id, turn_id, Some(NOTIFY_TIMEOUT))
+                .await
+                .unwrap_or_else(|err| WaitOutcome::Failed {
+                    error: err.to_string(),
+                });
             let status = Self::finish_status(&outcome);
             if status == SubAgentStatus::Running {
                 // 兜底超时（引擎卡死）：不写终态，让调用方还能再 wait。
+                // 转发任务也一并收掉：它只服务本次展示，不该在后台挂 6h。
+                if let Some(relay) = relay.take() {
+                    relay.abort();
+                }
                 return;
             }
             let text = Self::outcome_text(&outcome);
@@ -599,17 +614,21 @@ impl RealSubAgentSpawner {
             spawner
                 .write_watermark(&handle, turn_id, status, text.as_deref())
                 .await;
-            if let Err(err) = spawner
-                .state
-                .stores
-                .subagent
-                .finish(&handle.id, status, text.as_deref())
-                .await
+            // 有界宽限：内容帧通常随 `turn_completed` 帧瞬间发完，这里只给一个
+            // 很小的上限，保证终态帧排在子内容帧之后，又不让展示路径拖住登记。
+            // 超时则取消转发并等它真正退出，迟到的内容帧不能再出现在终态之后。
+            if let Some(mut relay) = relay
+                && tokio::time::timeout(RELAY_GRACE, &mut relay).await.is_err()
             {
-                tracing::warn!(name = %handle.id, error = %err, "写子代理终态失败");
+                relay.abort();
+                // 等任务真的退出：`abort` 只在下一个 await 点生效，不等的话
+                // 可能还有一帧内容落在终态帧之后。
+                let _ = relay.await;
+                tracing::debug!(name = %handle.id, "子代理内容转发未在宽限内结束，已取消");
             }
-            // issue #306：终态帧在唤醒父回合**之前**发——前端先把卡片收口，
-            // 再看到父回合为 `wait_agent` 续跑的帧。
+            // issue #306/#308 review：终态帧必须在 `finish()` **之前**发——
+            // 否则 `send` / `resume` 可能在 finish 之后立刻起新 run，而旧回合的
+            // 终态帧后到，会把新卡片覆盖回旧状态。
             spawner
                 .emit_terminal_frames(
                     &handle,
@@ -620,6 +639,15 @@ impl RealSubAgentSpawner {
                     text.as_deref(),
                 )
                 .await;
+            if let Err(err) = spawner
+                .state
+                .stores
+                .subagent
+                .finish(&handle.id, status, text.as_deref())
+                .await
+            {
+                tracing::warn!(name = %handle.id, error = %err, "写子代理终态失败");
+            }
             // issue #81：等这个子 run 的父回合已经 park，把等待置 ready 并尽力
             // 立刻唤醒（跨进程 / 父进程已死的情况由 worker 的 run_waker 兜底）。
             let wait_outcome = match status {
@@ -660,29 +688,25 @@ impl RealSubAgentSpawner {
         format!("task:{}", handle.id)
     }
 
-    /// 订阅子 run 的 RunHub，把子帧映射成父 run 上的 `subagent_*` 通知（issue #306）。
+    /// 订阅子 run、同步发**起跑帧**，再把**内容**转发交给独立任务（issue #306）。
     ///
-    /// **附加路径**：父 run 不存在、父 / 子 hub 已退役、订阅不可用时只记一条
-    /// debug 日志就返回——子代理的执行、等待、落库与这条路径无关（刷新走子线程
-    /// 历史）。起跑帧（`subagent_started` / `subagent_status{running}`）在订阅
-    /// **之后**发，保证 started 先于任何转发的子帧。
-    ///
-    /// 用 `join!` 而不是另起任务：转发与等待终态并发，但转发返回后 `watch` 才
-    /// 发终态帧，顺序因此是确定的（started → 子帧 → status/done）。
-    async fn forward_child_frames(
+    /// 先订阅、再发 `subagent_started` / `subagent_status{running}`，保证 started
+    /// 先于任何转发的内容帧。返回 `None` 表示这条展示路径不可用（没有父 run /
+    /// 父子 hub 已退役 / 订阅不到），调用方不必等任何东西。
+    fn start_relay(
         &self,
         parent_run: Option<RunId>,
         handle: &SubAgentHandle,
         run_id: RunId,
         card: Option<&SubAgentCard>,
-    ) {
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let Some(parent_run) = parent_run else {
             tracing::debug!(
                 name = %handle.id,
                 parent = %handle.parent_thread_id,
                 "父线程没有可用的 run，跳过子代理实时帧转发"
             );
-            return;
+            return None;
         };
         let Some(subscription) = self.state.runs.subscribe(run_id, None) else {
             tracing::debug!(
@@ -690,7 +714,7 @@ impl RealSubAgentSpawner {
                 %run_id,
                 "子代理 run 不在帧总线上，跳过实时帧转发（刷新走子线程历史）"
             );
-            return;
+            return None;
         };
         let agent = Self::agent_label(handle);
         // started 只在 spawn 的回合出现；先发它，再发 running。
@@ -706,7 +730,7 @@ impl RealSubAgentSpawner {
             };
             if self.state.runs.emit_live(parent_run, started).is_none() {
                 tracing::debug!(%parent_run, "父 run 已离开帧总线，跳过子代理实时帧转发");
-                return;
+                return None;
             }
         }
         let running = Notification::SubAgentStatus {
@@ -717,14 +741,39 @@ impl RealSubAgentSpawner {
         };
         if self.state.runs.emit_live(parent_run, running).is_none() {
             tracing::debug!(%parent_run, "父 run 已离开帧总线，跳过子代理实时帧转发");
-            return;
+            return None;
         }
 
-        // 先补订阅前的回放（子回合可能在 `watch` 订阅之前就已经开始出帧），
-        // 再转实时。终态帧不转发：`watch` 在落库后统一发 status + done。
+        let spawner = self.clone();
+        let name = handle.id.clone();
         let mut live = subscription.live;
-        for frame in subscription.replay {
-            if !self.forward_frame(parent_run, &agent, &frame.notification) {
+        let replay = subscription.replay;
+        Some(tokio::spawn(async move {
+            spawner
+                .relay_child_frames(parent_run, &agent, &name, replay, &mut live)
+                .await;
+        }))
+    }
+
+    /// 内容转发任务：把子 run 的上下文帧投影到父 run（issue #306）。
+    ///
+    /// 只发内容（工具 / 正文），不发起跑帧（[`Self::start_relay`] 已同步发过），
+    /// 也不发终态帧（`watch` 在登记前统一发）。因此本任务**从不**触碰登记表或
+    /// 唤醒父回合：展示路径变慢/失败不能影响子代理收口（PR #308 review（issue #306））。
+    ///
+    /// `Lagged` 直接收工：丢帧说明父卡片已经跟不上，继续等只会白占订阅；终态与
+    /// 刷新恢复不依赖这里。
+    async fn relay_child_frames(
+        &self,
+        parent_run: RunId,
+        agent: &str,
+        name: &str,
+        replay: Vec<Frame>,
+        live: &mut tokio::sync::broadcast::Receiver<Frame>,
+    ) {
+        // 先补订阅前的回放（子回合可能在 `watch` 订阅之前就已经开始出帧），再转实时。
+        for frame in replay {
+            if !self.forward_frame(parent_run, agent, &frame.notification) {
                 return;
             }
             if is_child_terminal(&frame.notification) {
@@ -734,7 +783,7 @@ impl RealSubAgentSpawner {
         loop {
             match live.recv().await {
                 Ok(frame) => {
-                    if !self.forward_frame(parent_run, &agent, &frame.notification) {
+                    if !self.forward_frame(parent_run, agent, &frame.notification) {
                         return;
                     }
                     if is_child_terminal(&frame.notification) {
@@ -742,8 +791,14 @@ impl RealSubAgentSpawner {
                     }
                 }
                 // 慢订阅者：丢掉的是**父卡片**的中间帧，子代理本身不受影响。
+                // 不再重试：继续等只会让这个展示任务一直挂着（终态由 `watch` 发）。
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(name = %handle.id, skipped, "子代理帧订阅落后，已跳过若干帧");
+                    tracing::warn!(
+                        %name,
+                        skipped,
+                        "子代理帧订阅落后，停止内容转发（终态与刷新恢复不依赖它）"
+                    );
+                    return;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
@@ -778,9 +833,13 @@ impl RealSubAgentSpawner {
             return;
         };
         let agent = Self::agent_label(handle);
+        // 先算好 status word 与 usage，再一次发两帧（PR #308 review（issue #306））：
+        // 终态帧在任何登记表写入之前就位，`send` / `resume` 不会在"旧回合终态帧
+        // 还没发、登记已经变成终态"的窗口里起新 run。
         let status_word = self
             .child_status_word(handle.thread_id, turn_id, status)
             .await;
+        let usage = self.child_usage(run_id, turn_id);
         let status_frame = Notification::SubAgentStatus {
             agent: agent.clone(),
             parent_run_id: parent_run,
@@ -801,7 +860,7 @@ impl RealSubAgentSpawner {
             parent_run_id: parent_run,
             status: status.as_str().to_owned(),
             summary: summary.unwrap_or_default().to_owned(),
-            usage: self.child_usage(run_id, turn_id),
+            usage,
         };
         self.state.runs.emit_live(parent_run, done);
     }
@@ -2133,6 +2192,17 @@ mod tests {
         poll_until(|| {
             let state = &state;
             async move { (done_frame_count(&replay_of(state, parent_run)) >= 1).then_some(()) }
+        })
+        .await;
+        // PR #308 review（issue #306）：终态帧先于 `finish()` 发，所以"看到 done"时登记可能
+        // 仍是 running；`send` 要求登记已终态，先等它落库。
+        poll_until(|| {
+            let state = &state;
+            let name = handle.id.clone();
+            async move {
+                let record = state.stores.subagent.get(&name).await.ok()??;
+                record.status.is_terminal().then_some(())
+            }
         })
         .await;
 

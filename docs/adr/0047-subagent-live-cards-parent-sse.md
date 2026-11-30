@@ -56,3 +56,10 @@ issue #306：`spawn_agent` 成功后父回合只发 `tool_call` / `tool_result` 
   `context_window` 帧，因此 token 在终态出现，不是逐步上涨。
 - `interrupted` 按既有 `normalizeWireStatus` 归入 `error`（与 dsalpa 任务线一致）。
 - 子代理批次默认并发 3（ADR 0006/0022），每个多一个订阅端，成本可忽略。
+- **房间 SSE 有意不含 `subagent_*`**：`GET /api/v1/rooms/{id}/stream` 把房间线程
+  这一 run 的帧广播给所有房间成员，而子线程历史是 owner-only（`owned_child`）。
+  `subagent_*` 携带子代理的工具参数/结果、正文与推理，转发进房间会扩大读取面，
+  所以房间流在回放段与实时段都过滤掉这些帧（父 run 自己的帧照常发）。受众可见性
+  取更窄的一侧：房间成员看不到子代理的内部内容，要看就走 owner 的子线程历史。
+- **展示转发与登记解耦**：转发任务是独立 task，登记终态/唤醒父回合最多只给它
+  一个很小的有界宽限（2s）；转发丢帧或卡住不影响子代理收口（PR #308 review（issue #306））。

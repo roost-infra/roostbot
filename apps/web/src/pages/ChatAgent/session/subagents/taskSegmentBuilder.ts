@@ -5,7 +5,7 @@
  * turn did — the two used to carry copy-pasted branches that drifted silently.
  */
 import type { SubagentTaskRecord, SubagentTaskSegment } from '@/types/chat';
-import { isToolResultFailure } from './subagentStatus';
+import { isToolResultFailure, isTerminalStatus, normalizeWireStatus } from './subagentStatus';
 import { normalizeAction } from '../../hooks/utils/eventUtils';
 import { WORKFLOW_TASK_TYPE, DEFAULT_SUBAGENT_TYPE } from './workflowRunState';
 import { bareTaskId, isTaskAgentId } from '../../utils/agentId';
@@ -167,7 +167,19 @@ export function applyTaskSegment(
   if (derived.stacks || !exists) {
     contentSegments.push({ ...derived.segment });
   }
-  subagentTasks[toolCallId] = derived.stacks
-    ? { ...derived.record }
-    : { ...(subagentTasks[toolCallId] || {}), ...derived.record };
+  if (derived.stacks) {
+    // A resume is a new card of its own; nothing to merge.
+    subagentTasks[toolCallId] = { ...derived.record };
+    return;
+  }
+  const existing = subagentTasks[toolCallId];
+  const merged: SubagentTaskRecord = { ...(existing || {}), ...derived.record };
+  // Terminal is monotonic: a launch card that already settled (a live
+  // `subagent_done`, a refused launch, a refresh list stamp) must not be
+  // painted back to `running` by a re-derived spawn — the same tool call is
+  // re-applied as its args fill in, by a reconnect replay, and by a later
+  // history replay in the same message.
+  const settledStatus = normalizeWireStatus(existing?.status);
+  if (settledStatus && isTerminalStatus(settledStatus)) merged.status = settledStatus;
+  subagentTasks[toolCallId] = merged;
 }

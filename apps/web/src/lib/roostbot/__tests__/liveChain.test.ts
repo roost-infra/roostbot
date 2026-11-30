@@ -213,6 +213,28 @@ describe('live chain: forwarded subagent frames (issue #306)', () => {
     usage: { input_tokens: 10, output_tokens: 5 },
   });
 
+  /** A parent-lane tool call (spawn_agent / resume_agent / send_message …). */
+  const toolCall = (seq: number, name: string, args: Record<string, unknown>, id = `call-${name}`) => frame(
+    seq,
+    'item_started',
+    { item: item('tool_call', { call_id: id, name, args }, { id: `tc-${name}`, status: 'started' }) },
+  );
+  const MESSAGE_PREFIX = `subagent-${AGENT}-assistant`;
+  const cardPatches = (rt: ReturnType<typeof setup>['rt']) => (
+    (rt.updateSubagentCard as unknown as { mock: { calls: [string, Record<string, unknown>][] } }).mock.calls
+      .filter(([taskId]) => taskId === AGENT)
+      .map(([, patch]) => patch)
+  );
+  /** The task's transcript as the latest card write that carried one. */
+  const cardMessages = (rt: ReturnType<typeof setup>['rt']) => {
+    const patches = cardPatches(rt);
+    for (let i = patches.length - 1; i >= 0; i -= 1) {
+      const messages = patches[i].messages as { id: string; content?: string }[] | undefined;
+      if (Array.isArray(messages)) return messages;
+    }
+    return [];
+  };
+
   it('creates the task card on subagent_started, before any terminal frame', () => {
     const { feed, rt } = setup();
     feed([spawnCall(), started()]);
@@ -266,6 +288,50 @@ describe('live chain: forwarded subagent frames (issue #306)', () => {
     expect(patches.map((patch) => patch.status)).toEqual(['running', 'error', 'error']);
     expect(patches[1].error).toBe('模型超时');
     expect(patches.slice(1).some((patch) => patch.isActive === true)).toBe(false);
+  });
+
+  it('opens a new assistant message for a resumed run after a settle', () => {
+    const { feed, rt } = setup();
+    // Run 0: one piece of prose, then the task settles.
+    feed([
+      spawnCall(), spawnReply(), started(),
+      frame(24, 'subagent_message', { agent: AGENT, item_id: 'm0', kind: 'agent_message', phase: 'delta', delta: '第一段' }),
+      done(),
+    ]);
+    expect(rt.terminalTaskOutcomesRef.current.get(SHORT)).toBe('completed');
+    expect(cardMessages(rt).map((m) => m.id)).toEqual([`${MESSAGE_PREFIX}-0`]);
+
+    // The model resumes it. The forwarded lane has no user_message boundary, so
+    // the resume tool call is what retracts the settle and opens run 1.
+    feed([toolCall(30, 'resume_agent', { target: SHORT }, 'call-resume')]);
+    expect(rt.terminalTaskOutcomesRef.current.get(SHORT)).toBeUndefined();
+
+    feed([
+      frame(31, 'subagent_status', { agent: AGENT, status: 'running' }),
+      frame(32, 'subagent_message', { agent: AGENT, item_id: 'm1', kind: 'agent_message', phase: 'delta', delta: '第二段' }),
+    ]);
+
+    const messages = cardMessages(rt);
+    expect(messages.map((m) => m.id)).toEqual([`${MESSAGE_PREFIX}-0`, `${MESSAGE_PREFIX}-1`]);
+    // The previous run's message is untouched; the new prose opened its own.
+    expect(messages[0].content).toBe('第一段');
+    expect(messages[1].content).toBe('第二段');
+  });
+
+  it('does not open a new message for a task that is still running', () => {
+    const { feed, rt } = setup();
+    feed([
+      spawnCall(), started(),
+      frame(25, 'subagent_message', { agent: AGENT, item_id: 'm0', kind: 'agent_message', phase: 'delta', delta: '第一段' }),
+      // Not settled: `send_message` only queues text into the running task (the
+      // backend's send on a finished task is what opens a new run).
+      toolCall(26, 'send_message', { agent_id: SHORT }, 'call-send'),
+      frame(27, 'subagent_message', { agent: AGENT, item_id: 'm0', kind: 'agent_message', phase: 'delta', delta: '第二段' }),
+    ]);
+
+    const messages = cardMessages(rt);
+    expect(messages.map((m) => m.id)).toEqual([`${MESSAGE_PREFIX}-0`]);
+    expect(messages[0].content).toBe('第一段第二段');
   });
 
   it('advances the reconnect cursor with a forwarded frame, but not with a mux task frame', () => {

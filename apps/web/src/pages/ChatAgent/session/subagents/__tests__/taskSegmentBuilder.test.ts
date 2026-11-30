@@ -273,6 +273,40 @@ describe('applyTaskSegment', () => {
     expect(segments).toHaveLength(1);
     expect(tasks['tc-3'].type).toBe(WORKFLOW_TASK_TYPE);
   });
+
+  it('keeps a settled inline card settled when the same spawn is re-derived', () => {
+    // The same tool call is re-derived as its args fill in, and again by a
+    // reconnect replay or a later history replay in this message. A terminal
+    // status already on the record is authoritative; the merge must not paint
+    // the row back to running.
+    const derived = deriveTaskSegment(
+      { name: 'spawn_agent', args: { message: '查 AAPL 估值' } },
+      'tc-9',
+      0,
+    )!;
+    const segments: Segment[] = [];
+    const tasks: TaskMap = {};
+    applyTaskSegment(derived, 'tc-9', segments, tasks);
+
+    // A refused launch settles the card with no run behind it.
+    tasks['tc-9'] = applyLaunchReply(tasks['tc-9'], {
+      content: 'Refused: the user has turned subagents off for this thread.',
+      status: 'error',
+    });
+    applyTaskSegment(derived, 'tc-9', segments, tasks);
+    expect(tasks['tc-9']).toMatchObject({ status: 'error', launchFailed: true });
+    expect(segments).toHaveLength(1);
+
+    // The wire's `failed` spelling is normalized, never merged raw.
+    tasks['tc-9'] = { ...tasks['tc-9'], status: 'failed' };
+    applyTaskSegment(derived, 'tc-9', segments, tasks);
+    expect(tasks['tc-9'].status).toBe('error');
+
+    // And a completed stamp survives the same re-derivation.
+    tasks['tc-9'] = { ...tasks['tc-9'], status: 'completed' };
+    applyTaskSegment(derived, 'tc-9', segments, tasks);
+    expect(tasks['tc-9'].status).toBe('completed');
+  });
 });
 
 describe('applyLaunchReply', () => {

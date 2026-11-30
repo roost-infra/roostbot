@@ -8,7 +8,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import type { AssistantMessage, ChatMessage } from '@/types/chat';
-import type { ThreadSubagentRecord } from '../../../utils/api';
+import type { ThreadSubagentRecord, ThreadSubagentsResponse } from '../../../utils/api';
 import type { SubagentTerminalStatus } from '../subagentStatus';
 
 vi.mock('../../../utils/api', () => ({
@@ -166,6 +166,53 @@ describe('rebuildSubagentCardsFromList', () => {
     });
 
     expect((messages[0] as AssistantMessage).subagentTasks?.['call-1'].status).toBe('completed');
+  });
+
+  it('skips a row whose settle was retracted while the snapshot was in flight', async () => {
+    // The read went out while the task was settled; a resume landed meanwhile and
+    // retracted that outcome (the tool-call handler deletes it before bumping the
+    // run). The response still says "completed" — applying it would re-record the
+    // old terminal and settle the card over the run that just began.
+    const updateSubagentCard = vi.fn();
+    const setMessages = vi.fn();
+    const toolCalls = new Map([['call-1', 'task:sa-1a2b3c4d']]);
+    const terminalOutcomes = new Map<string, SubagentTerminalStatus>([['sa-1a2b3c4d', 'completed']]);
+
+    let resolveLoad!: (value: ThreadSubagentsResponse) => void;
+    const pending = rebuildSubagentCardsFromList({
+      threadId: 'parent-thread',
+      updateSubagentCard,
+      terminalOutcomes,
+      setMessages,
+      toolCalls,
+      load: () => new Promise<ThreadSubagentsResponse>((resolve) => { resolveLoad = resolve; }),
+    });
+
+    terminalOutcomes.delete('sa-1a2b3c4d');
+    resolveLoad({ subagents: [record({ task_id: 'sa-1a2b3c4d', status: 'completed' })] });
+
+    expect(await pending).toBe(0);
+    expect(updateSubagentCard).not.toHaveBeenCalled();
+    expect(setMessages).not.toHaveBeenCalled();
+    expect(terminalOutcomes.has('sa-1a2b3c4d')).toBe(false);
+  });
+
+  it('still applies a terminal row whose settle stands', async () => {
+    const updateSubagentCard = vi.fn();
+    const terminalOutcomes = new Map<string, SubagentTerminalStatus>([['sa-1a2b3c4d', 'completed']]);
+
+    const applied = await rebuildSubagentCardsFromList({
+      threadId: 'parent-thread',
+      updateSubagentCard,
+      terminalOutcomes,
+      load: async () => ({ subagents: [record({ task_id: 'sa-1a2b3c4d', status: 'completed' })] }),
+    });
+
+    expect(applied).toBe(1);
+    expect(updateSubagentCard).toHaveBeenCalledWith('task:sa-1a2b3c4d', expect.objectContaining({
+      status: 'completed', isActive: false,
+    }));
+    expect(terminalOutcomes.get('sa-1a2b3c4d')).toBe('completed');
   });
 
   it('keeps the transcript load alive when the registry read fails', async () => {

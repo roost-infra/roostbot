@@ -128,6 +128,12 @@ export async function rebuildSubagentCardsFromList({
   // A load already overtaken by a thread switch must not even issue the read.
   if (isCancelled?.()) return 0;
 
+  // What this view had settled when the read went out. The response describes
+  // the world at the server's read time, which can predate a resume this page
+  // processed while the read was in flight; that resume retracted the task's
+  // outcome here, so the stale row must not put it back.
+  const settledAtLoadStart = terminalOutcomes ? new Set(terminalOutcomes.keys()) : null;
+
   let response: ThreadSubagentsResponse;
   try {
     response = await load(threadId);
@@ -142,6 +148,13 @@ export async function rebuildSubagentCardsFromList({
     const entry = subagentCardFromRecord(record);
     if (!entry) continue;
     const shortId = entry.agentId.slice('task:'.length);
+    // Settled when the read went out, unsettled now: a resume started the
+    // task's next run meanwhile. This snapshot is older than that boundary, so
+    // writing it would re-record the old terminal (blocking the new run's
+    // liveness frame) and settle the card over the run that just began.
+    const retractedDuringLoad =
+      settledAtLoadStart?.has(shortId) === true && terminalOutcomes?.has(shortId) !== true;
+    if (retractedDuringLoad) continue;
     const status = entry.patch.status;
     if (typeof status === 'string' && isTerminalStatus(status)) {
       terminalOutcomes?.set(shortId, status);

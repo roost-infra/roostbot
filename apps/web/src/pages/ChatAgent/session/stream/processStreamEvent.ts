@@ -1124,17 +1124,22 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
           if ((tc.name === 'task' || tc.name === 'Task') && tc.id && !tc.args?.task_id) {
             pendingTaskToolCallIds.push(tc.id);
           }
-          // issue #306: `resume_agent` starts a new run of an existing task, and
-          // the backend forwards that run as `subagent_status{running}` without a
-          // `subagent_started` (the card is already there). A terminal outcome
-          // this view recorded — live, or seeded by the refresh list — would keep
-          // the card settled, so the resume is what un-settles it. The card itself
-          // is reactivated by the run's own liveness frame, not here: a resume the
-          // server refuses opens no run and must leave it as it was.
-          if (tc.name === 'resume_agent' && tc.id) {
-            const raw = String(tc.args?.target ?? '').trim();
+          // issue #306: `resume_agent` / `send_message` on a task this view saw
+          // settle start that task's next run. The forwarded lane carries only
+          // `subagent_status{running}` for it — no `user_message` boundary — so
+          // the task lane would append the new run's chunks to the previous run's
+          // assistant message. Retract the terminal outcome and bump the task's
+          // run index here, where the tool call that opens the run is read: the
+          // next chunk opens a NEW assistant message, same-run chunks reuse it.
+          // A call on a task that never settled changes nothing (no boundary).
+          if (tc.id && (tc.name === 'resume_agent' || tc.name === 'send_message')) {
+            const raw = String(tc.args?.agent_id ?? tc.args?.target ?? '').trim();
             const target = taskIdFromAgentId(raw) ?? bareTaskId(raw);
-            if (target) rt.terminalTaskOutcomesRef?.current?.delete(target);
+            const outcomes = rt.terminalTaskOutcomesRef?.current;
+            if (target && outcomes?.has(target)) {
+              outcomes.delete(target);
+              getOrCreateTaskRefs(refs, `task:${target}`).runIndex += 1;
+            }
           }
           const refresh = REFRESH_ON_RESULT.get(tc.name);
           if (refresh && tc.id) pendingRefreshCalls.set(tc.id, refresh);
