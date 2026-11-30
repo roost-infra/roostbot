@@ -157,9 +157,6 @@ pub struct SendBody {
     pub reading: Option<String>,
 }
 
-/// 一次 send 最多点名多少条评论（前端 `MAX_COMMENTS_PER_SEND`）。
-const MAX_COMMENT_IDS_PER_SEND: usize = 50;
-
 /// 解析 `artifact_comment_ids` + `reading`（issue #239）。
 ///
 /// 空数组 / 只有 `reading` = 没有点名评论（旧客户端逐字不受影响）；给了非空
@@ -187,12 +184,6 @@ fn parse_named_comments(
             "allowed": ["chat", "file"],
         }))
     })?;
-    if raw_ids.len() > MAX_COMMENT_IDS_PER_SEND {
-        return Err(ApiError::bad_request_with(json!({
-            "code": "comments_too_many",
-            "limit": MAX_COMMENT_IDS_PER_SEND,
-        })));
-    }
     let mut seen = std::collections::HashSet::new();
     let mut ids = Vec::with_capacity(raw_ids.len());
     for raw in &raw_ids {
@@ -208,6 +199,12 @@ fn parse_named_comments(
     }
     if ids.is_empty() {
         return Ok(None);
+    }
+    if ids.len() > crate::message_comments::MAX_COMMENTS_PER_SEND {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "comments_too_many",
+            "limit": crate::message_comments::MAX_COMMENTS_PER_SEND,
+        })));
     }
     Ok(Some(crate::inbox::NamedComments { ids, reading }))
 }
