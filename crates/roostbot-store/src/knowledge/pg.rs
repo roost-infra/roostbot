@@ -2,10 +2,13 @@
 
 use async_trait::async_trait;
 use roostbot_core::WorkspaceId;
-use roostbot_db::{KnowledgeLinkRow, KnowledgeNoteRow, KnowledgeRepo, NewKnowledgeNoteRow};
+use roostbot_db::{
+    KnowledgeLinkRow, KnowledgeNoteRow, KnowledgeRepo, KnowledgeVersionRow, NewKnowledgeNoteRow,
+    NewKnowledgeVersionRow,
+};
 use sqlx::PgPool;
 
-use super::{KnowledgeLink, KnowledgeNote, KnowledgeStore};
+use super::{KnowledgeLink, KnowledgeNote, KnowledgeStore, KnowledgeVersion};
 use crate::StoreError;
 
 #[derive(Debug, Clone)]
@@ -52,6 +55,17 @@ fn link_row(link: KnowledgeLink) -> KnowledgeLinkRow {
         from_path: link.from_path,
         to_path: link.to_path,
         kind: link.kind,
+    }
+}
+
+fn version(row: KnowledgeVersionRow) -> KnowledgeVersion {
+    KnowledgeVersion {
+        path: row.path,
+        content_hash: row.content_hash,
+        body: row.body,
+        frontmatter: row.frontmatter,
+        created_at: row.created_at,
+        actor: row.actor,
     }
 }
 
@@ -130,6 +144,58 @@ impl KnowledgeStore for PgKnowledgeStore {
         KnowledgeRepo::backlinks(&self.pool, workspace_id.as_uuid(), path)
             .await
             .map(|rows| rows.into_iter().map(link).collect())
+            .map_err(|err| unavailable(&err))
+    }
+
+    async fn record_version(
+        &self,
+        workspace_id: WorkspaceId,
+        version: KnowledgeVersion,
+    ) -> Result<(), StoreError> {
+        let row = NewKnowledgeVersionRow {
+            path: &version.path,
+            content_hash: &version.content_hash,
+            body: &version.body,
+            frontmatter: &version.frontmatter,
+            created_at: version.created_at,
+            actor: version.actor.as_deref(),
+        };
+        KnowledgeRepo::insert_version(&self.pool, workspace_id.as_uuid(), &row)
+            .await
+            .map_err(|err| unavailable(&err))
+    }
+
+    async fn list_versions(
+        &self,
+        workspace_id: WorkspaceId,
+        path: &str,
+    ) -> Result<Vec<KnowledgeVersion>, StoreError> {
+        KnowledgeRepo::list_versions(&self.pool, workspace_id.as_uuid(), path)
+            .await
+            .map(|rows| rows.into_iter().map(version).collect())
+            .map_err(|err| unavailable(&err))
+    }
+
+    async fn version(
+        &self,
+        workspace_id: WorkspaceId,
+        path: &str,
+        content_hash: &str,
+    ) -> Result<Option<KnowledgeVersion>, StoreError> {
+        KnowledgeRepo::version(&self.pool, workspace_id.as_uuid(), path, content_hash)
+            .await
+            .map(|row| row.map(version))
+            .map_err(|err| unavailable(&err))
+    }
+
+    async fn copy_versions(
+        &self,
+        workspace_id: WorkspaceId,
+        from: &str,
+        to: &str,
+    ) -> Result<(), StoreError> {
+        KnowledgeRepo::copy_versions(&self.pool, workspace_id.as_uuid(), from, to)
+            .await
             .map_err(|err| unavailable(&err))
     }
 }

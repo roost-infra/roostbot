@@ -62,6 +62,37 @@ export interface VaultNoteDetail {
   total_lines?: number;
 }
 
+/** One saved version in `GET /knowledge/versions`. */
+export interface VaultVersionSummary {
+  path: string;
+  /** sha256 of the whole note; also the version's address. */
+  content_hash: string;
+  title: string;
+  type?: string | null;
+  size_bytes?: number;
+  created_at: string;
+  actor?: string | null;
+}
+
+export interface VaultVersionList {
+  path: string;
+  versions: VaultVersionSummary[];
+  total?: number;
+}
+
+/** One version's full markdown (`GET /knowledge/versions/{hash}`). */
+export interface VaultVersionDetail {
+  path: string;
+  content_hash: string;
+  title: string;
+  type?: string | null;
+  /** The whole note, frontmatter block and all — what a restore writes back. */
+  content: string;
+  text?: string;
+  created_at: string;
+  actor?: string | null;
+}
+
 export interface VaultSearchHit {
   path: string;
   snippet: string;
@@ -102,6 +133,67 @@ export async function searchVault(q: string, limit = 30, signal?: AbortSignal): 
     signal,
   });
   return data;
+}
+
+/** `GET /knowledge/versions?path=` — the note's saved history, newest first. */
+export async function readVaultVersions(path: string): Promise<VaultVersionList> {
+  const { data } = await api.get<Record<string, unknown>>('/api/v1/knowledge/versions', {
+    params: { path },
+  });
+  const rows = Array.isArray(data.versions) ? data.versions : Array.isArray(data.items) ? data.items : [];
+  return {
+    path: typeof data.path === 'string' ? data.path : path,
+    versions: rows.filter(
+      (row): row is VaultVersionSummary =>
+        !!row && typeof row === 'object' && typeof (row as VaultVersionSummary).content_hash === 'string',
+    ),
+    total: typeof data.total === 'number' ? data.total : undefined,
+  };
+}
+
+/** `GET /knowledge/versions/{hash}?path=` — read one version before restoring it. */
+export async function readVaultVersion(path: string, hash: string): Promise<VaultVersionDetail> {
+  const { data } = await api.get<Record<string, unknown>>(
+    `/api/v1/knowledge/versions/${encodeURIComponent(hash)}`,
+    { params: { path } },
+  );
+  const content =
+    typeof data.content === 'string'
+      ? data.content
+      : typeof data.text === 'string'
+        ? data.text
+        : '';
+  return {
+    path: typeof data.path === 'string' ? data.path : path,
+    content_hash: typeof data.content_hash === 'string' ? data.content_hash : hash,
+    title: typeof data.title === 'string' ? data.title : path,
+    type: typeof data.type === 'string' ? data.type : null,
+    content,
+    text: content,
+    created_at: typeof data.created_at === 'string' ? data.created_at : '',
+    actor: typeof data.actor === 'string' ? data.actor : null,
+  };
+}
+
+/** `POST /knowledge/notes/restore` — write a saved version back to the file. */
+export async function restoreVaultVersion(path: string, hash: string): Promise<VaultNoteDetail> {
+  const { data } = await api.post<VaultNoteDetail>('/api/v1/knowledge/notes/restore', {
+    path,
+    content_hash: hash,
+  });
+  return data;
+}
+
+/**
+ * `GET /knowledge/export` — the whole vault as a tar archive.
+ *
+ * Authenticated like every other knowledge call, so it goes through the API
+ * client (a plain `<a href>` cannot send the Bearer token) and the caller
+ * turns the Blob into a download.
+ */
+export async function exportVault(): Promise<Blob> {
+  const { data } = await api.get('/api/v1/knowledge/export', { responseType: 'blob' });
+  return data as Blob;
 }
 
 /**

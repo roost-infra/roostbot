@@ -5,18 +5,23 @@
 //! `GET /workspaces/home` 那间工作区上（幂等，见 `ensure_home_workspace`）。
 //!
 //! 形态：工作区根目录下的 `knowledge/` 目录，note 就是一篇文章（通常 `.md`）。
-//! 没有新表：文件是真相，和批次 1 的文件接口共用 `LocalFs` 的路径校验。
-//! 写 note 走 `PUT /workspaces/{id}/files/write`（路径 `knowledge/...`），这里只读。
+//! **文件是真相**：和批次 1 的文件接口共用 `LocalFs` 的路径校验。
+//!
+//! - P1 起这里也负责写入 / 改名 / 删除，并同步 `knowledge_notes` 派生索引；
+//! - P3 增加基于该索引的（中文）全文搜索、`knowledge_note_versions` 版本历史 /
+//!   恢复，以及整库 tar / 单篇 markdown 导出。
 
 use std::collections::{BTreeSet, HashMap};
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::Method;
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use chrono::{DateTime, SecondsFormat, Utc};
 use roostbot_core::WorkspaceId;
-use roostbot_store::{KnowledgeLink, KnowledgeNote};
+use roostbot_store::{KnowledgeLink, KnowledgeNote, KnowledgeVersion};
 use roostbot_tools::{EntryKind, FileSystem};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,6 +58,18 @@ pub const ROUTES: &[Route] = &[
         get(backlinks)
     }),
     route(Method::GET, "/api/v1/knowledge/graph", || get(graph)),
+    // P3：版本历史 / 恢复 / 导出。`versions` 用 query 传 path，避开
+    // `notes/{*path}` 对 wildcard 必须在最后一段的限制（ADR 0051）。
+    route(Method::GET, "/api/v1/knowledge/versions", || {
+        get(list_versions)
+    }),
+    route(Method::GET, "/api/v1/knowledge/versions/{hash}", || {
+        get(version_content)
+    }),
+    route(Method::POST, "/api/v1/knowledge/notes/restore", || {
+        post(restore_note)
+    }),
+    route(Method::GET, "/api/v1/knowledge/export", || get(export)),
     // 显式对账：索引可删可重建（启动任务也可调同一实现，见 ADR 0051）。
     route(Method::POST, "/api/v1/knowledge/reconcile", || {
         post(reconcile)
@@ -155,6 +172,26 @@ pub struct RelatedQuery {
     pub sector: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+}
+
+/// `GET /versions?path=` / `GET /versions/{hash}?path=` 共用。
+#[derive(Debug, Deserialize)]
+pub struct VersionsQuery {
+    pub path: String,
+}
+
+/// `POST /notes/restore`（body `{path, content_hash}`）。
+#[derive(Debug, Deserialize)]
+pub struct RestoreNoteBody {
+    pub path: String,
+    pub content_hash: String,
+}
+
+/// `GET /export?path=`：不传 path 导出整个 vault（tar）。
+#[derive(Debug, Deserialize, Default)]
+pub struct ExportQuery {
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// 列表 `limit` 的上限：防呆，不是配额。
@@ -469,10 +506,40 @@ fn snippet_for(line: &str) -> String {
     chars.into_iter().collect()
 }
 
-/// `GET /api/v1/knowledge/search?q=&limit=`
+/// 在一篇索引笔记里找关键词：title / body / tags / symbols / sectors。
 ///
-/// v1 是**子串扫描**（文件 + 关键词足够，不做 embedding，见 `docs/design/memory.md` §4）。
-/// 扫描顺序稳定（按路径排序），同一篇 note 只回第一条命中。
+/// 返回一条能让调用方看到上下文的 snippet（正文命中的那一行优先）。
+fn search_snippet(note: &KnowledgeNote, needle: &str) -> Option<String> {
+    if note.title.to_lowercase().contains(needle) {
+        return Some(snippet_for(&note.title));
+    }
+    if let Some(line) = note
+        .body
+        .lines()
+        .find(|line| line.to_lowercase().contains(needle))
+    {
+        return Some(snippet_for(line));
+    }
+    for value in note
+        .tags
+        .iter()
+        .chain(note.symbols.iter())
+        .chain(note.sectors.iter())
+    {
+        if value.to_lowercase().contains(needle) {
+            return Some(snippet_for(value));
+        }
+    }
+    None
+}
+
+/// `GET /api/v1/knowledge/search?q=&limit=&symbol=&sector=`
+///
+/// P3 起从 `knowledge_notes` 派生索引检索：正文 / title / tags / symbols / sectors
+/// 都参与大小写不敏感的子串匹配（中文直接按 Unicode 子串，不需要分词）。索引为空
+/// 时先按文件重建一次，因此经由文件接口写入、还没走 reconcile 的 note 也能搜到。
+///
+/// 结构化过滤（`symbol` / `sector`）与关键词是 AND 关系，保持 P1 契约。
 pub async fn search(
     State(state): State<AppState>,
     principal: Principal,
@@ -491,78 +558,38 @@ pub async fn search(
 
     let workspace = ensure_home_workspace(&state, &principal).await?;
     let fs = workspace_backend(&state, &workspace)?;
-
-    let listing = match fs.list_dir(KNOWLEDGE_DIR, MAX_DEPTH).await {
-        Ok(listing) => listing,
-        Err(roostbot_agent::tool::ToolError::NotFound(_)) => roostbot_tools::ListDirResult {
-            entries: Vec::new(),
-            truncated: false,
-        },
-        Err(err) => return Err(map_file_error(err)),
-    };
+    ensure_index(&state, workspace.id, &fs).await?;
 
     let mut items = Vec::new();
     let mut scanned = 0usize;
-    let mut truncated = listing.truncated;
-    for entry in listing
-        .entries
-        .iter()
-        .filter(|entry| entry.kind == EntryKind::File)
-        // 只搜文本 note，避免把图片/二进制当文本读。
-        .filter(|entry| is_markdown(&entry.path))
-    {
+    let mut truncated = false;
+    for note in state.stores.knowledge.list_notes(workspace.id).await? {
         if items.len() >= limit || scanned >= MAX_SEARCH_FILES {
             truncated = true;
             break;
         }
         scanned += 1;
-        let path = &entry.path;
-        let Ok(result) = fs.read_file(&knowledge_path(path), 1, None).await else {
-            continue;
-        };
-        // 结构化过滤是**额外**条件：命中关键词、且 frontmatter 的 symbols/sectors
-        // 同时包含过滤值，才算一条结果。没有过滤时不解析 frontmatter（保持旧成本）。
-        let mut item = None;
-        let filtered = symbol_filter.is_some() || sector_filter.is_some();
-        let frontmatter = filtered
-            .then(|| knowledge_frontmatter::parse(&result.content))
-            .and_then(|parsed| parsed.map().cloned());
-        if filtered {
-            let Some(map) = frontmatter.as_ref() else {
-                continue;
-            };
-            if let Some(symbol) = &symbol_filter
-                && !knowledge_frontmatter::strings(map, "symbols")
-                    .iter()
-                    .any(|value| value == symbol)
-            {
-                continue;
-            }
-            if let Some(sector) = &sector_filter
-                && !knowledge_frontmatter::strings(map, "sectors")
-                    .iter()
-                    .any(|value| value == sector)
-            {
-                continue;
-            }
-        }
-        if let Some(line) = result
-            .content
-            .lines()
-            .find(|line| line.to_lowercase().contains(&needle))
+        if let Some(symbol) = &symbol_filter
+            && !note.symbols.iter().any(|value| value == symbol)
         {
-            let mut hit = json!({
-                "path": path,
-                "snippet": snippet_for(line),
-            });
-            if let Some(map) = frontmatter.as_ref() {
-                hit["symbols"] = json!(knowledge_frontmatter::strings(map, "symbols"));
-                hit["sectors"] = json!(knowledge_frontmatter::strings(map, "sectors"));
-            }
-            item = Some(hit);
+            continue;
         }
-        if let Some(item) = item {
-            items.push(item);
+        if let Some(sector) = &sector_filter
+            && !note.sectors.iter().any(|value| value == sector)
+        {
+            continue;
+        }
+        if let Some(snippet) = search_snippet(&note, &needle) {
+            items.push(json!({
+                "path": note.path,
+                "title": note.title,
+                "type": note.note_type,
+                "snippet": snippet,
+                "symbols": note.symbols,
+                "sectors": note.sectors,
+                "tags": note.tags,
+                "updated": note.updated_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+            }));
         }
     }
 
@@ -858,6 +885,41 @@ fn content_hash(content: &str) -> String {
     out
 }
 
+/// 一篇完整正文 → 历史版本。`body` 存整篇（含 frontmatter），恢复时原样写回。
+fn knowledge_version(path: &str, content: &str, actor: Option<&str>) -> KnowledgeVersion {
+    KnowledgeVersion {
+        path: path.to_owned(),
+        content_hash: content_hash(content),
+        body: content.to_owned(),
+        frontmatter: knowledge_frontmatter::parse(content).to_json(),
+        created_at: Utc::now(),
+        actor: actor.map(str::to_owned),
+    }
+}
+
+/// 记一个版本。**失败只记日志**：文件已经写成功，版本历史是附加能力，
+/// 不能因为它失败把一次成功的保存报成失败。
+async fn record_version(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    path: &str,
+    content: &str,
+    actor: Option<&str>,
+) -> bool {
+    match state
+        .stores
+        .knowledge
+        .record_version(workspace_id, knowledge_version(path, content, actor))
+        .await
+    {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(path, error = %err, "知识库版本记录失败：文件已写入，历史缺少一版");
+            false
+        }
+    }
+}
+
 /// 文件 mtime；读不到就退回当前时间（索引只需要一个可排序的时间）。
 async fn file_updated_at(root: &std::path::Path, workspace_rel: &str) -> DateTime<Utc> {
     tokio::fs::metadata(root.join(workspace_rel))
@@ -1133,6 +1195,14 @@ pub async fn put_note(
     let updated_at = Utc::now();
     let indexed =
         sync_single_note(&state, workspace.id, &fs, &rel, &body.content, updated_at).await;
+    let versioned = record_version(
+        &state,
+        workspace.id,
+        &rel,
+        &body.content,
+        Some(&principal.user_id),
+    )
+    .await;
     let title = validated
         .title
         .unwrap_or_else(|| note_title(&body.content, &rel));
@@ -1149,6 +1219,7 @@ pub async fn put_note(
         "tags": validated.tags,
         "updated": updated_at.to_rfc3339_opts(SecondsFormat::Millis, true),
         "indexed": indexed,
+        "versioned": versioned,
     })))
 }
 
@@ -1162,6 +1233,12 @@ pub async fn delete_note(
     let fs = workspace_backend(&state, &workspace)?;
 
     let rel = note_relative(&path)?;
+    // 删除前留一版完整正文：历史不随文件删除而消失（迁移 0094 没有外键）。
+    let previous = if is_markdown(&rel) {
+        read_note_content_full(&fs, &rel).await.ok()
+    } else {
+        None
+    };
     fs.remove(&knowledge_path(&rel))
         .await
         .map_err(map_file_error)?;
@@ -1172,11 +1249,25 @@ pub async fn delete_note(
             false
         }
     };
+    let versioned = match previous {
+        Some(content) => {
+            record_version(
+                &state,
+                workspace.id,
+                &rel,
+                &content,
+                Some(&principal.user_id),
+            )
+            .await
+        }
+        None => false,
+    };
     Ok(Json(json!({
         "root": KNOWLEDGE_DIR,
         "path": rel,
         "deleted": true,
         "indexed": indexed,
+        "versioned": versioned,
     })))
 }
 
@@ -1355,6 +1446,24 @@ pub async fn rename_note(
     let plan = plan_rename(&fs, &from, &to).await?;
     let updated_links = apply_rename(&fs, &from, &plan).await?;
 
+    // 历史跟笔记走：旧路径已有的版本复制到新路径，再把本次内容记一版。
+    if let Err(err) = state
+        .stores
+        .knowledge
+        .copy_versions(workspace.id, &from, &to)
+        .await
+    {
+        tracing::warn!(from = %from, to = %to, error = %err, "知识库历史复制失败：文件已改名");
+    }
+    let versioned = record_version(
+        &state,
+        workspace.id,
+        &to,
+        &plan.content,
+        Some(&principal.user_id),
+    )
+    .await;
+
     // 改名会改动多篇文件，直接全量重建索引（幂等，且不会残留旧路径的边）。
     let (notes, links) = scan_index(&fs).await?;
     let indexed = match state
@@ -1376,7 +1485,330 @@ pub async fn rename_note(
         "to": to,
         "updated_links": updated_links,
         "indexed": indexed,
+        "versioned": versioned,
     })))
+}
+
+/// `GET /api/v1/knowledge/versions?path=`：一篇笔记的历史版本（不返回正文）。
+pub async fn list_versions(
+    State(state): State<AppState>,
+    principal: Principal,
+    Query(query): Query<VersionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let rel = note_relative(&query.path)?;
+    let versions = state
+        .stores
+        .knowledge
+        .list_versions(workspace.id, &rel)
+        .await?;
+    let items: Vec<Value> = versions
+        .iter()
+        .map(|version| {
+            let map = version.frontmatter.as_object();
+            let text = |key: &str| {
+                map.and_then(|map| map.get(key))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            json!({
+                "path": version.path,
+                "content_hash": version.content_hash,
+                "title": text("title").unwrap_or_else(|| note_title(&version.body, &rel)),
+                "type": text("type").unwrap_or_else(|| "note".to_owned()),
+                "size_bytes": version.body.len(),
+                "created_at": version.created_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+                "actor": version.actor,
+            })
+        })
+        .collect();
+    let total = items.len();
+    Ok(Json(json!({
+        "root": KNOWLEDGE_DIR,
+        "path": rel,
+        "items": items.clone(),
+        // 与 notes/hits 同样保留双键：前端可读 `versions`。
+        "versions": items,
+        "total": total,
+    })))
+}
+
+/// `GET /api/v1/knowledge/versions/{hash}?path=`：取一版的完整正文。
+pub async fn version_content(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(hash): AxumPath<String>,
+    Query(query): Query<VersionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let rel = note_relative(&query.path)?;
+    let version = state
+        .stores
+        .knowledge
+        .version(workspace.id, &rel, hash.trim())
+        .await?
+        .ok_or_else(|| ApiError::NotFound("历史版本不存在".to_owned()))?;
+    let map = version.frontmatter.as_object();
+    let text = |key: &str| {
+        map.and_then(|map| map.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    Ok(Json(json!({
+        "root": KNOWLEDGE_DIR,
+        "path": version.path,
+        "content_hash": version.content_hash,
+        "title": text("title").unwrap_or_else(|| note_title(&version.body, &rel)),
+        "type": text("type").unwrap_or_else(|| "note".to_owned()),
+        "content": version.body,
+        "text": version.body,
+        "created_at": version.created_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "actor": version.actor,
+    })))
+}
+
+/// `POST /api/v1/knowledge/notes/restore`（body `{path, content_hash}`）：
+/// 把历史版本原样写回文件并同步索引。
+///
+/// 不再校验 frontmatter：这一版写出时已经准入过，恢复旧内容不应因为规则升级被卡住。
+pub async fn restore_note(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<RestoreNoteBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let fs = workspace_backend(&state, &workspace)?;
+    let rel = note_write_relative(&body.path)?;
+    let version = state
+        .stores
+        .knowledge
+        .version(workspace.id, &rel, body.content_hash.trim())
+        .await?
+        .ok_or_else(|| ApiError::NotFound("历史版本不存在".to_owned()))?;
+
+    fs.write_file(&knowledge_path(&rel), &version.body, true)
+        .await
+        .map_err(map_file_error)?;
+
+    let updated_at = Utc::now();
+    let indexed =
+        sync_single_note(&state, workspace.id, &fs, &rel, &version.body, updated_at).await;
+    let versioned = record_version(
+        &state,
+        workspace.id,
+        &rel,
+        &version.body,
+        Some(&principal.user_id),
+    )
+    .await;
+    let meta = note_from_content(&rel, &version.body, updated_at);
+
+    Ok(Json(json!({
+        "root": KNOWLEDGE_DIR,
+        "path": rel,
+        "restored_from": version.content_hash,
+        "title": meta.title,
+        "type": meta.note_type,
+        "symbols": meta.symbols,
+        "sectors": meta.sectors,
+        "tags": meta.tags,
+        "updated": updated_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "indexed": indexed,
+        "versioned": versioned,
+    })))
+}
+
+/// `GET /api/v1/knowledge/export[?path=]`：
+/// - 带 `path`：下载单篇文件（markdown 用 `text/markdown; charset=utf-8`）；
+/// - 不带：把整个 `knowledge/` 打成 tar（`application/x-tar`）。
+///
+/// 导出只读文件，不碰索引；二进制附件按原字节进 tar。
+pub async fn export(
+    State(state): State<AppState>,
+    principal: Principal,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let fs = workspace_backend(&state, &workspace)?;
+
+    if let Some(raw) = query
+        .path
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let rel = note_relative(raw)?;
+        let target = fs.root().join(knowledge_path(&rel));
+        let bytes = tokio::fs::read(&target).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ApiError::NotFound("笔记不存在".to_owned())
+            } else {
+                ApiError::Internal("读取笔记失败".to_owned())
+            }
+        })?;
+        let filename = rel.rsplit('/').next().unwrap_or("note.md");
+        let content_type = if is_markdown(&rel) {
+            "text/markdown; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        };
+        return Ok(attachment_response(bytes, filename, content_type));
+    }
+
+    let listing = match fs.list_dir(KNOWLEDGE_DIR, MAX_DEPTH).await {
+        Ok(listing) => listing,
+        Err(roostbot_agent::tool::ToolError::NotFound(_)) => roostbot_tools::ListDirResult {
+            entries: Vec::new(),
+            truncated: false,
+        },
+        Err(err) => return Err(map_file_error(err)),
+    };
+
+    let mut archive = Vec::new();
+    let mut files = 0usize;
+    for entry in listing
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::File)
+    {
+        let target = fs.root().join(knowledge_path(&entry.path));
+        let Ok(metadata) = tokio::fs::metadata(&target).await else {
+            continue;
+        };
+        let Ok(bytes) = tokio::fs::read(&target).await else {
+            continue;
+        };
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_secs());
+        append_tar_entry(
+            &mut archive,
+            &format!("{KNOWLEDGE_DIR}/{}", entry.path),
+            &bytes,
+            mtime,
+        );
+        files += 1;
+    }
+    // 两个 512 字节的零块是 tar 的结束标记。
+    archive.extend_from_slice(&[0u8; 1024]);
+
+    let length = archive.len();
+    let mut response = Response::new(Body::from(archive));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-tar"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"knowledge.tar\""),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&length.to_string())
+            .map_err(|_| ApiError::Internal("Content-Length 头非法".to_owned()))?,
+    );
+    headers.insert(
+        HeaderName::from_static("x-knowledge-export-files"),
+        HeaderValue::from_str(&files.to_string())
+            .map_err(|_| ApiError::Internal("导出文件数头非法".to_owned()))?,
+    );
+    Ok(response)
+}
+
+fn attachment_response(bytes: Vec<u8>, filename: &str, content_type: &'static str) -> Response {
+    let length = bytes.len();
+    let safe: String = filename
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ' | '~') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = if safe.trim().is_empty() {
+        "note.md"
+    } else {
+        &safe
+    };
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    response
+}
+
+/// 往 ustar 归档里追加一个文件（512 字节头 + 数据 + 512 对齐）。
+///
+/// 手写 ustar 而不是引入 tar/zip 依赖：归档只是导出功能的一层封装，
+/// 头字段固定、无需压缩（AGENTS.md：不引入新依赖）。
+fn append_tar_entry(out: &mut Vec<u8>, name: &str, data: &[u8], mtime: u64) {
+    let mut header = [0u8; 512];
+    let (prefix, name) = split_tar_name(name);
+    header[..name.len()].copy_from_slice(name);
+    header[345..345 + prefix.len()].copy_from_slice(prefix);
+    write_tar_octal(&mut header[100..108], 0o644);
+    write_tar_octal(&mut header[108..116], 0);
+    write_tar_octal(&mut header[116..124], 0);
+    write_tar_octal(&mut header[124..136], data.len() as u64);
+    write_tar_octal(&mut header[136..148], mtime);
+    // 校验和字段先填空格，算完再写成 `6 位八进制 + NUL + 空格`。
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let checksum: u64 = header.iter().map(|byte| u64::from(*byte)).sum();
+    let checksum_text = format!("{checksum:06o}");
+    header[148..154].copy_from_slice(checksum_text.as_bytes());
+    header[154] = 0;
+    header[155] = b' ';
+
+    out.extend_from_slice(&header);
+    out.extend_from_slice(data);
+    let padding = (512 - data.len() % 512) % 512;
+    out.resize(out.len() + padding, 0);
+}
+
+/// tar 的 name 限 100 字节；更长时拆到 prefix（≤155 字节）字段。
+fn split_tar_name(name: &str) -> (&[u8], &[u8]) {
+    let bytes = name.as_bytes();
+    if bytes.len() <= 100 {
+        return (&[], bytes);
+    }
+    let mut split = None;
+    for index in (0..bytes.len().min(156)).rev() {
+        if bytes[index] == b'/' && bytes.len() - index - 1 <= 100 {
+            split = Some(index);
+            break;
+        }
+    }
+    match split {
+        Some(index) => (&bytes[..index], &bytes[index + 1..]),
+        // 极长且没有可拆的 `/`：截断到 100 字节（文件名仍能看出前缀）。
+        None => (&[], &bytes[..100]),
+    }
+}
+
+fn write_tar_octal(field: &mut [u8], value: u64) {
+    let width = field.len() - 1;
+    let text = format!("{value:0width$o}");
+    let text = if text.len() > width {
+        &text[text.len() - width..]
+    } else {
+        &text
+    };
+    field[..text.len()].copy_from_slice(text.as_bytes());
+    field[text.len()..].fill(0);
 }
 
 /// `GET /api/v1/knowledge/backlinks?path=`：谁指向这篇 note。

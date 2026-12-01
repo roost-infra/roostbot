@@ -12,7 +12,14 @@ import i18n, { initI18n } from '@/i18n';
 import enUS from '@/locales/en-US.json';
 import zhCN from '@/locales/zh-CN.json';
 import { renderWithProviders } from '@/test/utils';
-import type { VaultBacklinks, VaultGraph, VaultListing, VaultNoteDetail } from '../utils/api';
+import type {
+  VaultBacklinks,
+  VaultGraph,
+  VaultListing,
+  VaultNoteDetail,
+  VaultVersionDetail,
+  VaultVersionList,
+} from '../utils/api';
 
 const api = vi.hoisted(() => ({
   listVaultNotes: vi.fn<() => Promise<VaultListing>>(),
@@ -23,6 +30,10 @@ const api = vi.hoisted(() => ({
   deleteVaultNote: vi.fn<(path: string) => Promise<void>>(),
   renameVaultNote: vi.fn<(path: string, next: string) => Promise<VaultNoteDetail>>(),
   readVaultGraph: vi.fn<() => Promise<VaultGraph>>(),
+  readVaultVersions: vi.fn<(path: string) => Promise<VaultVersionList>>(),
+  readVaultVersion: vi.fn<(path: string, hash: string) => Promise<VaultVersionDetail>>(),
+  restoreVaultVersion: vi.fn<(path: string, hash: string) => Promise<VaultNoteDetail>>(),
+  exportVault: vi.fn<() => Promise<Blob>>(),
 }));
 
 vi.mock('../utils/api', async (importOriginal) => {
@@ -37,6 +48,10 @@ vi.mock('../utils/api', async (importOriginal) => {
     deleteVaultNote: api.deleteVaultNote,
     renameVaultNote: api.renameVaultNote,
     readVaultGraph: api.readVaultGraph,
+    readVaultVersions: api.readVaultVersions,
+    readVaultVersion: api.readVaultVersion,
+    restoreVaultVersion: api.restoreVaultVersion,
+    exportVault: api.exportVault,
   };
 });
 
@@ -67,9 +82,14 @@ beforeEach(() => {
   api.deleteVaultNote.mockReset();
   api.renameVaultNote.mockReset();
   api.readVaultGraph.mockReset();
+  api.readVaultVersions.mockReset();
+  api.readVaultVersion.mockReset();
+  api.restoreVaultVersion.mockReset();
+  api.exportVault.mockReset();
   api.searchVault.mockResolvedValue({ items: [] });
   api.readVaultBacklinks.mockResolvedValue({ path: '', backlinks: [], outlinks: [], tags: [] });
   api.readVaultGraph.mockResolvedValue({ nodes: [], edges: [] });
+  api.readVaultVersions.mockResolvedValue({ path: '', versions: [] });
 });
 
 describe('/knowledge', () => {
@@ -253,5 +273,57 @@ describe('/knowledge', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(api.writeVaultNote).toHaveBeenCalledWith('a.md', next));
     expect(await screen.findByText(/已保存|Saved/)).toBeInTheDocument();
+  });
+
+  it('shows a note version and restores it', async () => {
+    const hash = 'abc12345deadbeef';
+    api.listVaultNotes.mockResolvedValue(listing([{ path: 'a.md', kind: 'file', title: '甲' }]));
+    api.readVaultNote.mockResolvedValue({
+      path: 'a.md',
+      title: '甲',
+      text: '---\ntype: note\n---\n\n新正文',
+      tags: [],
+    });
+    api.readVaultVersions.mockResolvedValue({
+      path: 'a.md',
+      versions: [
+        {
+          path: 'a.md',
+          content_hash: hash,
+          title: '甲',
+          type: 'note',
+          size_bytes: 18,
+          created_at: '2026-11-27T10:00:00.000Z',
+          actor: 'alice',
+        },
+      ],
+    });
+    api.readVaultVersion.mockResolvedValue({
+      path: 'a.md',
+      content_hash: hash,
+      title: '甲',
+      type: 'note',
+      content: '---\ntype: note\n---\n\n旧正文',
+      created_at: '2026-11-27T10:00:00.000Z',
+      actor: 'alice',
+    });
+    api.restoreVaultVersion.mockResolvedValue({
+      path: 'a.md',
+      title: '甲',
+      text: '---\ntype: note\n---\n\n旧正文',
+      tags: [],
+    });
+
+    renderWithProviders(<Knowledge />, { route: '/knowledge?note=a.md' });
+    expect(await screen.findByText('新正文')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'History' }));
+    const history = await screen.findByRole('region', { name: 'Version history' });
+    fireEvent.click(await within(history).findByRole('button', { name: /abc12345/ }));
+
+    expect(await within(history).findByText(/旧正文/)).toBeInTheDocument();
+    fireEvent.click(within(history).getByRole('button', { name: 'Restore this version' }));
+    await waitFor(() => expect(api.restoreVaultVersion).toHaveBeenCalledWith('a.md', hash));
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Version history' })).not.toBeInTheDocument());
   });
 });

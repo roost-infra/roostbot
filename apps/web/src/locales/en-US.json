@@ -8309,6 +8309,25 @@
       "noResults": "No matching notes",
       "failed": "Search failed — try again",
       "close": "Close"
+    },
+    "export": {
+      "action": "Export",
+      "exporting": "Exporting…",
+      "failed": "Could not export the vault — try again"
+    },
+    "history": {
+      "action": "History",
+      "title": "Version history",
+      "close": "Close",
+      "loading": "Reading history…",
+      "loadingVersion": "Reading this version…",
+      "failed": "Could not read the history",
+      "empty": "No saved versions yet. Save the note once and it appears here.",
+      "pick": "Pick a version to preview its text.",
+      "viewing": "Viewing {{time}}",
+      "restore": "Restore this version",
+      "restoring": "Restoring…",
+      "restoreFailed": "Could not restore the version"
     }
   }
 }

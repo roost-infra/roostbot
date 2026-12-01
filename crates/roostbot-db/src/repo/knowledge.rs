@@ -1,4 +1,5 @@
-//! 知识库派生索引仓储（迁移 `0093_knowledge_index.sql`，ADR 0051）。
+//! 知识库派生索引仓储（迁移 `0093_knowledge_index.sql`，ADR 0051；
+//! P3 版本历史见 `0094_knowledge_note_versions.sql`，ADR 0052）。
 //!
 //! **文件是唯一真相**：这里的行全部由 `roostbot-api/src/routes/knowledge.rs`
 //! 扫描 `knowledge/` 后写入，随时可以 `DELETE` 再重建。查询侧不把索引当事实，
@@ -39,6 +40,29 @@ pub struct KnowledgeLinkRow {
     pub kind: String,
 }
 
+/// 一个历史版本（#107 P3）。
+#[derive(Debug, Clone, FromRow)]
+pub struct KnowledgeVersionRow {
+    pub path: String,
+    pub content_hash: String,
+    /// 整篇 markdown（含 frontmatter），恢复时原样写回。
+    pub body: String,
+    pub frontmatter: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub actor: Option<String>,
+}
+
+/// 写入一个历史版本。
+#[derive(Debug, Clone)]
+pub struct NewKnowledgeVersionRow<'a> {
+    pub path: &'a str,
+    pub content_hash: &'a str,
+    pub body: &'a str,
+    pub frontmatter: &'a serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub actor: Option<&'a str>,
+}
+
 /// 写入一行笔记（含 frontmatter / 元数据）。
 #[derive(Debug, Clone)]
 pub struct NewKnowledgeNoteRow<'a> {
@@ -75,6 +99,8 @@ impl KnowledgeNoteRow {
 
 const NOTE_COLUMNS: &str = "path, title, type as note_type, frontmatter, body, content_hash, \
      symbols, sectors, tags, updated_at";
+
+const VERSION_COLUMNS: &str = "path, content_hash, body, frontmatter, created_at, actor";
 
 /// 知识库索引仓储。只做事实读写，HTTP 状态码与路径校验在 API 层。
 #[derive(Debug, Clone, Default)]
@@ -200,6 +226,88 @@ impl KnowledgeRepo {
         .bind(path)
         .fetch_all(pool)
         .await
+    }
+
+    /// 记一个版本。同一路径的同一份内容只存一次（重复保存幂等）。
+    pub async fn insert_version(
+        pool: &PgPool,
+        workspace_id: Uuid,
+        version: &NewKnowledgeVersionRow<'_>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into knowledge_note_versions \
+               (workspace_id, path, content_hash, body, frontmatter, created_at, actor) \
+             values ($1, $2, $3, $4, $5, $6, $7) \
+             on conflict (workspace_id, path, content_hash) do nothing",
+        )
+        .bind(workspace_id)
+        .bind(version.path)
+        .bind(version.content_hash)
+        .bind(version.body)
+        .bind(version.frontmatter)
+        .bind(version.created_at)
+        .bind(version.actor)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 某篇笔记的历史版本（`created_at` 倒序，同一时间按 hash 稳定排序）。
+    pub async fn list_versions(
+        pool: &PgPool,
+        workspace_id: Uuid,
+        path: &str,
+    ) -> Result<Vec<KnowledgeVersionRow>, sqlx::Error> {
+        sqlx::query_as::<_, KnowledgeVersionRow>(&format!(
+            "select {VERSION_COLUMNS} from knowledge_note_versions \
+             where workspace_id = $1 and path = $2 \
+             order by created_at desc, content_hash asc"
+        ))
+        .bind(workspace_id)
+        .bind(path)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 取一个指定 hash 的历史版本。
+    pub async fn version(
+        pool: &PgPool,
+        workspace_id: Uuid,
+        path: &str,
+        content_hash: &str,
+    ) -> Result<Option<KnowledgeVersionRow>, sqlx::Error> {
+        sqlx::query_as::<_, KnowledgeVersionRow>(&format!(
+            "select {VERSION_COLUMNS} from knowledge_note_versions \
+             where workspace_id = $1 and path = $2 and content_hash = $3"
+        ))
+        .bind(workspace_id)
+        .bind(path)
+        .bind(content_hash)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 改名后把旧路径的历史复制到新路径（原有历史不删，仍可按旧路径查）。
+    pub async fn copy_versions(
+        pool: &PgPool,
+        workspace_id: Uuid,
+        from: &str,
+        to: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into knowledge_note_versions \
+               (workspace_id, path, content_hash, body, frontmatter, created_at, actor) \
+             select workspace_id, $3, content_hash, body, frontmatter, created_at, actor \
+             from knowledge_note_versions \
+             where workspace_id = $1 and path = $2 \
+             on conflict do nothing",
+        )
+        .bind(workspace_id)
+        .bind(from)
+        .bind(to)
+        .execute(pool)
+        .await?;
+        Ok(())
     }
 }
 

@@ -52,6 +52,22 @@ pub struct KnowledgeLink {
     pub kind: String,
 }
 
+/// 笔记的一个历史版本（`#107 P3`）。
+///
+/// `body` 存**整篇 markdown（含 frontmatter）**，恢复时逐字节写回文件；
+/// `frontmatter` 只用于列表展示，不参与恢复。
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnowledgeVersion {
+    pub path: String,
+    /// 整篇内容的 sha256（十六进制），也是版本的稳定标识。
+    pub content_hash: String,
+    pub body: String,
+    pub frontmatter: Value,
+    pub created_at: DateTime<Utc>,
+    /// 触发写入的主体（用户 id）；后台任务可为空。
+    pub actor: Option<String>,
+}
+
 /// 知识库索引存储。
 #[async_trait]
 pub trait KnowledgeStore: Send + Sync + std::fmt::Debug {
@@ -96,4 +112,34 @@ pub trait KnowledgeStore: Send + Sync + std::fmt::Debug {
         workspace_id: WorkspaceId,
         path: &str,
     ) -> Result<Vec<KnowledgeLink>, StoreError>;
+
+    /// 记一个历史版本。同一路径的同一份内容只存一次（幂等）。
+    async fn record_version(
+        &self,
+        workspace_id: WorkspaceId,
+        version: KnowledgeVersion,
+    ) -> Result<(), StoreError>;
+
+    /// 某篇笔记的历史版本（`created_at` 倒序）。
+    async fn list_versions(
+        &self,
+        workspace_id: WorkspaceId,
+        path: &str,
+    ) -> Result<Vec<KnowledgeVersion>, StoreError>;
+
+    /// 取指定 hash 的历史版本。
+    async fn version(
+        &self,
+        workspace_id: WorkspaceId,
+        path: &str,
+        content_hash: &str,
+    ) -> Result<Option<KnowledgeVersion>, StoreError>;
+
+    /// 改名后把旧路径的历史复制到新路径。
+    async fn copy_versions(
+        &self,
+        workspace_id: WorkspaceId,
+        from: &str,
+        to: &str,
+    ) -> Result<(), StoreError>;
 }

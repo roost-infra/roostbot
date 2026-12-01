@@ -440,6 +440,10 @@ export const queryKeys = {
     related: (symbol: string) => [...queryKeys.knowledge.all, 'related', symbol],
     /** One note's backlinks/outlinks/tags (the P1 context pane). */
     backlinks: (path: string) => [...queryKeys.knowledge.all, 'backlinks', path],
+    /** One note's saved versions (the P3 history panel). */
+    versions: (path: string) => [...queryKeys.knowledge.all, 'versions', path],
+    /** One saved version's full text. */
+    version: (path: string, hash: string) => [...queryKeys.knowledge.all, 'version', path, hash],
     /** The derived note↔symbol↔sector graph, one key per filter set. */
     graph: (filters: { symbol?: string; sector?: string; depth?: number }) =>
       [...queryKeys.knowledge.all, 'graph', filters.symbol ?? '', filters.sector ?? '', filters.depth ?? 0],

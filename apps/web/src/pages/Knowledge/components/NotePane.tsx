@@ -18,14 +18,22 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, FileWarning, Pencil, Save, Trash2, X } from 'lucide-react';
+import { ArrowLeft, FileWarning, History, Pencil, RotateCcw, Save, Trash2, X } from 'lucide-react';
 
 import { queryKeys } from '@/lib/queryKeys';
 import { relativeTime } from '@/lib/format';
 import { useLocale } from '@/hooks/useLocale';
 import { useNow } from '@/hooks/useNow';
 import type { VaultFrontmatter } from '../utils/api';
-import { deleteVaultNote, readVaultNote, renameVaultNote, writeVaultNote } from '../utils/api';
+import {
+  deleteVaultNote,
+  readVaultNote,
+  readVaultVersion,
+  readVaultVersions,
+  renameVaultNote,
+  restoreVaultVersion,
+  writeVaultNote,
+} from '../utils/api';
 import { splitFrontmatter, type VaultNode } from '../utils/vaultTree';
 import { frontmatterIssues, type FrontmatterIssue } from '../utils/frontmatter';
 import NoteMarkdown from './NoteMarkdown';
@@ -99,7 +107,21 @@ export default function NotePane({
   const [draft, setDraft] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
   const editing = draft !== null;
+
+  const history = useQuery({
+    queryKey: queryKeys.knowledge.versions(path),
+    queryFn: () => readVaultVersions(path),
+    enabled: historyOpen,
+  });
+
+  const version = useQuery({
+    queryKey: queryKeys.knowledge.version(path, selectedVersion ?? ''),
+    queryFn: () => readVaultVersion(path, selectedVersion ?? ''),
+    enabled: historyOpen && selectedVersion !== null,
+  });
 
   const save = useMutation({
     mutationFn: (text: string) => writeVaultNote(path, text),
@@ -133,12 +155,28 @@ export default function NotePane({
     onError: (error) => setActionError(error instanceof Error ? error.message : t('knowledge.rename.failed')),
   });
 
+  const restore = useMutation({
+    mutationFn: (hash: string) => restoreVaultVersion(path, hash),
+    onSuccess: async () => {
+      setActionError(null);
+      setDraft(null);
+      setPreviewing(false);
+      setSelectedVersion(null);
+      setHistoryOpen(false);
+      // Restore rewrote the file: tree, note, backlinks and graph are stale.
+      await queryClient.invalidateQueries({ queryKey: queryKeys.knowledge.all });
+    },
+    onError: (error) =>
+      setActionError(error instanceof Error ? error.message : t('knowledge.history.restoreFailed')),
+  });
+
   const issues = useMemo(() => (draft === null ? [] : frontmatterIssues(draft)), [draft]);
   const previewBody = useMemo(
     () => (draft === null ? '' : splitFrontmatter(draft).body),
     [draft],
   );
 
+  const versionRows = history.data?.versions ?? [];
   const badges = properties(node?.frontmatter);
   const title = node?.title || data?.title || node?.name || path;
   const updated = node?.updated ? relativeTime(node.updated, locale, now) : '';
@@ -220,6 +258,15 @@ export default function NotePane({
                   <Pencil size={13} aria-hidden="true" />
                   {t('knowledge.editor.edit')}
                 </button>
+                <button
+                  type="button"
+                  className={`knowledge-action tap-target${historyOpen ? ' is-active' : ''}`}
+                  aria-pressed={historyOpen}
+                  onClick={() => setHistoryOpen((open) => !open)}
+                >
+                  <History size={13} aria-hidden="true" />
+                  {t('knowledge.history.action')}
+                </button>
                 <button type="button" className="knowledge-action tap-target" onClick={askRename}>
                   {t('knowledge.rename.action')}
                 </button>
@@ -258,6 +305,95 @@ export default function NotePane({
           </p>
         ) : null}
       </header>
+
+      {historyOpen ? (
+        <section className="knowledge-history" aria-label={t('knowledge.history.title')}>
+          <div className="knowledge-history-head">
+            <h2>{t('knowledge.history.title')}</h2>
+            <button
+              type="button"
+              className="knowledge-action tap-target"
+              onClick={() => setHistoryOpen(false)}
+            >
+              <X size={13} aria-hidden="true" />
+              {t('knowledge.history.close')}
+            </button>
+          </div>
+          {history.isPending ? (
+            <p className="knowledge-history-status">{t('knowledge.history.loading')}</p>
+          ) : history.isError ? (
+            <div className="knowledge-history-status">
+              <span>{t('knowledge.history.failed')}</span>
+              <button type="button" className="knowledge-link-button" onClick={() => void history.refetch()}>
+                {t('knowledge.retry')}
+              </button>
+            </div>
+          ) : versionRows.length === 0 ? (
+            <p className="knowledge-history-status">{t('knowledge.history.empty')}</p>
+          ) : (
+            <div className="knowledge-history-body">
+              <ul className="knowledge-history-list">
+                {versionRows.map((entry) => {
+                  const when = entry.created_at
+                    ? relativeTime(entry.created_at, locale, now)
+                    : entry.created_at;
+                  return (
+                    <li key={entry.content_hash}>
+                      <button
+                        type="button"
+                        className={`knowledge-history-row tap-target${
+                          selectedVersion === entry.content_hash ? ' is-active' : ''
+                        }`}
+                        aria-pressed={selectedVersion === entry.content_hash}
+                        onClick={() => setSelectedVersion(entry.content_hash)}
+                      >
+                        <span className="knowledge-history-when">{when}</span>
+                        {entry.actor ? (
+                          <span className="knowledge-history-actor">{entry.actor}</span>
+                        ) : null}
+                        <span className="knowledge-history-hash">
+                          {entry.content_hash.slice(0, 8)}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+              <div className="knowledge-history-preview">
+                {selectedVersion === null ? (
+                  <p className="knowledge-history-status">{t('knowledge.history.pick')}</p>
+                ) : version.isPending ? (
+                  <p className="knowledge-history-status">{t('knowledge.history.loadingVersion')}</p>
+                ) : version.isError ? (
+                  <p className="knowledge-history-status">{t('knowledge.history.failed')}</p>
+                ) : version.data ? (
+                  <>
+                    <p className="knowledge-history-status">
+                      {t('knowledge.history.viewing', {
+                        time: version.data.created_at
+                          ? relativeTime(version.data.created_at, locale, now)
+                          : version.data.content_hash.slice(0, 8),
+                      })}
+                    </p>
+                    <pre className="knowledge-history-content">{version.data.content}</pre>
+                    <button
+                      type="button"
+                      className="knowledge-action knowledge-action-primary tap-target"
+                      disabled={restore.isPending}
+                      onClick={() => restore.mutate(version.data.content_hash)}
+                    >
+                      <RotateCcw size={13} aria-hidden="true" />
+                      {restore.isPending
+                        ? t('knowledge.history.restoring')
+                        : t('knowledge.history.restore')}
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </div>
+          )}
+        </section>
+      ) : null}
 
       <div className="knowledge-note-main">
         <div className="knowledge-note-body">

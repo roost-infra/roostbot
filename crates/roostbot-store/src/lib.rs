@@ -92,7 +92,8 @@ pub use integration::{
     NewIntegrationAccount, PgIntegrationStore, UpstreamCooldown,
 };
 pub use knowledge::{
-    KnowledgeLink, KnowledgeNote, KnowledgeStore, MemoryKnowledgeStore, PgKnowledgeStore,
+    KnowledgeLink, KnowledgeNote, KnowledgeStore, KnowledgeVersion, MemoryKnowledgeStore,
+    PgKnowledgeStore,
 };
 pub use market::{
     DOWN_AFTER_FAILURES, LimitPoolRow, MarketCacheEntry, MarketHealth, MarketStore,
