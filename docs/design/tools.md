@@ -1,4 +1,35 @@
-# 研究工具（issue #176）
+# 金融数据工具（issue #310）
+
+## Native 行情 / 公司数据
+
+`roostbot-finance-tools` 注册（行情上游可用时）：
+
+| 工具 | 作用 | 数据源 |
+|---|---|---|
+| `get_quote` | 批量最新报价 | `/api/v1/market-data/snapshots/*` |
+| `get_daily_prices` | 日线 OHLCV | `/api/v1/market-data/daily/*` |
+| `get_market_overview` | 市场状态 + 主要指数 | snapshots + market-status |
+| `get_company_overview` | quote + 财务 + 分析师共识 + earnings 的一次快照 | `stocks/{symbol}/overview` + `analyst-data` |
+| `get_earnings` | 最近几个季度营收 / 净利 / EPS / 利润率 | `stocks/{symbol}/overview` 的 `quarterlyFundamentals` |
+| `get_sec_filing` | 美股 10-K / 10-Q / 8-K：章节 + XBRL + EDGAR URL | SEC EDGAR（`state.sec_fetcher`） |
+
+模型可见内容统一是 `{summary, artifact}`：`summary` 进 context，结构化数据在
+`artifact`。每个新工具都带 `as_of` / `source` / `currency`；部分块失败时
+`artifact.fallbacks` 写明来源与原因（`source` + `reason`），**不返回空对象冒充成功**。
+
+- **组合调用**：`get_company_overview` 一次并发请求 `overview` 与
+  `analyst-data`；`analyst-data` 失败只降级成 fallback note，概览本身失败才报错。
+- **A 股 / 港股**：原生东财 F10 的财务 / 评级目前只覆盖美股；A 股调用
+  `get_company_overview` 仍返回 quote，财务块缺失会明确写进 `fallbacks`。
+  `get_earnings` 在没有任何季度财务时返回 `earnings_unavailable`，不是空成功。
+- **SEC 边界**：`get_sec_filing` 只接受美国 SEC filer；`.SH` / `.SZ` / `.HK`
+  或纯数字代码直接报 `sec_not_us_filer`。引用 filing 时必须带
+  `artifact.edgar_url` / `primary_document_url`。章节正文截断到 6k 字符，
+  摘要只列标题。
+- **大结果落 artifact**：财务历史、filing sections、XBRL facts 都在 artifact；
+  summary 只留关键数字与标题。
+
+## 研究工具（issue #176）
 
 五个面向股票分析的研究/上下文工具：
 

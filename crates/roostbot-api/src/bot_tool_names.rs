@@ -25,7 +25,7 @@ use roostbot_store::BotStoreError;
 use crate::bot_resolver::SYSTEM_CREATOR;
 use crate::state::AppState;
 
-/// 当前部署可能注册的全部工具名（46 个）。
+/// 当前部署可能注册的全部工具名（49 个）。
 ///
 /// 这是**安装 / 修复时的准入集合**，不是某个部署的实际 registry：执行面
 /// （`run_command` / `execute_code`）或行情上游（`get_*`）关掉时，这些名字
@@ -73,10 +73,13 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     "create_bot",
     "delegate_to_analyst",
     "report_to",
-    // 行情
+    // 行情 / 公司数据
     "get_quote",
     "get_daily_prices",
     "get_market_overview",
+    "get_company_overview",
+    "get_earnings",
+    "get_sec_filing",
     // 图表标注
     "draw_chart_annotation",
     "manage_chart_annotations",
@@ -110,16 +113,12 @@ pub const LEGACY_TOOL_ALIASES: &[(&str, &str)] = &[
 
 /// 本部署**没有实现**的 dsalpha 旧名：不映射到近似工具，直接丢弃并报告。
 ///
-/// `get_company_overview` / `get_market_movers` / `screen_stocks` 没有对应的
-/// 行情读接口（见 `roostbot-tools/src/market.rs` 的模块文档）；`WebFetch` 需要
+/// `get_market_movers` / `screen_stocks` 没有对应的行情读接口；`WebFetch` 需要
 /// 正文抽取，目前只有 `web_search` 的摘要+链接，不假装等价。硬套到别的工具上
 /// 只会让模型拿到语义错误的签名，所以宁可不给。
-pub const LEGACY_UNMAPPED_TOOLS: &[&str] = &[
-    "get_company_overview",
-    "get_market_movers",
-    "screen_stocks",
-    "WebFetch",
-];
+///
+/// `get_company_overview` 在 issue #310 之后是真实工具（同名），不再列在这里。
+pub const LEGACY_UNMAPPED_TOOLS: &[&str] = &["get_market_movers", "screen_stocks", "WebFetch"];
 
 /// 一次映射的结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -269,7 +268,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 46, "全量工具面是 46 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 49, "全量工具面是 49 个");
     }
 
     #[test]
@@ -288,14 +287,12 @@ mod tests {
             strings(&[
                 "get_quote",
                 "get_daily_prices",
+                "get_company_overview",
                 "web_search",
                 "publish_artifact"
             ])
         );
-        assert_eq!(
-            mapped.dropped,
-            strings(&["get_company_overview", "get_market_movers"])
-        );
+        assert_eq!(mapped.dropped, strings(&["get_market_movers"]));
         assert!(!mapped.fallback_all);
         assert!(
             mapped
@@ -350,7 +347,7 @@ mod tests {
 
     #[test]
     fn repair_of_only_unmappable_names_falls_back_to_everything() {
-        let mapped = repair_tools(&strings(&["WebFetch", "get_company_overview"]));
+        let mapped = repair_tools(&strings(&["WebFetch", "screen_stocks"]));
         assert!(mapped.tools.is_empty());
         assert!(mapped.fallback_all);
     }

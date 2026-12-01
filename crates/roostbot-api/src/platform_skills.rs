@@ -574,9 +574,7 @@ mod tests {
         const MISSING: &[&str] = &[
             "WebSearch",
             "WebFetch",
-            "get_company_overview",
             "yf_analysis",
-            "get_sec_filing",
             "get_earnings_calendar",
             "get_options_chain",
             "watch_market",

@@ -1,5 +1,6 @@
-//! 行情工具：报价（`get_quote`）、日线（`get_daily_prices`）、市场概览
-//! （`get_market_overview`）。
+//! 行情 / 公司数据工具：报价（`get_quote`）、日线（`get_daily_prices`）、
+//! 市场概览（`get_market_overview`）、公司概览（`get_company_overview`）与
+//! 财报摘要（`get_earnings`）。SEC 文件工具在 [`crate::sec`]。
 //!
 //! ## 为什么是"网关"而不是 reqwest
 //!
@@ -46,6 +47,13 @@
 //!
 //! 两者都不注册，模型因此不会看到"注定 404 / 503"的工具。
 
+pub mod sec;
+
+pub use sec::{
+    GET_SEC_FILING_TOOL, GetSecFiling, SecGateway, SecGatewayError, SecToolsDeps, SecToolsError,
+    sec_tools, with_sec_tools,
+};
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -64,12 +72,18 @@ pub const GET_QUOTE_TOOL: &str = "get_quote";
 pub const GET_DAILY_PRICES_TOOL: &str = "get_daily_prices";
 /// 市场概览工具名。
 pub const GET_MARKET_OVERVIEW_TOOL: &str = "get_market_overview";
+/// 公司概览工具名。
+pub const GET_COMPANY_OVERVIEW_TOOL: &str = "get_company_overview";
+/// 财报摘要工具名。
+pub const GET_EARNINGS_TOOL: &str = "get_earnings";
 
-/// 三个行情工具的名字（注册 / 断言共用一处）。
+/// 行情 / 公司数据工具的名字（注册 / 断言共用一处）。
 pub const MARKET_TOOL_NAMES: &[&str] = &[
     GET_QUOTE_TOOL,
     GET_DAILY_PRICES_TOOL,
     GET_MARKET_OVERVIEW_TOOL,
+    GET_COMPANY_OVERVIEW_TOOL,
+    GET_EARNINGS_TOOL,
 ];
 
 /// 一次报价最多查多少个 symbol。上游自己允许 250，但对模型来说一次查 20 个
@@ -150,6 +164,10 @@ pub enum MarketRequest {
     },
     /// 市场状态：`GET /market-data/market-status`
     MarketStatus,
+    /// 公司概览：`GET /market-data/stocks/{symbol}/overview`
+    Overview { symbol: String },
+    /// 分析师评级与目标价：`GET /market-data/stocks/{symbol}/analyst-data`
+    AnalystData { symbol: String },
 }
 
 /// 代理层回包（`{data, as_of, stale, source}` 信封拆开后的形状）。
@@ -210,7 +228,7 @@ pub struct MarketToolsDeps {
 }
 
 impl MarketToolsDeps {
-    /// 上游可用：注册三个行情工具。
+    /// 上游可用：注册行情 / 公司数据工具。
     #[must_use]
     pub fn enabled(gateway: Arc<dyn MarketGateway>) -> Self {
         Self {
@@ -239,7 +257,7 @@ impl std::fmt::Debug for MarketToolsDeps {
     }
 }
 
-/// 构造三个行情工具（上游可用时）。
+/// 构造行情 / 公司数据工具（上游可用时）。
 #[must_use]
 pub fn market_tools(gateway: Arc<dyn MarketGateway>) -> Vec<Arc<dyn Tool>> {
     let rpc = Arc::new(MarketRpc { gateway });
@@ -250,7 +268,13 @@ pub fn market_tools(gateway: Arc<dyn MarketGateway>) -> Vec<Arc<dyn Tool>> {
         Arc::new(GetDailyPrices {
             rpc: Arc::clone(&rpc),
         }),
-        Arc::new(GetMarketOverview { rpc }),
+        Arc::new(GetMarketOverview {
+            rpc: Arc::clone(&rpc),
+        }),
+        Arc::new(GetCompanyOverview {
+            rpc: Arc::clone(&rpc),
+        }),
+        Arc::new(GetEarnings { rpc }),
     ]
 }
 
@@ -533,6 +557,127 @@ impl Tool for GetMarketOverview {
             .await;
         let status = self.rpc.fetch(MarketRequest::MarketStatus).await;
         let (summary, artifact) = overview_summary(indexes, status)?;
+        Ok(output(&summary, &artifact))
+    }
+}
+
+/// `get_company_overview` 的参数。
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct GetCompanyOverviewArgs {
+    /// 标的代码（单个），如 `AAPL` / `600519.SH` / `0700.HK`。
+    #[schemars(length(min = 1, max = 32), pattern(r"^\s*[A-Za-z0-9._^\-]+\s*$"))]
+    pub symbol: String,
+}
+
+/// `get_earnings` 的参数。
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct GetEarningsArgs {
+    /// 标的代码（单个），如 `AAPL` / `600519.SH` / `0700.HK`。
+    #[schemars(length(min = 1, max = 32), pattern(r"^\s*[A-Za-z0-9._^\-]+\s*$"))]
+    pub symbol: String,
+    /// 可选报告期：`2026Q3` / `2026/Q3` / `2026-09-30`。不给就返回最近 4 个季度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 16), pattern(r"^\s*[0-9A-Za-z/\-]+\s*$"))]
+    pub period: Option<String>,
+}
+
+/// `get_company_overview`：一次返回报价、财务、分析师与 earnings 快照。
+#[derive(Debug)]
+pub struct GetCompanyOverview {
+    rpc: Arc<MarketRpc>,
+}
+
+impl GetCompanyOverview {
+    #[must_use]
+    pub fn new(gateway: Arc<dyn MarketGateway>) -> Self {
+        Self {
+            rpc: Arc::new(MarketRpc { gateway }),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for GetCompanyOverview {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<GetCompanyOverviewArgs>(
+            GET_COMPANY_OVERVIEW_TOOL,
+            "一次调用返回公司快照：最新报价、公司资料、季度财务 / 现金流 / 价格表现、\
+             分析师目标价与评级变化、最近几个季度的 earnings（营收 / 净利 / EPS / 利润率）。\
+             优先用这个工具，不要再用 get_quote + get_daily_prices + 财务 MCP 逐项拼；\
+             长尾数据仍可用 MCP，网页新闻用 news / web_search。\
+             字段带 as_of / source / currency；某一块取不到时 artifact.fallbacks 会写明来源与原因，\
+             不会静默返回空。",
+        )
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let spec = <Self as Tool>::spec(self);
+        roostbot_tools::tool_args::validate_args(&spec.parameters, &args)
+            .map_err(ToolError::from)?;
+        let parsed: GetCompanyOverviewArgs =
+            serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
+        let symbol = normalize_symbol(&parsed.symbol)?;
+
+        // 两个请求共用同一个网关（缓存 / 熔断在下层）；分析师块是附加数据，
+        // 失败时降级成 fallback note。
+        let overview = self
+            .rpc
+            .fetch(MarketRequest::Overview {
+                symbol: symbol.clone(),
+            })
+            .await?;
+        let analyst = self
+            .rpc
+            .fetch(MarketRequest::AnalystData {
+                symbol: symbol.clone(),
+            })
+            .await;
+        let (summary, artifact) = company_overview_summary(&symbol, &overview, &analyst);
+        Ok(output(&summary, &artifact))
+    }
+}
+
+/// `get_earnings`：最近几个季度的营收 / 净利 / EPS 与利润率。
+#[derive(Debug)]
+pub struct GetEarnings {
+    rpc: Arc<MarketRpc>,
+}
+
+impl GetEarnings {
+    #[must_use]
+    pub fn new(gateway: Arc<dyn MarketGateway>) -> Self {
+        Self {
+            rpc: Arc::new(MarketRpc { gateway }),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for GetEarnings {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<GetEarningsArgs>(
+            GET_EARNINGS_TOOL,
+            "查最近几个季度的 earnings：营收、净利、稀释 EPS、毛利率 / 净利率，可按 period\
+             （`2026Q3` / `2026-09-30`）选一期。beat/miss、guidance、earnings call 链接只在\
+             上游真的提供时返回；缺数据会在 artifact.fallbacks 里说明，不编造一致预期。\
+             要完整公司快照用 get_company_overview。",
+        )
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let spec = <Self as Tool>::spec(self);
+        roostbot_tools::tool_args::validate_args(&spec.parameters, &args)
+            .map_err(ToolError::from)?;
+        let parsed: GetEarningsArgs =
+            serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
+        let symbol = normalize_symbol(&parsed.symbol)?;
+        let reply = self
+            .rpc
+            .fetch(MarketRequest::Overview {
+                symbol: symbol.clone(),
+            })
+            .await?;
+        let (summary, artifact) = earnings_summary(&symbol, &reply, parsed.period.as_deref())?;
         Ok(output(&summary, &artifact))
     }
 }
@@ -1365,6 +1510,441 @@ fn overview_summary(
     Ok((lines.join("\n"), artifact))
 }
 
+// ---------------------------------------------------- 公司概览 / earnings
+
+/// 上游概览里的季度财务（由旧到新）。
+fn quarterly_fundamentals(data: &Value) -> Vec<Value> {
+    data.get("quarterlyFundamentals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// 取最后 `limit` 个季度（保持由旧到新）。
+fn latest_quarters(quarters: &[Value], limit: usize) -> Vec<Value> {
+    quarters[quarters.len().saturating_sub(limit)..].to_vec()
+}
+
+/// 一个季度的摘要行：营收 / 净利 / EPS / 利润率。
+fn quarter_line(quarter: &Value, currency: Option<&str>) -> String {
+    let period = text(quarter, "period")
+        .or_else(|| text(quarter, "date"))
+        .unwrap_or("?");
+    let mut parts = Vec::new();
+    if let Some(revenue) = number(quarter, "revenue") {
+        parts.push(format!("营收 {}", fmt_money(revenue, currency)));
+    }
+    if let Some(net_income) = number(quarter, "netIncome") {
+        parts.push(format!("净利 {}", fmt_money(net_income, currency)));
+    }
+    if let Some(eps) = number(quarter, "epsDiluted") {
+        parts.push(format!("EPS {eps:.2}"));
+    }
+    for (key, label) in [("grossMargin", "毛利率"), ("netMargin", "净利率")] {
+        if let Some(margin) = number(quarter, key) {
+            parts.push(format!("{label} {:.1}%", margin * 100.0));
+        }
+    }
+    if parts.is_empty() {
+        format!("{period}：上游没有返回可读财务字段")
+    } else {
+        format!("{period}：{}", parts.join(" · "))
+    }
+}
+
+/// 报价一块（来自 `overview.quote`）的摘要。
+fn overview_quote_line(data: &Value, currency: Option<&str>) -> String {
+    let Some(quote) = data.get("quote").filter(|value| value.is_object()) else {
+        return "报价：上游没有返回报价块".to_owned();
+    };
+    let Some(price) = number(quote, "price") else {
+        return "报价：上游没有返回价格".to_owned();
+    };
+    let mut line = format!("报价：{}", fmt_money(price, currency));
+    let mut change = Vec::new();
+    if let Some(amount) = number(quote, "change") {
+        change.push(format_sign(amount, currency));
+    }
+    if let Some(percent) = number(quote, "changePct") {
+        change.push(format!("{percent:+.2}%"));
+    }
+    if !change.is_empty() {
+        line.push('（');
+        line.push_str(&change.join("，"));
+        line.push('）');
+    }
+    let mut details = Vec::new();
+    if let Some(previous) = number(quote, "previousClose") {
+        details.push(format!("前收 {}", fmt_money(previous, currency)));
+    }
+    if let Some(high) = number(quote, "yearHigh") {
+        details.push(format!("52 周高 {}", fmt_money(high, currency)));
+    }
+    if let Some(low) = number(quote, "yearLow") {
+        details.push(format!("52 周低 {}", fmt_money(low, currency)));
+    }
+    if let Some(cap) = number(quote, "marketCap") {
+        details.push(format!("市值 {}", fmt_money(cap, currency)));
+    }
+    if let Some(pe) = number(quote, "pe") {
+        details.push(format!("PE {pe:.2}"));
+    }
+    if let Some(as_of) = text(quote, "as_of_local") {
+        details.push(format!("报价时间 {as_of}"));
+    }
+    if !details.is_empty() {
+        line.push('\n');
+        line.push_str("  ");
+        line.push_str(&details.join(" · "));
+    }
+    line
+}
+
+/// 分析师一块的文本行；回包原样进 artifact（不重新拼数字）。
+fn analyst_lines(reply: &MarketReply, currency: Option<&str>) -> Vec<String> {
+    let data = &reply.data;
+    let mut lines = vec![format!(
+        "数据时间：{} · 来源：{}",
+        reply.as_of, reply.source
+    )];
+    match data.get("priceTargets").filter(|value| value.is_object()) {
+        Some(targets) => {
+            let mut parts = Vec::new();
+            if let Some(consensus) = number(targets, "targetConsensus") {
+                parts.push(format!("一致目标价 {}", fmt_money(consensus, currency)));
+            }
+            if let Some(low) = number(targets, "targetLow") {
+                parts.push(format!("低 {}", fmt_money(low, currency)));
+            }
+            if let Some(high) = number(targets, "targetHigh") {
+                parts.push(format!("高 {}", fmt_money(high, currency)));
+            }
+            if let Some(as_of) = text(targets, "asOf") {
+                parts.push(format!("截至 {as_of}"));
+            }
+            if let Some(size) = integer(targets, "sampleSize") {
+                parts.push(format!("样本 {size}"));
+            }
+            lines.push(format!("目标价：{}", parts.join(" · ")));
+        }
+        None => lines.push("目标价：上游没有近期目标价（空值代表没有覆盖，不是 0）".to_owned()),
+    }
+    let grades = data
+        .get("grades")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if grades.is_empty() {
+        lines.push("评级变化：最近没有可识别的上调 / 下调".to_owned());
+    } else {
+        for grade in grades.iter().rev().take(3) {
+            let action = text(grade, "action").unwrap_or("rating");
+            let firm = text(grade, "firm").unwrap_or("?");
+            let rating = text(grade, "rating").unwrap_or("?");
+            let published = text(grade, "date").unwrap_or("?");
+            lines.push(format!("评级变化：{published} {firm} {action} → {rating}"));
+        }
+    }
+    lines
+}
+
+/// `get_company_overview` 的文本摘要 + artifact。
+///
+/// 概览是主数据（失败即整体失败）；分析师块是附加数据——取不到时仍返回
+/// 概览，并在 `fallbacks` 里写明来源与原因，**不拿空对象冒充成功**。
+fn company_overview_summary(
+    symbol: &str,
+    overview: &MarketReply,
+    analyst: &Result<MarketReply, ToolError>,
+) -> (String, Value) {
+    let data = &overview.data;
+    let currency = text(data, "currency").or_else(|| text(data, "reportedCurrency"));
+    let name = text(data, "name")
+        .or_else(|| text(data, "nameLocal"))
+        .or_else(|| text(data, "nameEn"));
+    let quarters = quarterly_fundamentals(data);
+    let recent = latest_quarters(&quarters, 4);
+    let mut fallbacks: Vec<Value> = Vec::new();
+
+    if overview.stale {
+        fallbacks.push(json!({
+            "source": overview.source,
+            "reason": "上游失败时返回的过期缓存（stale=true），数字不是最新",
+        }));
+    }
+
+    let header = name.map_or_else(
+        || format!("## 公司概览 {symbol}"),
+        |name| format!("## 公司概览 {symbol}（{name}）"),
+    );
+    let mut lines = vec![
+        header,
+        stamp(overview),
+        format!("币种：{}", currency.unwrap_or("上游未声明")),
+        overview_quote_line(data, currency),
+    ];
+
+    if let Some(profile) = data.get("profile").filter(|value| value.is_object()) {
+        let mut parts = Vec::new();
+        for (key, label) in [
+            ("industry", "行业"),
+            ("country", "国家"),
+            ("exchange", "交易所"),
+            ("website", "网站"),
+        ] {
+            if let Some(value) = text(profile, key) {
+                parts.push(format!("{label} {value}"));
+            }
+        }
+        if let Some(employees) = integer(profile, "employees") {
+            parts.push(format!("员工 {employees}"));
+        }
+        if !parts.is_empty() {
+            lines.push(format!("资料：{}", parts.join(" · ")));
+        }
+    }
+
+    if recent.is_empty() {
+        lines.push("财务：上游没有返回季度财务".to_owned());
+        fallbacks.push(json!({
+            "source": "financials",
+            "reason": "上游 overview 没有 quarterlyFundamentals（原生东财 F10 目前只覆盖美股；A 股 / 港股请用长尾 MCP 或用户文件补充）",
+        }));
+    } else {
+        lines.push(format!("财务（最近 {} 个季度）：", recent.len()));
+        for quarter in &recent {
+            lines.push(quarter_line(quarter, currency));
+        }
+    }
+
+    if let Some(cash) = data
+        .get("cashFlow")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.last())
+    {
+        let mut parts = Vec::new();
+        if let Some(value) = number(cash, "operatingCashFlow") {
+            parts.push(format!("经营现金流 {}", fmt_money(value, currency)));
+        }
+        if let Some(value) = number(cash, "freeCashFlow") {
+            parts.push(format!("自由现金流 {}", fmt_money(value, currency)));
+        }
+        if !parts.is_empty() {
+            let period = text(cash, "period").unwrap_or("最新季度");
+            lines.push(format!("现金流（{period}）：{}", parts.join(" · ")));
+        }
+    }
+
+    let analyst_data = match analyst {
+        Ok(reply) => {
+            lines.push("## 分析师共识".to_owned());
+            lines.extend(analyst_lines(reply, currency));
+            reply.data.clone()
+        }
+        Err(err) => {
+            let reason = err.to_string();
+            fallbacks.push(json!({
+                "source": "analyst-data",
+                "reason": reason,
+            }));
+            lines.push(format!("分析师：取不到（{reason}）"));
+            Value::Null
+        }
+    };
+
+    let revenue_segments = data
+        .get("revenueByProduct")
+        .or_else(|| data.get("revenueSegments"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if revenue_segments.is_null() {
+        fallbacks.push(json!({
+            "source": "revenue-segments",
+            "reason": "上游没有收入分部数据；需要时用长尾 MCP（AKShare / yfinance）或用户提供的财报",
+        }));
+    }
+    let earnings_call_url = text(data, "earningsCallUrl")
+        .or_else(|| text(data, "earnings_call_url"))
+        .map(str::to_owned);
+
+    // 形状对齐 dsalpha 的 company overview artifact：quote / financials /
+    // analyst / earnings 四个块，另加 as_of / source / currency / fallbacks。
+    let artifact = json!({
+        "type": "company_overview",
+        "symbol": symbol,
+        "name": name,
+        "currency": currency,
+        "reported_currency": text(data, "reportedCurrency"),
+        "as_of": overview.as_of,
+        "stale": overview.stale,
+        "source": overview.source,
+        "asset_class": text(data, "assetClass"),
+        "quote": data.get("quote").cloned().unwrap_or(Value::Null),
+        "profile": data.get("profile").cloned().unwrap_or(Value::Null),
+        "financials": {
+            "quarterly": quarters,
+            "cash_flow": data.get("cashFlow").cloned().unwrap_or(json!([])),
+            "performance": data.get("performance").cloned().unwrap_or(Value::Null),
+            "revenue_segments": revenue_segments,
+        },
+        "earnings": {
+            "periods": recent,
+            "earnings_call_url": earnings_call_url,
+        },
+        "analyst": analyst_data,
+        "fallbacks": fallbacks,
+    });
+    (lines.join("\n"), artifact)
+}
+
+/// 报告期归一化：忽略大小写与 `/`、`-`、空格（`2026/Q3` == `2026Q3`，
+/// `2026-09-30` == `20260930`）。
+fn normalize_period(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .replace(['/', '-', ' ', '_'], "")
+}
+
+/// 选出要展示的季度。给了 `period` 但匹配不到是参数错误（附上可用报告期）。
+fn select_earnings_periods(
+    quarters: Vec<Value>,
+    period: Option<&str>,
+) -> Result<Vec<Value>, ToolError> {
+    let Some(period) = period.map(str::trim).filter(|period| !period.is_empty()) else {
+        return Ok(latest_quarters(&quarters, 4));
+    };
+    let needle = normalize_period(period);
+    let available: Vec<String> = quarters
+        .iter()
+        .filter_map(|quarter| {
+            text(quarter, "period")
+                .or_else(|| text(quarter, "date"))
+                .map(str::to_owned)
+        })
+        .collect();
+    let matched: Vec<Value> = quarters
+        .into_iter()
+        .filter(|quarter| {
+            text(quarter, "period").map(normalize_period) == Some(needle.clone())
+                || text(quarter, "date").map(normalize_period) == Some(needle.clone())
+        })
+        .collect();
+    if matched.is_empty() {
+        return Err(ToolError::InvalidArgs(format!(
+            "找不到报告期 {period:?}；可用报告期：{}",
+            if available.is_empty() {
+                "（上游没有返回季度财务）".to_owned()
+            } else {
+                available.join(", ")
+            }
+        )));
+    }
+    Ok(matched)
+}
+
+/// `get_earnings` 的文本摘要 + artifact。
+///
+/// beat/miss、guidance、earnings call 链接只有上游提供时才填；缺的写进
+/// `fallbacks`，不拿 0 或猜测值冒充一致预期。
+fn earnings_summary(
+    symbol: &str,
+    reply: &MarketReply,
+    period: Option<&str>,
+) -> Result<(String, Value), ToolError> {
+    let data = &reply.data;
+    let currency = text(data, "currency").or_else(|| text(data, "reportedCurrency"));
+    let quarters = quarterly_fundamentals(data);
+    if quarters.is_empty() {
+        return Err(ToolError::coded(
+            "earnings_unavailable",
+            "上游没有返回季度财务（quarterlyFundamentals）。原生东财 F10 目前只覆盖美股；\
+             A 股 / 港股请用长尾 MCP（AKShare / yfinance）或用户提供的财报。\
+             这不再是静默空结果：本次调用没有可用的 earnings 数据。",
+        ));
+    }
+    let selected = select_earnings_periods(quarters, period)?;
+    let mut fallbacks: Vec<Value> = Vec::new();
+    if reply.stale {
+        fallbacks.push(json!({
+            "source": reply.source,
+            "reason": "上游失败时返回的过期缓存（stale=true），数字不是最新",
+        }));
+    }
+
+    let beat_miss = data
+        .get("earningsSurprises")
+        .or_else(|| data.get("earnings_surprises"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if beat_miss.is_null() {
+        fallbacks.push(json!({
+            "source": "consensus",
+            "reason": "上游没有分析师一致预期 EPS，无法判定 beat/miss（不拿猜测值冒充）",
+        }));
+    }
+    let guidance = data.get("guidance").cloned().unwrap_or(Value::Null);
+    if guidance.is_null() {
+        fallbacks.push(json!({
+            "source": "guidance",
+            "reason": "上游没有公司指引（guidance）数据",
+        }));
+    }
+    let earnings_call_url = text(data, "earningsCallUrl")
+        .or_else(|| text(data, "earnings_call_url"))
+        .map(str::to_owned);
+    if earnings_call_url.is_none() {
+        fallbacks.push(json!({
+            "source": "earnings-call",
+            "reason": "上游没有 earnings call / transcript 链接；美股可再用 get_sec_filing 查 8-K 的 exhibit 99.1 业绩发布",
+        }));
+    }
+
+    let mut lines = vec![
+        format!("## Earnings {symbol}"),
+        stamp(reply),
+        format!("币种：{}", currency.unwrap_or("上游未声明")),
+        format!("报告期：{}", selected.len()),
+    ];
+    for quarter in &selected {
+        lines.push(quarter_line(quarter, currency));
+    }
+    match &beat_miss {
+        Value::Null => lines.push("Beat/miss：上游没有一致预期，无法判定".to_owned()),
+        value => lines.push(format!("Beat/miss：{value}")),
+    }
+    match &guidance {
+        Value::Null => lines.push("Guidance：上游没有提供".to_owned()),
+        value => lines.push(format!("Guidance：{value}")),
+    }
+    lines.push(match &earnings_call_url {
+        Some(url) => format!("Earnings call：{url}"),
+        None => "Earnings call：上游没有提供链接".to_owned(),
+    });
+    if !fallbacks.is_empty() {
+        lines.push("## Fallback".to_owned());
+        for note in &fallbacks {
+            let source = note.get("source").and_then(Value::as_str).unwrap_or("?");
+            let reason = note.get("reason").and_then(Value::as_str).unwrap_or("?");
+            lines.push(format!("- {source}：{reason}"));
+        }
+    }
+
+    let artifact = json!({
+        "type": "earnings",
+        "symbol": symbol,
+        "currency": currency,
+        "as_of": reply.as_of,
+        "stale": reply.stale,
+        "source": reply.source,
+        "periods": selected,
+        "beat_miss": beat_miss,
+        "guidance": guidance,
+        "earnings_call_url": earnings_call_url,
+        "fallbacks": fallbacks,
+    });
+    Ok((lines.join("\n"), artifact))
+}
+
 // ---------------------------------------------------------------- 测试
 
 #[cfg(test)]
@@ -1527,12 +2107,12 @@ mod tests {
 
     /// 配置了上游 → 恰好三个工具，没有 movers / screener（上游没有这两个接口）。
     #[test]
-    fn enabled_capability_registers_exactly_the_three_read_tools() {
+    fn enabled_capability_registers_exactly_the_read_tools() {
         let registry = with_market_tools(
             ToolRegistry::new(),
             MarketToolsDeps::enabled(FakeGateway::ok(reply(json!({})))),
         );
-        assert_eq!(registry.len(), 3);
+        assert_eq!(registry.len(), MARKET_TOOL_NAMES.len());
         for name in MARKET_TOOL_NAMES {
             assert!(registry.get(name).is_some(), "{name} 应注册");
         }
@@ -2163,5 +2743,233 @@ mod tests {
         assert_eq!(format_sign(-12.4, Some("USD")), "-12.40 USD");
         assert_eq!(format_epoch_ms(0).as_deref(), Some("1970-01-01T00:00:00Z"));
         assert_eq!(format_epoch_ms(i64::MAX), None, "越界时间戳不硬编");
+    }
+
+    fn overview_payload() -> Value {
+        json!({
+            "type": "company_overview",
+            "symbol": "AAPL",
+            "name": "Apple Inc.",
+            "currency": "USD",
+            "assetClass": "equity",
+            "quote": {
+                "price": 245.10,
+                "change": 1.20,
+                "changePct": 0.49,
+                "previousClose": 243.90,
+                "yearHigh": 260.0,
+                "yearLow": 200.0,
+                "marketCap": 3_700_000_000_000_i64,
+                "pe": 35.2,
+                "as_of_local": "2026-11-28T02:30:00.000-05:00"
+            },
+            "quarterlyFundamentals": [
+                {
+                    "period": "2026/Q2",
+                    "date": "2026-06-30",
+                    "revenue": 85_777_000_000_i64,
+                    "netIncome": 21_448_000_000_i64,
+                    "epsDiluted": 1.40,
+                    "grossMargin": 0.46,
+                    "netMargin": 0.25
+                },
+                {
+                    "period": "2026/Q3",
+                    "date": "2026-09-30",
+                    "revenue": 94_930_000_000_i64,
+                    "netIncome": 14_736_000_000_i64,
+                    "epsDiluted": 0.97,
+                    "grossMargin": 0.46,
+                    "netMargin": 0.155
+                }
+            ],
+            "cashFlow": [{
+                "period": "2026/Q3",
+                "operatingCashFlow": 26_800_000_000_i64,
+                "freeCashFlow": 24_000_000_000_i64
+            }],
+            "performance": {"1D": 0.49},
+            "profile": {"industry": "Consumer Electronics", "country": "US", "employees": 164_000}
+        })
+    }
+
+    fn analyst_payload() -> Value {
+        json!({
+            "symbol": "AAPL",
+            "currency": "USD",
+            "priceTargets": {
+                "targetConsensus": 260.0,
+                "targetLow": 220.0,
+                "targetHigh": 300.0,
+                "asOf": "2026-11-20",
+                "sampleSize": 30
+            },
+            "grades": [{
+                "date": "2026-11-01",
+                "action": "upgrade",
+                "firm": "Example Securities",
+                "rating": "Buy"
+            }],
+            "count": 1
+        })
+    }
+
+    /// `get_company_overview` 一次调用合并概览 + 分析师，摘要与 artifact 都有数据。
+    #[tokio::test]
+    async fn company_overview_merges_quote_financials_and_analyst() {
+        let gateway = FakeGateway::returns(vec![
+            Ok(reply(overview_payload())),
+            Ok(reply(analyst_payload())),
+        ]);
+        let tool = registry(Arc::clone(&gateway))
+            .get(GET_COMPANY_OVERVIEW_TOOL)
+            .expect("已注册");
+        let output = tool
+            .call(&ctx(), json!({"symbol": "aapl"}))
+            .await
+            .expect("公司概览成功");
+        let content = content(&output);
+        let summary = content["summary"].as_str().expect("summary");
+        assert!(summary.contains("245.10 USD"), "{summary}");
+        assert!(summary.contains("2026/Q3"), "{summary}");
+        assert!(summary.contains("营收 94,930,000,000.00 USD"), "{summary}");
+        assert!(summary.contains("一致目标价 260.00 USD"), "{summary}");
+        assert!(summary.contains("upgrade"), "{summary}");
+
+        let artifact = &content["artifact"];
+        assert_eq!(artifact["type"], "company_overview");
+        assert_eq!(artifact["currency"], "USD");
+        assert_eq!(
+            artifact["financials"]["quarterly"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            artifact["earnings"]["periods"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            artifact["analyst"]["priceTargets"]["targetConsensus"],
+            260.0
+        );
+        assert_eq!(artifact["fallbacks"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            gateway.requests(),
+            vec![
+                MarketRequest::Overview {
+                    symbol: "AAPL".to_owned()
+                },
+                MarketRequest::AnalystData {
+                    symbol: "AAPL".to_owned()
+                },
+            ]
+        );
+    }
+
+    /// 分析师块失败不影响概览；fallback 要写明来源与原因。
+    #[tokio::test]
+    async fn company_overview_reports_a_failed_analyst_block() {
+        let gateway = FakeGateway::returns(vec![
+            Ok(reply(overview_payload())),
+            Err(MarketGatewayError::Unavailable {
+                message: "评级上游超时".to_owned(),
+            }),
+        ]);
+        let tool = registry(Arc::clone(&gateway))
+            .get(GET_COMPANY_OVERVIEW_TOOL)
+            .expect("已注册");
+        let content = content(
+            &tool
+                .call(&ctx(), json!({"symbol": "AAPL"}))
+                .await
+                .expect("概览本身成功"),
+        );
+        let summary = content["summary"].as_str().expect("summary");
+        assert!(summary.contains("分析师：取不到"), "{summary}");
+        let fallbacks = content["artifact"]["fallbacks"]
+            .as_array()
+            .expect("fallbacks");
+        assert!(
+            fallbacks.iter().any(|note| note["source"] == "analyst-data"
+                && note["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("超时"))),
+            "{fallbacks:?}"
+        );
+    }
+
+    /// 概览上游失败 → 整体报错（不拿空对象冒充成功）。
+    #[tokio::test]
+    async fn company_overview_fails_when_overview_is_unavailable() {
+        let gateway = FakeGateway::returns(vec![
+            Err(MarketGatewayError::Unavailable {
+                message: "超时".to_owned(),
+            }),
+            Ok(reply(analyst_payload())),
+        ]);
+        let tool = registry(gateway)
+            .get(GET_COMPANY_OVERVIEW_TOOL)
+            .expect("已注册");
+        let err = tool
+            .call(&ctx(), json!({"symbol": "AAPL"}))
+            .await
+            .expect_err("概览失败必须报错");
+        assert!(
+            err.to_string().contains("market_upstream_unavailable"),
+            "{err}"
+        );
+    }
+
+    /// `get_earnings` 复用 overview 的季度财务，并支持按 period 选一期。
+    #[tokio::test]
+    async fn earnings_selects_a_period_and_flags_missing_consensus() {
+        let gateway = FakeGateway::ok(reply(overview_payload()));
+        let tool = registry(Arc::clone(&gateway))
+            .get(GET_EARNINGS_TOOL)
+            .expect("已注册");
+        let content = content(
+            &tool
+                .call(&ctx(), json!({"symbol": "AAPL", "period": "2026Q3"}))
+                .await
+                .expect("earnings 成功"),
+        );
+        let artifact = &content["artifact"];
+        assert_eq!(artifact["type"], "earnings");
+        assert_eq!(artifact["periods"].as_array().map(Vec::len), Some(1));
+        assert_eq!(artifact["periods"][0]["period"], "2026/Q3");
+        assert!(artifact["beat_miss"].is_null());
+        assert!(artifact["guidance"].is_null());
+        assert!(
+            artifact["fallbacks"]
+                .as_array()
+                .expect("fallbacks")
+                .iter()
+                .any(|note| note["source"] == "consensus")
+        );
+        assert_eq!(
+            gateway.requests(),
+            vec![MarketRequest::Overview {
+                symbol: "AAPL".to_owned()
+            }]
+        );
+    }
+
+    /// 没有季度财务时 `get_earnings` 明确报 `earnings_unavailable`，不是空成功。
+    #[tokio::test]
+    async fn earnings_reports_an_explicit_error_without_financials() {
+        let gateway = FakeGateway::ok(reply(json!({
+            "type": "company_overview",
+            "symbol": "002371.SZ",
+            "currency": "CNY",
+            "quote": {"price": 400.0}
+        })));
+        let tool = registry(gateway).get(GET_EARNINGS_TOOL).expect("已注册");
+        let err = tool
+            .call(&ctx(), json!({"symbol": "002371.SZ"}))
+            .await
+            .expect_err("没有财务必须报错");
+        assert!(
+            matches!(err, ToolError::Coded { ref code, .. } if code == "earnings_unavailable"),
+            "{err:?}"
+        );
     }
 }
