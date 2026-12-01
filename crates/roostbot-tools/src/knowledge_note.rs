@@ -105,10 +105,10 @@ pub fn compose_note(
     map.insert("type".to_owned(), Value::String(note_type.to_owned()));
 
     // 标题缺失时用文件名补上：索引与列表都读它，省得两处各猜一遍。
-    if !map
+    if map
         .get("title")
         .and_then(Value::as_str)
-        .is_some_and(|title| !title.trim().is_empty())
+        .is_none_or(|title| title.trim().is_empty())
         && let Some(stem) = note_stem(path)
     {
         map.insert("title".to_owned(), Value::String(stem));
@@ -282,6 +282,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[allow(clippy::needless_pass_by_value)] // json! 生成临时 Value，测试里按值传入更好读
     fn map(value: Value) -> Map<String, Value> {
         value.as_object().expect("对象").clone()
     }
