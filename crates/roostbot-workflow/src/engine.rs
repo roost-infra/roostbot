@@ -458,9 +458,12 @@ impl RunState<'_> {
         }
         // JSON 输出必须写成硬约束：只靠调用方 prompt 里的"输出 JSON"在
         // 子代理没有数据/工具时会退化成解释性文字（#327）。
+        let schema_note = schema.as_ref().map_or_else(String::new, |schema| {
+            format!("\n输出必须匹配这个 JSON Schema：{schema}")
+        });
         let prompt = if output == OutputFormat::Json {
             format!(
-                "{prompt}\n\n只返回一个合法 JSON 对象或数组；不要 markdown 代码围栏，不要解释，不要前后缀。"
+                "{prompt}\n\n只返回一个合法 JSON 对象或数组；不要 markdown 代码围栏，不要解释，不要前后缀。{schema_note}"
             )
         } else {
             prompt
@@ -502,12 +505,20 @@ impl RunState<'_> {
             Ok(Err(HostError::Failed(message))) => return Err(fail(message)),
             Err(_) => return Err(fail("步骤超时".to_owned())),
         };
-        let value = match interpret_output(value, output) {
+        let normalize = |value: Value| -> Result<Value, String> {
+            let value = interpret_output(value, output)?;
+            if let Some(schema) = &schema {
+                validate_output(schema, &value)?;
+            }
+            Ok(value)
+        };
+        let value = match normalize(value) {
             Ok(value) => value,
             Err(first) if output == OutputFormat::Json => {
-                // 解析失败重试一次；把错误原文回给子代理，避免它继续猜格式。
-                let retry_prompt =
-                    format!("{prompt}\n\n上一次输出无法解析为 JSON：{first}。请只返回合法 JSON。");
+                // 解析/schema 失败重试一次；把错误原文回给子代理，避免它继续猜格式。
+                let retry_prompt = format!(
+                    "{prompt}\n\n上一次输出不符合要求：{first}。请按上面的 JSON Schema 只返回合法 JSON。"
+                );
                 let retry = tokio::time::timeout(
                     Duration::from_secs(self.limits.step_timeout_s.max(1)),
                     self.host.run_agent(make_request(retry_prompt)),
@@ -522,19 +533,15 @@ impl RunState<'_> {
                     Ok(Err(HostError::Failed(message))) => return Err(fail(message)),
                     Err(_) => return Err(fail("重试超时".to_owned())),
                 };
-                interpret_output(retry_value, output)
+                normalize(retry_value)
                     .map_err(|second| fail(format!("{first}；重试后仍失败：{second}")))?
             }
             Err(err) => return Err(fail(err)),
         };
-        let value = interpret_output(value, output).map_err(&fail)?;
         if value.is_null() {
             // `null` 输出在 continue 模式下会被下游当成"有结果但内容为空"；
             // 必需步骤必须显式失败（issue #309）。
             return Err(fail("步骤输出为 null".to_owned()));
-        }
-        if let Some(schema) = &schema {
-            validate_output(schema, &value).map_err(fail)?;
         }
         Ok(enforce_output_limit(value, self.limits.max_output_bytes))
     }
@@ -646,7 +653,7 @@ mod tests {
                 return Ok(Value::Null);
             }
             if request.prompt.contains("BADJSON") {
-                if request.prompt.contains("上一次输出无法解析") {
+                if request.prompt.contains("上一次输出不符合要求") {
                     return Ok(json!("{\"ok\":true}"));
                 }
                 return Ok(json!("先解释一下，然后没有 JSON"));
@@ -884,7 +891,7 @@ mod tests {
         assert_eq!(outcome.outputs["j"], json!({"ok": true}));
         assert_eq!(host.calls.load(Ordering::SeqCst), 2);
         let prompts = host.prompts.lock().expect("锁未毒化");
-        assert!(prompts[1].contains("上一次输出无法解析"));
+        assert!(prompts[1].contains("上一次输出不符合要求"));
     }
 
     #[tokio::test]
