@@ -407,6 +407,10 @@ export function useSubagentTabs({
     if (agentId !== 'main') {
       refreshSubagentCard(agentId);
       void hydrateTaskStatusIfStale(agentId);
+      // A task opened from the sidebar can be a history-only projection with
+      // no messages (e.g. after reload). The inline task row already hydrates;
+      // the sidebar path must do the same or the pane opens empty.
+      hydrateTranscriptThenRefresh(agentId);
     }
     switchAgent(agentId);
   });
