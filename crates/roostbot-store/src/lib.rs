@@ -23,6 +23,7 @@ pub mod desktop;
 pub mod inbox;
 pub mod insight;
 pub mod integration;
+pub mod knowledge;
 pub mod market;
 pub mod mcp;
 pub mod memory;
@@ -89,6 +90,9 @@ pub use insight::{
 pub use integration::{
     IntegrationAccount, IntegrationStore, IntegrationStoreError, MemoryIntegrationStore,
     NewIntegrationAccount, PgIntegrationStore, UpstreamCooldown,
+};
+pub use knowledge::{
+    KnowledgeLink, KnowledgeNote, KnowledgeStore, MemoryKnowledgeStore, PgKnowledgeStore,
 };
 pub use market::{
     DOWN_AFTER_FAILURES, LimitPoolRow, MarketCacheEntry, MarketHealth, MarketStore,

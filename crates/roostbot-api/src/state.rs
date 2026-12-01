@@ -12,22 +12,23 @@ use roostbot_sandbox::DesktopRuntime;
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BlobStore, BotMarketStore, BotStore,
     ChartAnnotationStore, CodeReviewStore, ComputerStore, DesktopSessionStore, DiskMemoryStore,
-    InboxStore, InsightStore, IntegrationStore, LocalBlobStore, MarketStore, McpSnapshotStore,
-    McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore,
+    InboxStore, InsightStore, IntegrationStore, KnowledgeStore, LocalBlobStore, MarketStore,
+    McpSnapshotStore, McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore,
     MemoryBotMarketStore, MemoryBotStore, MemoryChartAnnotationStore, MemoryCodeReviewStore,
     MemoryComputerStore, MemoryDesktopSessionStore, MemoryInboxStore, MemoryInsightStore,
-    MemoryIntegrationStore, MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore,
-    MemoryOrderStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore,
-    MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore,
-    MemoryUserMcpStore, MemoryUserStore, MemoryUserSubAgentStore, MemoryWorkflowStore,
-    MemoryWorkspaceFilesStore, MemoryWorkspaceStore, OrderStore, PgApprovalStore, PgArtifactStore,
-    PgAutomationStore, PgBotMarketStore, PgBotStore, PgChartAnnotationStore, PgCodeReviewStore,
-    PgComputerStore, PgDesktopSessionStore, PgInboxStore, PgInsightStore, PgIntegrationStore,
-    PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgOrderStore, PgPluginStore, PgShareLinkStore,
-    PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore, PgUserCenterStore,
-    PgUserMcpStore, PgUserStore, PgUserSubAgentStore, PgWorkflowStore, PgWorkspaceFilesStore,
-    PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore,
-    ThreadStore, UserCenterStore, UserMcpStore, UserStore, UserSubAgentStore, WorkflowStore,
+    MemoryIntegrationStore, MemoryKnowledgeStore, MemoryMarketStore, MemoryMcpSnapshotStore,
+    MemoryMcpStore, MemoryOrderStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore,
+    MemoryStore, MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore,
+    MemoryUserCenterStore, MemoryUserMcpStore, MemoryUserStore, MemoryUserSubAgentStore,
+    MemoryWorkflowStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore, OrderStore,
+    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotMarketStore, PgBotStore,
+    PgChartAnnotationStore, PgCodeReviewStore, PgComputerStore, PgDesktopSessionStore,
+    PgInboxStore, PgInsightStore, PgIntegrationStore, PgKnowledgeStore, PgMarketStore,
+    PgMcpSnapshotStore, PgMcpStore, PgOrderStore, PgPluginStore, PgShareLinkStore, PgSkillStore,
+    PgSubAgentStore, PgThreadMetaStore, PgThreadStore, PgUserCenterStore, PgUserMcpStore,
+    PgUserStore, PgUserSubAgentStore, PgWorkflowStore, PgWorkspaceFilesStore, PgWorkspaceStore,
+    PluginStore, ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore,
+    UserCenterStore, UserMcpStore, UserStore, UserSubAgentStore, WorkflowStore,
     WorkspaceFilesStore, WorkspaceStore,
 };
 use roostbot_tools::{CommandJobStore, PtcRunStore};
@@ -142,6 +143,8 @@ pub struct Stores {
     pub workflow: Arc<dyn WorkflowStore>,
     /// 用户级子代理模版（#315）：custom / override 行。builtin base 编在二进制里。
     pub user_subagent: Arc<dyn UserSubAgentStore>,
+    /// 知识库派生索引（#107 P1，ADR 0051）。文件是真相，这里只是可重建缓存。
+    pub knowledge: Arc<dyn KnowledgeStore>,
 }
 
 impl Stores {
@@ -185,6 +188,7 @@ impl Stores {
                 insight: Arc::new(PgInsightStore::new(pool.clone())),
                 workflow: Arc::new(PgWorkflowStore::new(pool.clone())),
                 user_subagent: Arc::new(PgUserSubAgentStore::new(pool.clone())),
+                knowledge: Arc::new(PgKnowledgeStore::new(pool.clone())),
             }
         } else {
             let memory_snapshots = Arc::new(MemoryMcpSnapshotStore::new());
@@ -224,6 +228,7 @@ impl Stores {
                 insight: Arc::new(MemoryInsightStore::new()),
                 workflow: Arc::new(MemoryWorkflowStore::new()),
                 user_subagent: Arc::new(MemoryUserSubAgentStore::new()),
+                knowledge: Arc::new(MemoryKnowledgeStore::new()),
             }
         }
     }

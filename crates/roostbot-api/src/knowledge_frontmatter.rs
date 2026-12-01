@@ -221,6 +221,124 @@ pub fn text(map: &Map<String, Value>, key: &str) -> Option<String> {
     map.get(key)?.as_str().map(str::to_owned)
 }
 
+/// issue #107 定义的 note 类型。`type` 缺失时按 `note` 处理。
+pub const NOTE_TYPES: &[&str] = &[
+    "entity",
+    "sector",
+    "concept",
+    "regime",
+    "causal_chain",
+    "daily",
+    "note",
+];
+
+/// `confidence` 的合法取值（issue #107）。
+const CONFIDENCE_LEVELS: &[&str] = &["high", "medium", "low"];
+
+/// PUT note 校验通过后的结构化字段。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Validated {
+    /// 缺失时是 `note`。
+    pub note_type: String,
+    pub title: Option<String>,
+    pub symbols: Vec<String>,
+    pub sectors: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+/// 校验一篇待写入的 note（`PUT /knowledge/notes/{path}` 的准入）。
+///
+/// 规则来自 issue #107 / ADR 0051：
+/// - frontmatter 必须是本模块支持的子集；有 `---` 但解析失败 → 拒绝（不是静默忽略）；
+/// - `type` 缺失按 `note`；出现则必须是 [`NOTE_TYPES`] 之一；
+/// - `type: entity` 必须至少有一个 `symbols`（个股关联不能靠正文猜）；
+/// - `type: sector` 必须至少有一个 `sectors`；
+/// - `confidence` 出现时必须是 `high | medium | low`。
+///
+/// 错误是给调用方看的**中文原因**，HTTP 状态码由路由层决定（400）。
+pub fn validate(content: &str) -> Result<Validated, String> {
+    let frontmatter = parse(content);
+    let map = match &frontmatter {
+        Frontmatter::Absent => {
+            return Ok(Validated {
+                note_type: "note".to_owned(),
+                title: None,
+                symbols: Vec::new(),
+                sectors: Vec::new(),
+                tags: Vec::new(),
+            });
+        }
+        Frontmatter::Parsed(map) => map,
+        Frontmatter::Invalid => {
+            return Err(
+                "frontmatter 不是受支持的 YAML 子集（检查闭合行 / 嵌套映射 / 引号）".to_owned(),
+            );
+        }
+    };
+
+    if map.get("type").is_some() && text(map, "type").is_none() {
+        return Err("type 必须是字符串".to_owned());
+    }
+    let note_type = text(map, "type").unwrap_or_else(|| "note".to_owned());
+    if !NOTE_TYPES.contains(&note_type.as_str()) {
+        return Err(format!(
+            "type 必须是 {} 之一，实际是 {note_type}",
+            NOTE_TYPES.join(" | ")
+        ));
+    }
+
+    if let Some(confidence) = map.get("confidence") {
+        let value = confidence
+            .as_str()
+            .ok_or_else(|| "confidence 必须是字符串".to_owned())?;
+        if !CONFIDENCE_LEVELS.contains(&value) {
+            return Err(format!(
+                "confidence 必须是 {} 之一，实际是 {value}",
+                CONFIDENCE_LEVELS.join(" | ")
+            ));
+        }
+    }
+
+    let symbols = strings(map, "symbols");
+    let sectors = strings(map, "sectors");
+    if note_type == "entity" && symbols.is_empty() {
+        return Err("type: entity 必须在 frontmatter.symbols 里至少写一个股票代码".to_owned());
+    }
+    if note_type == "sector" && sectors.is_empty() {
+        return Err("type: sector 必须在 frontmatter.sectors 里至少写一个板块".to_owned());
+    }
+
+    Ok(Validated {
+        note_type,
+        title: text(map, "title").filter(|title| !title.trim().is_empty()),
+        symbols,
+        sectors,
+        tags: strings(map, "tags"),
+    })
+}
+
+/// frontmatter 围栏之后的正文；没有围栏（或围栏未闭合）时返回整篇。
+#[must_use]
+pub fn body_after_frontmatter(content: &str) -> &str {
+    let mut offset = 0usize;
+    let mut seen_open = false;
+    for line in content.split_inclusive('\n') {
+        if !seen_open {
+            if line.trim() != FENCE {
+                return content;
+            }
+            seen_open = true;
+            offset += line.len();
+            continue;
+        }
+        offset += line.len();
+        if line.trim() == FENCE {
+            return &content[offset..];
+        }
+    }
+    content
+}
+
 /// 取一个字符串数组字段。数组取全部字符串元素；写成单个字符串也当一行（容忍
 /// `symbols: 600519.SH` 这种手写）；缺失 → 空。
 #[must_use]

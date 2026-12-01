@@ -463,6 +463,8 @@ impl KnowledgeSearchService for ApiKnowledgeSearch {
             Query(SearchQuery {
                 q: query.to_owned(),
                 limit: Some(limit),
+                symbol: None,
+                sector: None,
             }),
         )
         .await

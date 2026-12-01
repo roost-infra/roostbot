@@ -8,14 +8,19 @@
 //! 没有新表：文件是真相，和批次 1 的文件接口共用 `LocalFs` 的路径校验。
 //! 写 note 走 `PUT /workspaces/{id}/files/write`（路径 `knowledge/...`），这里只读。
 
+use std::collections::{BTreeSet, HashMap};
+
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::Method;
-use axum::routing::get;
-use chrono::{SecondsFormat, Utc};
+use axum::routing::{delete, get, post, put};
+use chrono::{DateTime, SecondsFormat, Utc};
+use roostbot_core::WorkspaceId;
+use roostbot_store::{KnowledgeLink, KnowledgeNote};
 use roostbot_tools::{EntryKind, FileSystem};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::auth::Principal;
 use crate::error::ApiError;
@@ -31,8 +36,27 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/knowledge/notes/{*path}", || {
         get(get_note)
     }),
+    // issue 写作 `POST /notes/{path}/rename`，但 axum/matchit 的 wildcard 必须是最后一段，
+    // 所以改名走固定路径 + JSON body `{from,to}`（ADR 0051）。
+    route(Method::POST, "/api/v1/knowledge/notes/rename", || {
+        post(rename_note)
+    }),
+    route(Method::PUT, "/api/v1/knowledge/notes/{*path}", || {
+        put(put_note)
+    }),
+    route(Method::DELETE, "/api/v1/knowledge/notes/{*path}", || {
+        delete(delete_note)
+    }),
     route(Method::GET, "/api/v1/knowledge/search", || get(search)),
     route(Method::GET, "/api/v1/knowledge/related", || get(related)),
+    route(Method::GET, "/api/v1/knowledge/backlinks", || {
+        get(backlinks)
+    }),
+    route(Method::GET, "/api/v1/knowledge/graph", || get(graph)),
+    // 显式对账：索引可删可重建（启动任务也可调同一实现，见 ADR 0051）。
+    route(Method::POST, "/api/v1/knowledge/reconcile", || {
+        post(reconcile)
+    }),
     route(Method::GET, "/api/v1/knowledge/summary", || get(summary)),
 ];
 
@@ -59,6 +83,40 @@ const MAX_RELATED_LIMIT: usize = 200;
 const MAX_RELATED_FILES: usize = 2000;
 /// 摘要里展示的单条 snippet 上限（字符）。
 const MAX_SNIPPET_CHARS: usize = 200;
+/// `/graph?depth=` 的默认 / 上限跳数（一跳 = 走过一条 link 边）。
+const DEFAULT_GRAPH_DEPTH: u32 = 1;
+const MAX_GRAPH_DEPTH: u32 = 4;
+
+/// PUT note 的请求体：完整的 markdown（含 frontmatter）。`text` 是 GET 响应里的别名。
+#[derive(Debug, Deserialize)]
+pub struct WriteNoteBody {
+    #[serde(alias = "text")]
+    pub content: String,
+}
+
+/// POST `/notes/rename` 的请求体。
+#[derive(Debug, Deserialize)]
+pub struct RenameNoteBody {
+    pub from: String,
+    pub to: String,
+}
+
+/// `GET /backlinks?path=`。
+#[derive(Debug, Deserialize)]
+pub struct BacklinksQuery {
+    pub path: String,
+}
+
+/// `GET /graph?symbol=&sector=&depth=`。
+#[derive(Debug, Deserialize, Default)]
+pub struct GraphQuery {
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub sector: Option<String>,
+    #[serde(default)]
+    pub depth: Option<u32>,
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListQuery {
@@ -81,6 +139,11 @@ pub struct SearchQuery {
     pub q: String,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// 可选的 frontmatter 结构化过滤（与关键词是 AND 关系）。
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub sector: Option<String>,
 }
 
 /// `/related` 的查询：`symbol` / `sector` 二选一（两个都给或都不给都是 400）。
@@ -423,6 +486,8 @@ pub async fn search(
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT);
+    let symbol_filter = non_empty(query.symbol.as_deref());
+    let sector_filter = non_empty(query.sector.as_deref());
 
     let workspace = ensure_home_workspace(&state, &principal).await?;
     let fs = workspace_backend(&state, &workspace)?;
@@ -455,15 +520,49 @@ pub async fn search(
         let Ok(result) = fs.read_file(&knowledge_path(path), 1, None).await else {
             continue;
         };
+        // 结构化过滤是**额外**条件：命中关键词、且 frontmatter 的 symbols/sectors
+        // 同时包含过滤值，才算一条结果。没有过滤时不解析 frontmatter（保持旧成本）。
+        let mut item = None;
+        let filtered = symbol_filter.is_some() || sector_filter.is_some();
+        let frontmatter = filtered
+            .then(|| knowledge_frontmatter::parse(&result.content))
+            .and_then(|parsed| parsed.map().cloned());
+        if filtered {
+            let Some(map) = frontmatter.as_ref() else {
+                continue;
+            };
+            if let Some(symbol) = &symbol_filter
+                && !knowledge_frontmatter::strings(map, "symbols")
+                    .iter()
+                    .any(|value| value == symbol)
+            {
+                continue;
+            }
+            if let Some(sector) = &sector_filter
+                && !knowledge_frontmatter::strings(map, "sectors")
+                    .iter()
+                    .any(|value| value == sector)
+            {
+                continue;
+            }
+        }
         if let Some(line) = result
             .content
             .lines()
             .find(|line| line.to_lowercase().contains(&needle))
         {
-            items.push(json!({
+            let mut hit = json!({
                 "path": path,
                 "snippet": snippet_for(line),
-            }));
+            });
+            if let Some(map) = frontmatter.as_ref() {
+                hit["symbols"] = json!(knowledge_frontmatter::strings(map, "symbols"));
+                hit["sectors"] = json!(knowledge_frontmatter::strings(map, "sectors"));
+            }
+            item = Some(hit);
+        }
+        if let Some(item) = item {
+            items.push(item);
         }
     }
 
@@ -478,6 +577,7 @@ pub async fn search(
         "total": total,
         "scanned": scanned,
         "truncated": truncated,
+        "filters": { "symbol": symbol_filter, "sector": sector_filter },
     })))
 }
 
@@ -683,6 +783,832 @@ pub async fn summary(
     })))
 }
 
+// ---------------------------------------------------------------- P1：写入 + 索引
+
+/// frontmatter 校验失败 → 400，`detail.code = frontmatter_invalid`。
+fn frontmatter_error(reason: String) -> ApiError {
+    ApiError::Structured {
+        status: axum::http::StatusCode::BAD_REQUEST,
+        message: format!("frontmatter 校验失败: {reason}"),
+        detail: json!({ "code": "frontmatter_invalid", "reason": reason }),
+    }
+}
+
+/// 可写的 note 路径：仍走 [`note_relative`] 的越界判定，并限制为 markdown。
+fn note_write_relative(raw: &str) -> Result<String, ApiError> {
+    let rel = note_relative(raw)?;
+    if !is_markdown(&rel) {
+        return Err(ApiError::PathInvalid {
+            reason: "note 路径必须以 .md 结尾".to_owned(),
+        });
+    }
+    Ok(rel)
+}
+
+/// 读整篇 note：优先整份读；超过读取上限时退回分页读（索引接受截断正文）。
+async fn read_note_content(fs: &roostbot_tools::LocalFs, path: &str) -> Result<String, ApiError> {
+    let rel = knowledge_path(path);
+    match fs.read_whole_file(&rel).await {
+        Ok(content) => Ok(content),
+        Err(whole_error) => match fs.read_file(&rel, 1, None).await {
+            Ok(result) => Ok(result.content),
+            Err(_) => Err(map_file_error(whole_error)),
+        },
+    }
+}
+
+/// 读**整篇** note，供写回路径使用：不返回截断正文，超过整读上限 / 二进制 /
+/// 非 UTF-8 一律报错。
+///
+/// [`read_note_content`] 对索引读取可以退回分页截断；但 rename 与修链会把读到的
+/// 正文写回磁盘，拿半篇正文覆盖就是数据丢失，所以写回路径必须整份读取。
+async fn read_note_content_full(
+    fs: &roostbot_tools::LocalFs,
+    path: &str,
+) -> Result<String, ApiError> {
+    fs.read_whole_file(&knowledge_path(path))
+        .await
+        .map_err(map_file_error)
+}
+
+/// 工作区里所有 markdown note 的相对路径（相对 `knowledge/`，按目录列举顺序）。
+async fn list_markdown_paths(fs: &roostbot_tools::LocalFs) -> Result<Vec<String>, ApiError> {
+    let listing = match fs.list_dir(KNOWLEDGE_DIR, MAX_DEPTH).await {
+        Ok(listing) => listing,
+        Err(roostbot_agent::tool::ToolError::NotFound(_)) => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(map_file_error(err)),
+    };
+    Ok(listing
+        .entries
+        .into_iter()
+        .filter(|entry| entry.kind == EntryKind::File && is_markdown(&entry.path))
+        .map(|entry| entry.path)
+        .collect())
+}
+
+fn content_hash(content: &str) -> String {
+    let digest = Sha256::digest(content.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// 文件 mtime；读不到就退回当前时间（索引只需要一个可排序的时间）。
+async fn file_updated_at(root: &std::path::Path, workspace_rel: &str) -> DateTime<Utc> {
+    tokio::fs::metadata(root.join(workspace_rel))
+        .await
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .map_or_else(Utc::now, DateTime::<Utc>::from)
+}
+
+/// 一篇正文 → 索引行。标题 / 类型 / 关联字段都从 frontmatter 取，缺省用文件名/`note`。
+fn note_from_content(path: &str, content: &str, updated_at: DateTime<Utc>) -> KnowledgeNote {
+    let frontmatter = knowledge_frontmatter::parse(content);
+    let map = frontmatter.map();
+    let title = map
+        .and_then(|map| knowledge_frontmatter::text(map, "title"))
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| note_title(content, path));
+    let note_type = map
+        .and_then(|map| knowledge_frontmatter::text(map, "type"))
+        .unwrap_or_else(|| "note".to_owned());
+    let strings = |key: &str| {
+        map.map(|map| knowledge_frontmatter::strings(map, key))
+            .unwrap_or_default()
+    };
+    KnowledgeNote {
+        path: path.to_owned(),
+        title,
+        note_type,
+        frontmatter: frontmatter.to_json(),
+        body: knowledge_frontmatter::body_after_frontmatter(content).to_owned(),
+        content_hash: content_hash(content),
+        symbols: strings("symbols"),
+        sectors: strings("sectors"),
+        tags: strings("tags"),
+        updated_at,
+    }
+}
+
+/// 提取 `[[...]]` 的原始目标（含 `#anchor` / `|alias`，由调用方再拆）。
+fn raw_wikilinks(content: &str) -> Vec<&str> {
+    let bytes = content.as_bytes();
+    let mut links = Vec::new();
+    let mut index = 0usize;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'[' && bytes[index + 1] == b'[' {
+            let after = &content[index + 2..];
+            if let Some(end) = after.find("]]") {
+                let inner = &after[..end];
+                links.push(inner.split_once('|').map_or(inner, |(target, _)| target));
+                index += 2 + end + 2;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    links
+}
+
+/// 把 wikilink 目标解析成 note 路径（带 `.md`）。
+///
+/// - 带锚点（`#标题`）只取锚点前的部分；
+/// - 有扩展名但不是 `.md` → 附件，不是 note（`None`）；
+/// - 无扩展名 → 补 `.md`；无目录的短链接按文件名在所有 note 里唯一匹配。
+fn resolve_note_target(raw: &str, known: &[String]) -> Option<String> {
+    let target = raw
+        .split('#')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_matches('/');
+    let target = target.strip_prefix("knowledge/").unwrap_or(target);
+    if target.is_empty() {
+        return None;
+    }
+    let file = target.rsplit('/').next().unwrap_or(target);
+    if file.contains('.') {
+        return target
+            .to_ascii_lowercase()
+            .ends_with(".md")
+            .then(|| target.to_owned());
+    }
+    let candidate = format!("{target}.md");
+    if known.iter().any(|path| path == &candidate) {
+        return Some(candidate);
+    }
+    if !target.contains('/') {
+        // `[[贵州茅台]]`：Obsidian 的短链接。唯一命中才采用，避免歧义命中别人。
+        let mut matches = known
+            .iter()
+            .filter(|path| path.rsplit('/').next() == Some(candidate.as_str()));
+        if let Some(first) = matches.next()
+            && matches.next().is_none()
+        {
+            return Some(first.clone());
+        }
+    }
+    Some(candidate)
+}
+
+/// 一篇 note 的出链：正文 wikilink + frontmatter.symbols + frontmatter.sectors。
+fn note_links(path: &str, content: &str, known: &[String]) -> Vec<KnowledgeLink> {
+    let mut edges: BTreeSet<(String, &'static str)> = BTreeSet::new();
+    for raw in raw_wikilinks(content) {
+        if let Some(target) = resolve_note_target(raw, known) {
+            edges.insert((target, "wikilink"));
+        }
+    }
+    if let Some(map) = knowledge_frontmatter::parse(content).map() {
+        for symbol in knowledge_frontmatter::strings(map, "symbols") {
+            if !symbol.trim().is_empty() {
+                edges.insert((symbol, "symbol"));
+            }
+        }
+        for sector in knowledge_frontmatter::strings(map, "sectors") {
+            if !sector.trim().is_empty() {
+                edges.insert((sector, "sector"));
+            }
+        }
+    }
+    edges
+        .into_iter()
+        .map(|(to_path, kind)| KnowledgeLink {
+            from_path: path.to_owned(),
+            to_path,
+            kind: kind.to_owned(),
+        })
+        .collect()
+}
+
+/// 全量扫描 `knowledge/` → 索引行 + 边。读不出来的单篇跳过，不整次失败。
+async fn scan_index(
+    fs: &roostbot_tools::LocalFs,
+) -> Result<(Vec<KnowledgeNote>, Vec<KnowledgeLink>), ApiError> {
+    let paths = list_markdown_paths(fs).await?;
+    let mut notes = Vec::with_capacity(paths.len());
+    let mut links = Vec::new();
+    for path in &paths {
+        let Ok(content) = read_note_content(fs, path).await else {
+            continue;
+        };
+        let updated_at = file_updated_at(fs.root(), &knowledge_path(path)).await;
+        notes.push(note_from_content(path, &content, updated_at));
+        links.extend(note_links(path, &content, &paths));
+    }
+    Ok((notes, links))
+}
+
+/// 写一篇后同步索引。**失败只记日志**：文件已经写成功，索引可以 reconcile 重建。
+async fn sync_single_note(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    fs: &roostbot_tools::LocalFs,
+    path: &str,
+    content: &str,
+    updated_at: DateTime<Utc>,
+) -> bool {
+    let known = match list_markdown_paths(fs).await {
+        Ok(known) => known,
+        Err(err) => {
+            tracing::warn!(path, error = ?err, "知识库索引同步失败：列目录失败");
+            return false;
+        }
+    };
+    let note = note_from_content(path, content, updated_at);
+    let links = note_links(path, content, &known);
+    match state
+        .stores
+        .knowledge
+        .upsert_note(workspace_id, note, links)
+        .await
+    {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(path, error = %err, "知识库索引同步失败：文件已写入，索引待 reconcile");
+            false
+        }
+    }
+}
+
+/// 索引为空但文件存在（例如用户经由文件接口写入）时，先按文件重建一次。
+async fn ensure_index(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    fs: &roostbot_tools::LocalFs,
+) -> Result<(), ApiError> {
+    if !state
+        .stores
+        .knowledge
+        .list_notes(workspace_id)
+        .await?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let (notes, links) = scan_index(fs).await?;
+    if notes.is_empty() {
+        return Ok(());
+    }
+    state
+        .stores
+        .knowledge
+        .replace_workspace(workspace_id, notes, links)
+        .await?;
+    Ok(())
+}
+
+/// 重写正文里指向 `from` 的 wikilink 目标为 `to`（保留 alias / anchor / 原扩展名风格）。
+fn rewrite_wikilinks(content: &str, from: &str, to: &str, known: &[String]) -> (String, usize) {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    let mut count = 0usize;
+    while let Some(start) = rest.find("[[") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else {
+            out.push_str(&rest[start..]);
+            return (out, count);
+        };
+        let inner = &after[..end];
+        let (target_part, alias) = match inner.find('|') {
+            Some(index) => (&inner[..index], &inner[index..]),
+            None => (inner, ""),
+        };
+        let (target, anchor) = match target_part.split_once('#') {
+            Some((target, anchor)) => (target, Some(anchor)),
+            None => (target_part, None),
+        };
+        if resolve_note_target(target, known).as_deref() == Some(from) {
+            let mut rewritten = if target.trim().to_ascii_lowercase().ends_with(".md") {
+                to.to_owned()
+            } else {
+                to.strip_suffix(".md").unwrap_or(to).to_owned()
+            };
+            if let Some(anchor) = anchor {
+                rewritten.push('#');
+                rewritten.push_str(anchor);
+            }
+            out.push_str("[[");
+            out.push_str(&rewritten);
+            out.push_str(alias);
+            out.push_str("]]");
+            count += 1;
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    (out, count)
+}
+
+/// `PUT /api/v1/knowledge/notes/{path}`：新建 / 覆盖一篇 note。
+///
+/// 顺序是**先文件、后索引**：文件写失败直接返回错误；索引失败返回
+/// `indexed=false`，文件仍然生效（ADR 0051「文件是真相」）。
+pub async fn put_note(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(path): AxumPath<String>,
+    Json(body): Json<WriteNoteBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let fs = workspace_backend(&state, &workspace)?;
+
+    let rel = note_write_relative(&path)?;
+    let validated = knowledge_frontmatter::validate(&body.content).map_err(frontmatter_error)?;
+    let workspace_rel = knowledge_path(&rel);
+    let existed = fs.read_file(&workspace_rel, 1, None).await.is_ok();
+    fs.write_file(&workspace_rel, &body.content, true)
+        .await
+        .map_err(map_file_error)?;
+
+    let updated_at = Utc::now();
+    let indexed =
+        sync_single_note(&state, workspace.id, &fs, &rel, &body.content, updated_at).await;
+    let title = validated
+        .title
+        .unwrap_or_else(|| note_title(&body.content, &rel));
+
+    Ok(Json(json!({
+        "root": KNOWLEDGE_DIR,
+        "path": rel,
+        "created": !existed,
+        "overwritten": existed,
+        "title": title,
+        "type": validated.note_type,
+        "symbols": validated.symbols,
+        "sectors": validated.sectors,
+        "tags": validated.tags,
+        "updated": updated_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "indexed": indexed,
+    })))
+}
+
+/// `DELETE /api/v1/knowledge/notes/{path}`：删文件 + 删索引行。
+pub async fn delete_note(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(path): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let fs = workspace_backend(&state, &workspace)?;
+
+    let rel = note_relative(&path)?;
+    fs.remove(&knowledge_path(&rel))
+        .await
+        .map_err(map_file_error)?;
+    let indexed = match state.stores.knowledge.delete_note(workspace.id, &rel).await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(path = %rel, error = %err, "知识库索引删除失败：文件已删除，索引待 reconcile");
+            false
+        }
+    };
+    Ok(Json(json!({
+        "root": KNOWLEDGE_DIR,
+        "path": rel,
+        "deleted": true,
+        "indexed": indexed,
+    })))
+}
+
+/// rename 的文件层写计划：**所有读取都先做完**，之后才允许写。
+///
+/// 读失败（含超过整读上限）时磁盘还没有任何改动；写阶段失败则按计划回滚。
+struct RenamePlan {
+    to: String,
+    /// 源笔记的完整正文。
+    content: String,
+    /// 需要改写 wikilink 的引用方。
+    rewrites: Vec<LinkRewrite>,
+}
+
+/// 一篇引用方 note 的修链结果；`before` 留着失败回滚用。
+struct LinkRewrite {
+    path: String,
+    before: String,
+    after: String,
+    links: usize,
+}
+
+/// 计算 rename 的完整写计划。**任何读取都在写入之前完成**：
+/// 读不到完整正文（> 1 MiB / 二进制 / 非 UTF-8 / I/O 失败）时直接失败，
+/// 磁盘保持原状，不会被截断正文或半套修链污染。
+async fn plan_rename(
+    fs: &roostbot_tools::LocalFs,
+    from: &str,
+    to: &str,
+) -> Result<RenamePlan, ApiError> {
+    // 写回路径必须整份读取：截断正文写进新文件就是丢内容。
+    let content = read_note_content_full(fs, from).await?;
+    // 只有 NotFound 才代表"目标不存在"；其它错误（权限 / 目录 / I/O）不能
+    // 当成不存在去覆盖——否则会静默踩掉一个无关的文件。
+    match fs.read_file(&knowledge_path(to), 1, None).await {
+        Ok(_) => return Err(ApiError::Conflict(format!("目标 note 已存在: {to}"))),
+        Err(roostbot_agent::tool::ToolError::NotFound(_)) => {}
+        Err(err) => return Err(map_file_error(err)),
+    }
+
+    // 修链以**旧路径集合**解析目标（此时旧文件还在，短链接仍能唯一命中）。
+    let known = list_markdown_paths(fs).await?;
+    let mut rewrites = Vec::new();
+    for other in known
+        .iter()
+        .filter(|path| path.as_str() != from && path.as_str() != to)
+    {
+        // 引用方也要整份读取：读不到完整正文就失败，不拿截断正文覆盖别人。
+        let before = read_note_content_full(fs, other).await?;
+        let (after, links) = rewrite_wikilinks(&before, from, to, &known);
+        if links > 0 && after != before {
+            rewrites.push(LinkRewrite {
+                path: other.clone(),
+                before,
+                after,
+                links,
+            });
+        }
+    }
+    Ok(RenamePlan {
+        to: to.to_owned(),
+        content,
+        rewrites,
+    })
+}
+
+/// 按计划落盘：先写目标（内容先安全落地），再修链，最后删源文件。
+///
+/// 任一步失败都回滚已生效的改动，磁盘回到改名前的状态；同一个请求因此可以
+/// 安全重试（不会因为目标文件残留而 409）。
+async fn apply_rename(
+    fs: &roostbot_tools::LocalFs,
+    from: &str,
+    plan: &RenamePlan,
+) -> Result<usize, ApiError> {
+    fs.write_file(&knowledge_path(&plan.to), &plan.content, true)
+        .await
+        .map_err(map_file_error)?;
+
+    let mut applied: Vec<&LinkRewrite> = Vec::with_capacity(plan.rewrites.len());
+    for rewrite in &plan.rewrites {
+        if let Err(err) = fs
+            .write_file(&knowledge_path(&rewrite.path), &rewrite.after, true)
+            .await
+        {
+            return Err(rollback_after_failure(fs, plan, &applied, err).await);
+        }
+        applied.push(rewrite);
+    }
+    match fs.remove(&knowledge_path(from)).await {
+        Ok(_) => {}
+        // 源文件已经被别处删掉（例如同一个改名被并发完成）：目标已持有正文，
+        // 按成功处理，避免回滚把唯一一份内容删掉。
+        Err(roostbot_agent::tool::ToolError::NotFound(_)) => {
+            tracing::debug!(from = %from, "改名时源文件已不存在，按成功处理");
+        }
+        Err(err) => return Err(rollback_after_failure(fs, plan, &applied, err).await),
+    }
+    Ok(plan.rewrites.iter().map(|rewrite| rewrite.links).sum())
+}
+
+/// 失败后回滚：逆序还原已改写的引用方，再删掉本次新写的目标文件。
+///
+/// 只覆盖"内容仍是我们写的那一份"的文件：并发修改别人的正文比保留半套状态更糟。
+/// 回滚自身失败时返回 500 并在消息里列出未恢复的步骤（此时磁盘需要人工核对）；
+/// 回滚成功则原样返回本次失败的 HTTP 映射。
+async fn rollback_after_failure(
+    fs: &roostbot_tools::LocalFs,
+    plan: &RenamePlan,
+    applied: &[&LinkRewrite],
+    cause: roostbot_agent::tool::ToolError,
+) -> ApiError {
+    let mut problems = Vec::new();
+    for rewrite in applied.iter().rev() {
+        let rel = knowledge_path(&rewrite.path);
+        let path = rewrite.path.as_str();
+        match fs.read_whole_file(&rel).await {
+            Ok(current) if current == rewrite.after => {
+                if let Err(err) = fs.write_file(&rel, &rewrite.before, true).await {
+                    problems.push(format!("恢复 {path} 失败: {err:?}"));
+                }
+            }
+            Ok(_) => problems.push(format!("{path} 已被并发修改，未回滚")),
+            Err(err) => problems.push(format!("回滚前读取 {path} 失败: {err:?}")),
+        }
+    }
+    let dest = knowledge_path(&plan.to);
+    let to = plan.to.as_str();
+    match fs.read_whole_file(&dest).await {
+        Ok(current) if current == plan.content => {
+            if let Err(err) = fs.remove(&dest).await {
+                problems.push(format!("删除目标 {to} 失败: {err:?}"));
+            }
+        }
+        Ok(_) => problems.push(format!("目标 {to} 已被并发修改，未删除")),
+        // 没写成就没有可删的；其余错误留给下面的 500。
+        Err(roostbot_agent::tool::ToolError::NotFound(_)) => {}
+        Err(err) => problems.push(format!("回滚前读取目标 {to} 失败: {err:?}")),
+    }
+
+    let error = map_file_error(cause);
+    if problems.is_empty() {
+        return error;
+    }
+    tracing::error!(
+        to = %plan.to,
+        error = %error.detail(),
+        problems = ?problems,
+        "知识库改名失败且回滚未完成"
+    );
+    ApiError::Internal(format!(
+        "改名失败（{}）；回滚未完成：{}",
+        error.detail(),
+        problems.join("；")
+    ))
+}
+
+/// `POST /api/v1/knowledge/notes/rename`（body `{from,to}`）：改名并修所有 `[[...]]`。
+///
+/// 顺序：**读完整计划**（源笔记 + 所有引用方的完整正文）→ 写新文件 → 重写其它
+/// note 的 wikilink → 删旧文件 → 全量重建索引。文件阶段任一步失败都会回滚，
+/// 磁盘回到改名前的状态，重试是安全的；写回只用完整正文，绝不写截断内容。
+pub async fn rename_note(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<RenameNoteBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let fs = workspace_backend(&state, &workspace)?;
+
+    let from = note_relative(&body.from)?;
+    let to = note_write_relative(&body.to)?;
+    if from == to {
+        return Err(ApiError::BadRequest("from 与 to 不能相同".to_owned()));
+    }
+    let plan = plan_rename(&fs, &from, &to).await?;
+    let updated_links = apply_rename(&fs, &from, &plan).await?;
+
+    // 改名会改动多篇文件，直接全量重建索引（幂等，且不会残留旧路径的边）。
+    let (notes, links) = scan_index(&fs).await?;
+    let indexed = match state
+        .stores
+        .knowledge
+        .replace_workspace(workspace.id, notes, links)
+        .await
+    {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(from = %from, to = %to, error = %err, "知识库索引重建失败：文件已改名，索引待 reconcile");
+            false
+        }
+    };
+
+    Ok(Json(json!({
+        "root": KNOWLEDGE_DIR,
+        "from": from,
+        "to": to,
+        "updated_links": updated_links,
+        "indexed": indexed,
+    })))
+}
+
+/// `GET /api/v1/knowledge/backlinks?path=`：谁指向这篇 note。
+pub async fn backlinks(
+    State(state): State<AppState>,
+    principal: Principal,
+    Query(query): Query<BacklinksQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let fs = workspace_backend(&state, &workspace)?;
+    let rel = note_relative(&query.path)?;
+    ensure_index(&state, workspace.id, &fs).await?;
+
+    let notes: HashMap<String, KnowledgeNote> = state
+        .stores
+        .knowledge
+        .list_notes(workspace.id)
+        .await?
+        .into_iter()
+        .map(|note| (note.path.clone(), note))
+        .collect();
+    let links = state.stores.knowledge.backlinks(workspace.id, &rel).await?;
+    let items: Vec<Value> = links
+        .iter()
+        .filter_map(|link| {
+            let note = notes.get(&link.from_path)?;
+            Some(json!({
+                "path": note.path,
+                "title": note.title,
+                "type": note.note_type,
+                "kind": link.kind,
+            }))
+        })
+        .collect();
+    let total = items.len();
+    Ok(Json(json!({
+        "root": KNOWLEDGE_DIR,
+        "path": rel,
+        "items": items.clone(),
+        // 与 `notes`/`hits` 一样保留双键，前端可读 `backlinks`。
+        "backlinks": items,
+        "total": total,
+        "truncated": false,
+    })))
+}
+
+fn note_node_id(path: &str) -> String {
+    format!("note:{path}")
+}
+
+fn symbol_node_id(symbol: &str) -> String {
+    format!("symbol:{symbol}")
+}
+
+fn sector_node_id(sector: &str) -> String {
+    format!("sector:{sector}")
+}
+
+/// 一条边的两个端点 id（note → note / symbol / sector）。
+fn link_endpoints(link: &KnowledgeLink) -> (String, String) {
+    let from = note_node_id(&link.from_path);
+    let to = match link.kind.as_str() {
+        "symbol" => symbol_node_id(&link.to_path),
+        "sector" => sector_node_id(&link.to_path),
+        _ => note_node_id(&link.to_path),
+    };
+    (from, to)
+}
+
+fn note_label(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches(".md")
+        .to_owned()
+}
+
+/// `GET /api/v1/knowledge/graph?symbol=&sector=&depth=`。
+///
+/// 节点 = note / symbol / sector；边 = wikilink / symbol / sector。带 `symbol` 或
+/// `sector` 时从命中的 note 出发按 `depth` 跳扩展邻域（默认 1 跳，最多 4 跳）。
+pub async fn graph(
+    State(state): State<AppState>,
+    principal: Principal,
+    Query(query): Query<GraphQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let fs = workspace_backend(&state, &workspace)?;
+    ensure_index(&state, workspace.id, &fs).await?;
+
+    let notes = state.stores.knowledge.list_notes(workspace.id).await?;
+    let links = state.stores.knowledge.list_links(workspace.id).await?;
+    let symbol_filter = non_empty(query.symbol.as_deref());
+    let sector_filter = non_empty(query.sector.as_deref());
+    let depth = query
+        .depth
+        .unwrap_or(DEFAULT_GRAPH_DEPTH)
+        .clamp(1, MAX_GRAPH_DEPTH);
+
+    let mut selected: BTreeSet<String> = BTreeSet::new();
+    if symbol_filter.is_none() && sector_filter.is_none() {
+        for note in &notes {
+            selected.insert(note_node_id(&note.path));
+        }
+        for link in &links {
+            let (from, to) = link_endpoints(link);
+            selected.insert(from);
+            selected.insert(to);
+        }
+    } else {
+        let mut starts: BTreeSet<String> = BTreeSet::new();
+        for note in &notes {
+            let symbol_hit = symbol_filter
+                .as_ref()
+                .is_none_or(|symbol| note.symbols.iter().any(|value| value == symbol));
+            let sector_hit = sector_filter
+                .as_ref()
+                .is_none_or(|sector| note.sectors.iter().any(|value| value == sector));
+            if symbol_hit && sector_hit {
+                starts.insert(note_node_id(&note.path));
+            }
+        }
+        let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
+        for link in &links {
+            let (from, to) = link_endpoints(link);
+            adjacency.entry(from.clone()).or_default().push(to.clone());
+            adjacency.entry(to).or_default().push(from);
+        }
+        let mut frontier = starts.clone();
+        selected.extend(starts);
+        for _ in 0..depth {
+            let mut next: BTreeSet<String> = BTreeSet::new();
+            for id in &frontier {
+                if let Some(neighbors) = adjacency.get(id) {
+                    for neighbor in neighbors {
+                        if selected.insert(neighbor.clone()) {
+                            next.insert(neighbor.clone());
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+    }
+
+    let note_by_path: HashMap<&str, &KnowledgeNote> = notes
+        .iter()
+        .map(|note| (note.path.as_str(), note))
+        .collect();
+    let mut nodes = Vec::with_capacity(selected.len());
+    for id in &selected {
+        if let Some(path) = id.strip_prefix("note:") {
+            if let Some(note) = note_by_path.get(path) {
+                nodes.push(json!({
+                    "id": id,
+                    "kind": "note",
+                    "label": note.title,
+                    "path": note.path,
+                    "type": note.note_type,
+                    "symbols": note.symbols,
+                    "sectors": note.sectors,
+                }));
+            } else {
+                // 指向尚未创建的 note：保留悬空节点，前端可以显示成"待创建"。
+                nodes.push(json!({
+                    "id": id,
+                    "kind": "note",
+                    "label": note_label(path),
+                    "path": path,
+                    "missing": true,
+                }));
+            }
+        } else if let Some(symbol) = id.strip_prefix("symbol:") {
+            nodes.push(json!({ "id": id, "kind": "symbol", "label": symbol }));
+        } else if let Some(sector) = id.strip_prefix("sector:") {
+            nodes.push(json!({ "id": id, "kind": "sector", "label": sector }));
+        }
+    }
+
+    let mut edges = Vec::new();
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for link in &links {
+        let (from, to) = link_endpoints(link);
+        if selected.contains(&from)
+            && selected.contains(&to)
+            && seen.insert((from.clone(), to.clone(), link.kind.clone()))
+        {
+            edges.push(json!({ "source": from, "target": to, "kind": link.kind }));
+        }
+    }
+
+    Ok(Json(json!({
+        "root": KNOWLEDGE_DIR,
+        "nodes": nodes,
+        "edges": edges,
+        "total_nodes": nodes.len(),
+        "total_edges": edges.len(),
+        "filters": {
+            "symbol": symbol_filter,
+            "sector": sector_filter,
+            "depth": depth,
+        },
+    })))
+}
+
+/// `POST /api/v1/knowledge/reconcile`：按文件全量重建当前工作区索引。
+pub async fn reconcile(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let fs = workspace_backend(&state, &workspace)?;
+    let (notes, links) = scan_index(&fs).await?;
+    let note_count = notes.len();
+    let link_count = links.len();
+    state
+        .stores
+        .knowledge
+        .replace_workspace(workspace.id, notes, links)
+        .await?;
+    Ok(Json(json!({
+        "root": KNOWLEDGE_DIR,
+        "notes": note_count,
+        "links": link_count,
+        "indexed": true,
+        "generated_at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -725,6 +1651,15 @@ mod tests {
             fs.write_file(path, content, true).await.expect("写 note");
         }
         state
+    }
+
+    /// 取 home 工作区的宿主文件系统（测试里直接造磁盘中间态用）。
+    async fn home_fs(state: &AppState) -> roostbot_tools::LocalFs {
+        let principal = Principal::new(USER);
+        let workspace = ensure_home_workspace(state, &principal)
+            .await
+            .expect("home 工作区");
+        workspace_backend(state, &workspace).expect("工作区文件系统")
     }
 
     async fn get(app: axum::Router, uri: &str, token: Option<&str>) -> (StatusCode, Value) {
@@ -815,5 +1750,503 @@ mod tests {
         let app = crate::router::router(state);
         let (status, _) = get(app, "/api/v1/knowledge/notes/guide.md", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // ------------------------------------------------------------ P1：写 / 索引
+
+    async fn send(
+        app: axum::Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let bytes = body.map_or_else(Vec::new, |value| value.to_string().into_bytes());
+        let response = app
+            .oneshot(request.body(Body::from(bytes)).expect("请求"))
+            .await
+            .expect("响应");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("读体")
+            .to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    const ENTITY_NOTE: &str = "---\n\
+title: 贵州茅台\n\
+type: entity\n\
+symbols: [600519.SH]\n\
+sectors: [白酒]\n\
+tags: [消费]\n\
+---\n\
+# 贵州茅台\n\
+alpha 高端白酒龙头。\n";
+
+    const LINKING_NOTE: &str = "---\n\
+title: 白酒板块\n\
+type: note\n\
+---\n\
+# 白酒板块\n\
+参见 [[entities/a|茅台]]。alpha\n";
+
+    async fn put(app: &axum::Router, path: &str, content: &str) -> (StatusCode, Value) {
+        send(
+            app.clone(),
+            Method::PUT,
+            &format!("/api/v1/knowledge/notes/{path}"),
+            Some("alice"),
+            Some(json!({ "content": content })),
+        )
+        .await
+    }
+
+    /// 6) frontmatter 准入：坏 YAML / 未知 type / entity 缺 symbols / sector 缺 sectors
+    ///    都是 400 `frontmatter_invalid`；合法 entity 写文件并同步索引。
+    #[tokio::test]
+    async fn put_validates_frontmatter_and_indexes() {
+        let state = fixture(None).await;
+        let app = crate::router::router(state);
+
+        for content in [
+            "---\ntype: entity\n没有冒号\n---\n# 坏\n",
+            "---\ntype: unknown\n---\n# 未知类型\n",
+            "---\ntitle: 无代码\ntype: entity\n---\n# 无代码\n",
+            "---\ntitle: 无板块\ntype: sector\n---\n# 无板块\n",
+            "---\ntype: entity\nsymbols: [600519.SH]\nconfidence: certain\n---\n# 置信度\n",
+        ] {
+            let (status, body) = put(&app, "entities/bad.md", content).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["detail"]["code"], "frontmatter_invalid", "{body}");
+        }
+
+        let (status, body) = put(&app, "entities/a.md", ENTITY_NOTE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["created"], true);
+        assert_eq!(body["type"], "entity");
+        assert_eq!(body["symbols"], json!(["600519.SH"]));
+        assert_eq!(body["sectors"], json!(["白酒"]));
+        assert_eq!(body["indexed"], true);
+
+        // 覆盖写：created=false / overwritten=true，仍是 200。
+        let (status, body) = put(&app, "entities/a.md", ENTITY_NOTE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["created"], false);
+        assert_eq!(body["overwritten"], true);
+
+        // 文件是真相：写进去的内容原样可读。
+        let (status, body) = send(
+            app,
+            Method::GET,
+            "/api/v1/knowledge/notes/entities/a.md",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["content"], ENTITY_NOTE);
+    }
+
+    /// 7) PUT 后索引立刻可用：backlinks 命中 wikilink 来源，graph 里有
+    ///    note↔symbol / note↔sector 边。
+    #[tokio::test]
+    async fn index_syncs_on_put_and_feeds_backlinks_and_graph() {
+        let state = fixture(None).await;
+        let app = crate::router::router(state);
+        let (status, body) = put(&app, "entities/a.md", ENTITY_NOTE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = put(&app, "notes/b.md", LINKING_NOTE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = send(
+            app.clone(),
+            Method::GET,
+            "/api/v1/knowledge/backlinks?path=entities/a.md",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1, "{body}");
+        assert_eq!(body["items"][0]["path"], "notes/b.md");
+        assert_eq!(body["items"][0]["kind"], "wikilink");
+        assert_eq!(body["backlinks"], body["items"]);
+
+        let (status, body) = send(
+            app.clone(),
+            Method::GET,
+            "/api/v1/knowledge/backlinks?path=notes/b.md",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 0, "没有入链: {body}");
+
+        let (status, body) = send(
+            app.clone(),
+            Method::GET,
+            "/api/v1/knowledge/graph?symbol=600519.SH",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let nodes = body["nodes"].as_array().expect("nodes");
+        assert!(
+            nodes.iter().any(|node| node["id"] == "note:entities/a.md"),
+            "{body}"
+        );
+        assert!(
+            nodes.iter().any(|node| node["id"] == "symbol:600519.SH"),
+            "{body}"
+        );
+        let edges = body["edges"].as_array().expect("edges");
+        assert!(
+            edges.iter().any(|edge| {
+                edge["source"] == "note:entities/a.md"
+                    && edge["target"] == "symbol:600519.SH"
+                    && edge["kind"] == "symbol"
+            }),
+            "{body}"
+        );
+        assert!(
+            edges.iter().any(|edge| {
+                edge["source"] == "note:entities/a.md"
+                    && edge["target"] == "sector:白酒"
+                    && edge["kind"] == "sector"
+            }),
+            "{body}"
+        );
+        // depth=1 从命中 note 出发，wikilink 的来源也在邻域里。
+        assert!(
+            nodes.iter().any(|node| node["id"] == "note:notes/b.md"),
+            "{body}"
+        );
+    }
+
+    /// 8) 改名：写新文件、修所有 `[[...]]`、重建索引。
+    #[tokio::test]
+    async fn rename_rewrites_links_and_rebuilds_index() {
+        let state = fixture(None).await;
+        let app = crate::router::router(state);
+        let (status, body) = put(&app, "entities/a.md", ENTITY_NOTE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = put(&app, "notes/b.md", LINKING_NOTE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = send(
+            app.clone(),
+            Method::POST,
+            "/api/v1/knowledge/notes/rename",
+            Some("alice"),
+            Some(json!({ "from": "entities/a.md", "to": "entities/c.md" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["updated_links"], 1, "{body}");
+        assert_eq!(body["indexed"], true);
+
+        let (status, _) = send(
+            app.clone(),
+            Method::GET,
+            "/api/v1/knowledge/notes/entities/a.md",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, body) = send(
+            app.clone(),
+            Method::GET,
+            "/api/v1/knowledge/notes/notes/b.md",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("[[entities/c|茅台]]")),
+            "改名后应修链: {body}"
+        );
+
+        let (status, body) = send(
+            app,
+            Method::GET,
+            "/api/v1/knowledge/backlinks?path=entities/c.md",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1, "{body}");
+        assert_eq!(body["items"][0]["path"], "notes/b.md");
+    }
+
+    /// 9) 删除文件 + 索引行；按 symbol 过滤的图不再返回它。
+    #[tokio::test]
+    async fn delete_removes_file_and_index_row() {
+        let state = fixture(None).await;
+        let app = crate::router::router(state);
+        let (status, body) = put(&app, "entities/a.md", ENTITY_NOTE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = send(
+            app.clone(),
+            Method::DELETE,
+            "/api/v1/knowledge/notes/entities/a.md",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], true);
+        assert_eq!(body["indexed"], true);
+
+        let (status, _) = send(
+            app.clone(),
+            Method::GET,
+            "/api/v1/knowledge/notes/entities/a.md",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, body) = send(
+            app,
+            Method::GET,
+            "/api/v1/knowledge/graph?symbol=600519.SH",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["nodes"], json!([]), "{body}");
+    }
+
+    /// 10) 索引可重建：文件接口直接写入（绕过 PUT）时，graph 的懒对账会按文件补索引；
+    ///     显式 reconcile 也返回一致的计数。
+    #[tokio::test]
+    async fn index_rebuilds_from_files_on_demand_and_explicitly() {
+        let state = fixture(Some(("knowledge/entities/d.md", ENTITY_NOTE))).await;
+        let app = crate::router::router(state);
+
+        let (status, body) = send(
+            app.clone(),
+            Method::GET,
+            "/api/v1/knowledge/graph?symbol=600519.SH",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["nodes"]
+                .as_array()
+                .is_some_and(|nodes| nodes.iter().any(|node| node["id"] == "note:entities/d.md")),
+            "索引为空时应先按文件重建: {body}"
+        );
+
+        let (status, body) = send(
+            app,
+            Method::POST,
+            "/api/v1/knowledge/reconcile",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["notes"], 1, "{body}");
+        assert_eq!(body["links"], 2, "symbol + sector 两条边: {body}");
+        assert_eq!(body["indexed"], true);
+    }
+
+    /// 11) search 的 symbol / sector 过滤与关键词是 AND 关系；响应回显 filters。
+    #[tokio::test]
+    async fn search_filters_by_symbol_and_sector() {
+        let state = fixture(None).await;
+        let app = crate::router::router(state);
+        let (status, body) = put(&app, "entities/a.md", ENTITY_NOTE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = put(
+            &app,
+            "notes/plain.md",
+            "---\ntitle: 普通\n---\n# 普通\nalpha\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = send(
+            app.clone(),
+            Method::GET,
+            "/api/v1/knowledge/search?q=alpha&symbol=600519.SH",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1, "{body}");
+        assert_eq!(body["items"][0]["path"], "entities/a.md");
+        assert_eq!(body["items"][0]["symbols"], json!(["600519.SH"]));
+        assert_eq!(body["filters"]["symbol"], "600519.SH");
+
+        let (status, body) = send(
+            app.clone(),
+            Method::GET,
+            "/api/v1/knowledge/search?q=alpha&sector=银行",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 0, "sector 不匹配: {body}");
+
+        let (status, body) = send(
+            app,
+            Method::GET,
+            "/api/v1/knowledge/search?q=alpha&sector=%E7%99%BD%E9%85%92",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1, "{body}");
+        assert_eq!(body["items"][0]["path"], "entities/a.md");
+    }
+
+    /// 12) 写回路径必须整份读取：超过 1 MiB 的源笔记在**写入之前**失败，
+    ///     不会被截断成 256 KiB 再搬到新路径。
+    #[tokio::test]
+    async fn rename_rejects_oversized_source_before_writing() {
+        let state = fixture(Some(("knowledge/notes/b.md", LINKING_NOTE))).await;
+        let fs = home_fs(&state).await;
+        let big = format!(
+            "# 大笔记\n{}",
+            "x".repeat(roostbot_tools::fs::MAX_WRITE_BYTES + 16)
+        );
+        std::fs::write(fs.root().join("knowledge/big.md"), &big).expect("写超限笔记");
+
+        let app = crate::router::router(state);
+        let (status, body) = send(
+            app.clone(),
+            Method::POST,
+            "/api/v1/knowledge/notes/rename",
+            Some("alice"),
+            Some(json!({ "from": "big.md", "to": "moved.md" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            std::fs::read_to_string(fs.root().join("knowledge/big.md"))
+                .expect("源笔记仍在")
+                .len(),
+            big.len(),
+            "源笔记必须原样保留"
+        );
+        assert!(
+            !fs.root().join("knowledge/moved.md").exists(),
+            "读取失败时不能留下目标文件"
+        );
+
+        let (status, body) = send(
+            app,
+            Method::GET,
+            "/api/v1/knowledge/notes/notes/b.md",
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["content"], LINKING_NOTE, "引用方不能被部分改写");
+    }
+
+    /// 13) 文件阶段失败（删源文件失败）时回滚目标与已改写的引用，
+    ///     同一个请求可以安全重试。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rename_rolls_back_partial_write_and_can_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = fixture(None).await;
+        let fs = home_fs(&state).await;
+        let root = fs.root().to_path_buf();
+        let source_dir = root.join("knowledge/from");
+        std::fs::create_dir_all(&source_dir).expect("建源目录");
+        std::fs::create_dir_all(root.join("knowledge/notes")).expect("建引用方目录");
+        std::fs::write(source_dir.join("a.md"), "# 甲\n正文\n").expect("写源笔记");
+        std::fs::write(root.join("knowledge/notes/b.md"), "见 [[from/a]]。\n").expect("写引用方");
+        std::fs::write(root.join("knowledge/notes/c.md"), "也见 [[from/a]]。\n").expect("写引用方");
+
+        // 源目录不可写：目标文件与引用都能写成功，只有删源文件失败，
+        // 正好构造「目标已写、部分引用已改写」的多文件中间态。
+        std::fs::set_permissions(&source_dir, std::fs::Permissions::from_mode(0o500))
+            .expect("收紧源目录");
+
+        let app = crate::router::router(state);
+        let rename = || {
+            send(
+                app.clone(),
+                Method::POST,
+                "/api/v1/knowledge/notes/rename",
+                Some("alice"),
+                Some(json!({ "from": "from/a.md", "to": "to/a.md" })),
+            )
+        };
+        let (status, body) = rename().await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // 磁盘回到请求前的状态：源还在、目标不存在、引用方正文未变。
+        assert_eq!(
+            std::fs::read_to_string(source_dir.join("a.md")).expect("源仍在"),
+            "# 甲\n正文\n"
+        );
+        assert!(
+            !root.join("knowledge/to/a.md").exists(),
+            "回滚后不能留下目标文件"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("knowledge/notes/b.md")).expect("引用方 b"),
+            "见 [[from/a]]。\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("knowledge/notes/c.md")).expect("引用方 c"),
+            "也见 [[from/a]]。\n"
+        );
+
+        // 恢复权限后重试同一个请求：成功改名、修链、重建索引。
+        std::fs::set_permissions(&source_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("恢复源目录");
+        let (status, body) = rename().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["updated_links"], 2, "{body}");
+        assert_eq!(body["indexed"], true);
+        assert!(!source_dir.join("a.md").exists(), "源文件应已删除");
+        assert_eq!(
+            std::fs::read_to_string(root.join("knowledge/to/a.md")).expect("目标文件"),
+            "# 甲\n正文\n"
+        );
+        for path in ["knowledge/notes/b.md", "knowledge/notes/c.md"] {
+            let content = std::fs::read_to_string(root.join(path)).expect("引用方");
+            assert!(
+                content.contains("[[to/a]]"),
+                "{path} 的引用应被改写: {content}"
+            );
+        }
     }
 }
