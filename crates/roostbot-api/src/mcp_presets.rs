@@ -967,7 +967,7 @@ pub const PRESET_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 沙箱 stdio sidecar 的发现超时：daemon 首次 `initialize` 后把回复写进
 /// `out/<id>.json` 可能比 HTTP 发现慢；5s 会把一次正常的首查当成整 server 失败。
-pub const SIDECAR_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+pub const SIDECAR_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 一个准备注册的工具：模型看到的名字 vs 服务端认的名字。
 #[derive(Debug, Clone, PartialEq)]
