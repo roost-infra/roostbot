@@ -39,19 +39,25 @@ use serde_json::{Value, json};
 use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::error::plugin::PluginError;
+use crate::plugin_catalog;
 use crate::plugin_fanout::{self, ComponentStatus, InstallReport};
 use crate::plugin_source::{self, PluginSourceDownloader};
-use crate::plugins_package::validate_package;
+use crate::plugins_package::{validate_files, validate_package};
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
 
 pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/plugins", || get(list_plugins)),
     route(Method::POST, "/api/v1/plugins", || post(create_plugin)),
-    // 静态段 `upload` 排在动态段前面只是便于阅读：matchit 本身静态优先。
+    // 静态段 `upload` / `bundled` 排在动态段前面只是便于阅读：matchit 本身静态优先。
     route(Method::POST, "/api/v1/plugins/upload", || {
         post(upload_plugin)
     }),
+    route(
+        Method::POST,
+        "/api/v1/plugins/bundled/{pack}/install",
+        || post(install_bundled_plugin),
+    ),
     route(Method::GET, "/api/v1/plugins/{name}", || get(get_plugin)),
     route(Method::DELETE, "/api/v1/plugins/{name}", || {
         delete(uninstall_plugin)
@@ -459,6 +465,60 @@ pub async fn create_plugin(
     let (package, source_ref, secrets) = parse_package(upload).await?;
     let installed =
         plugin_fanout::install(&state, &principal, &package, source_ref, &secrets).await?;
+    let name = installed.plugin.name.clone();
+    let body = install_response(&state, &principal, installed).await?;
+    let location = format!("/api/v1/plugins/{name}");
+    Ok(created_response(&location, body)?)
+}
+
+/// `POST /api/v1/plugins/bundled/{pack}/install` 的可选请求体。
+#[derive(Debug, Default, Deserialize)]
+pub struct BundledInstallBody {
+    /// 本次安装一并写进用户 vault 的凭据；缺省 = 不写，组件报 `needs_secrets`。
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+}
+
+/// `POST /api/v1/plugins/bundled/{pack}/install`：安装编进二进制的内置包 → 201。
+///
+/// 不碰网络也不解析归档：`plugin.json` / README 来自 `assets/plugins/<pack>/`，
+/// `mcp.json` 由 `assets/mcp/<pack>.json` 生成，组装后走与上传 / URL 安装同一套
+/// [`validate_files`] + [`plugin_fanout::install_bundled`] 管线。包内声明的
+/// env / header 凭据缺失时**不拒绝整包**：组件行照常落库，报告为
+/// `needs_secrets`，用户之后在 vault 补齐即可。
+///
+/// 错误：未知 `{pack}` → 404 `plugin_not_found`；内置资产坏了 → 500
+/// `bundled_package_invalid`（构建期问题）；同名插件已安装 → 409 `plugin_exists`。
+pub async fn install_bundled_plugin(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(pack): AxumPath<String>,
+    body: Result<Json<BundledInstallBody>, JsonRejection>,
+) -> Result<Response, PluginError> {
+    let bundled =
+        plugin_catalog::bundled_plugin(&pack).ok_or_else(|| PluginError::NotFound(pack.clone()))?;
+    let files = bundled.package_files().map_err(|reason| {
+        PluginError::Internal(json!({
+            "code": "bundled_package_invalid",
+            "pack": bundled.name,
+            "reason": reason,
+        }))
+    })?;
+    let package = tokio::task::spawn_blocking(move || validate_files(files, None, None))
+        .await
+        .map_err(|err| {
+            PluginError::Internal(json!({
+                "code": "bundled_package_invalid",
+                "pack": bundled.name,
+                "reason": err.to_string(),
+            }))
+        })?
+        .map_err(PluginError::from)?;
+    // 请求体可选：无 body / 非 JSON 都按"没带凭据"处理（内置包不因缺 key 失败）。
+    let secrets = body.map(|Json(body)| body.secrets).unwrap_or_default();
+    let source_ref = Some(format!("bundled:{}", bundled.dir));
+    let installed =
+        plugin_fanout::install_bundled(&state, &principal, &package, source_ref, &secrets).await?;
     let name = installed.plugin.name.clone();
     let body = install_response(&state, &principal, installed).await?;
     let location = format!("/api/v1/plugins/{name}");

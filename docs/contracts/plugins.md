@@ -112,6 +112,7 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
 | `GET` | `/api/v1/plugins` | 列表（`?limit=`，默认 50 / 上限 200） |
 | `POST` | `/api/v1/plugins` | `{source_url}` 远程安装（http/https，≤ 8 MiB）→ 201 + `Content-Location` + `{plugin, report}` |
 | `POST` | `/api/v1/plugins/upload` | **multipart**（`file` + 可选 `subdir`），201 |
+| `POST` | `/api/v1/plugins/bundled/{pack}/install` | 安装内置包（`assets/plugins/<pack>` + `assets/mcp/<pack>.json`，不走网络）→ 201 |
 | `GET` | `/api/v1/plugins/{name}` | 单个（含组件状态） |
 | `DELETE` | `/api/v1/plugins/{name}` | 卸载：删三类 fan-out 行 + 插件行，204 |
 | `PATCH` | `/api/v1/plugins/{name}/enabled` | 插件级启停（不删行） |
@@ -189,7 +190,10 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
   组件记录里不存在，反序列化按 `false` 处理（`#[serde(default)]`）；P2 起的
   安装响应**恒带**这个键。前端类型见
   `apps/web/src/pages/ChatAgent/utils/api/plugins.ts:38`（`PluginComponentResult`）；
-- `status` ∈ `created` / `exists` / `updated` / `invalid` / `skipped`；
+- `status` ∈ `created` / `needs_secrets` / `exists` / `updated` / `invalid` /
+  `skipped`。`needs_secrets` 只由内置包安装使用：组件行已落库，但引用的
+  env / header 凭据还不在 vault（用户补齐后即可用）；它计入 `servers_created`，
+  不是失败，也不会把整包拒绝；
 - `report` 的其余字段：`diagnostics`；`servers_created` / `skills_created` /
   `subagents_created`（按 `status=created` 计数）；`secrets_created`（本次写进
   vault 的凭据名）；`secrets_required`（成功时为空，防御字段）；`dropped_files`
@@ -247,6 +251,19 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
   不返回给客户端，只进服务端日志；
 - 出站闸门：禁止重定向（3xx 直接失败）、不读代理环境变量、自行解析并 DNS
   钉住、10 s 总超时（建连 5 s）、只允许公网目标。
+
+### 3.2 内置包安装（`POST /api/v1/plugins/bundled/{pack}/install`）
+
+`{pack}` 接受目录名（`langalpha_market_data`）或 marketplace 规范名
+（`langalpha-market-data`）。服务端从 `assets/plugins/<pack>/plugin.json` +
+README + 由 `assets/mcp/<pack>.json` 生成的 `mcp.json` 组装包，走与上传 / URL
+安装相同的校验与 fan-out；**不读 GitHub、不下载归档**。响应 201 +
+`Content-Location` + `{plugin, report}`。
+
+- 可选请求体 `{"secrets": {"FMP_API_KEY": "…"}}`：与 multipart 的 `secrets`
+  同义，写入用户 vault；缺省时组件报 `needs_secrets`，整包仍成功；
+- 未知 `{pack}` → 404 `plugin_not_found`；内置资产损坏 → 500
+  `bundled_package_invalid`（构建期 bug）；同名插件 → 409 `plugin_exists`。
 
 ---
 

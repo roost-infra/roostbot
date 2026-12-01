@@ -6363,6 +6363,7 @@
       "groupSkills": "Skills",
       "groupSubagents": "Subagents",
       "statusAdded": "Added",
+      "statusNeedsSecrets": "Needs keys",
       "statusUpdated": "Updated",
       "statusUnchanged": "No change",
       "statusExists": "Already had one",

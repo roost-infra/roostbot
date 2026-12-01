@@ -85,10 +85,15 @@ impl InstallReport {
         secrets_created: Vec<String>,
         package: &ValidatedPackage,
     ) -> Self {
+        // `needs_secrets` 的组件行也是这次安装创建的（只是凭据待补），
+        // 计入 created 才不会让内置包报告"一个 server 都没装"。
         let count = |kind: ComponentKind| {
             components
                 .iter()
-                .filter(|component| component.kind == kind && component.status == "created")
+                .filter(|component| {
+                    component.kind == kind
+                        && matches!(component.status.as_str(), "created" | "needs_secrets")
+                })
                 .count()
         };
         Self {
@@ -122,10 +127,49 @@ pub async fn install(
     source_ref: Option<String>,
     provided_secrets: &BTreeMap<String, String>,
 ) -> Result<Installed, PluginError> {
+    install_with(
+        state,
+        principal,
+        package,
+        source_ref,
+        provided_secrets,
+        false,
+    )
+    .await
+}
+
+/// 内置包的新装：与 [`install`] 同一条管线，但缺凭据的条目报
+/// `needs_secrets`（行照常落库，用户之后在 vault 补齐），不把整包拒绝。
+pub async fn install_bundled(
+    state: &AppState,
+    principal: &Principal,
+    package: &ValidatedPackage,
+    source_ref: Option<String>,
+    provided_secrets: &BTreeMap<String, String>,
+) -> Result<Installed, PluginError> {
+    install_with(
+        state,
+        principal,
+        package,
+        source_ref,
+        provided_secrets,
+        true,
+    )
+    .await
+}
+
+async fn install_with(
+    state: &AppState,
+    principal: &Principal,
+    package: &ValidatedPackage,
+    source_ref: Option<String>,
+    provided_secrets: &BTreeMap<String, String>,
+    report_needs_secrets: bool,
+) -> Result<Installed, PluginError> {
     let user_id = principal.user_id.clone();
 
     // 先校验后写库：数量上限、凭据可解析、server 握手都在任何行落库之前。
-    let (mut preflight_diagnostics, probes) =
+    let (mut preflight_diagnostics, probes, needs_secrets) =
         preflight(state, principal, package, provided_secrets, false).await?;
     // vault 是另一处持久层：安装失败要把本次写进去的凭据恢复原值（新增的删掉、
     // 覆盖的写回旧密文），否则"同名插件冲突"之类的失败会留下副作用。
@@ -169,7 +213,16 @@ pub async fn install(
         }
     };
 
-    match fan_out(state, &user_id, home.id, package).await {
+    match fan_out(
+        state,
+        &user_id,
+        home.id,
+        package,
+        &needs_secrets,
+        report_needs_secrets,
+    )
+    .await
+    {
         Ok((components, mut diagnostics)) => {
             diagnostics.append(&mut preflight_diagnostics);
             match state
@@ -227,7 +280,7 @@ pub async fn replace(
     }
 
     // 更新也必须先校验：失败时旧安装原样保留（不先删旧 fan-out）。
-    let (mut preflight_diagnostics, probes) =
+    let (mut preflight_diagnostics, probes, needs_secrets) =
         preflight(state, principal, package, provided_secrets, true).await?;
     let vault_backup = backup_provided_secrets(state, principal, provided_secrets).await?;
     let secrets_created = match write_provided_secrets(state, principal, provided_secrets).await {
@@ -263,7 +316,7 @@ pub async fn replace(
         return Err(err);
     }
 
-    match fan_out(state, &user_id, home.id, package).await {
+    match fan_out(state, &user_id, home.id, package, &needs_secrets, false).await {
         Ok((components, mut diagnostics)) => {
             diagnostics.append(&mut preflight_diagnostics);
             match apply_update(
@@ -488,7 +541,14 @@ async fn preflight(
     package: &ValidatedPackage,
     provided: &BTreeMap<String, String>,
     updating: bool,
-) -> Result<(Vec<Diagnostic>, Vec<ProbeReport>), PluginError> {
+) -> Result<
+    (
+        Vec<Diagnostic>,
+        Vec<ProbeReport>,
+        BTreeMap<String, Vec<String>>,
+    ),
+    PluginError,
+> {
     let user_id = &principal.user_id;
     if !updating {
         let installed = state
@@ -529,6 +589,7 @@ async fn preflight(
         .collect();
     let mut diagnostics = Vec::new();
     let mut probes = Vec::new();
+    let mut needs_secrets = BTreeMap::new();
     for entry in &package.mcp {
         // 坏条目只影响自己：fan-out 会报 invalid，这里不探活。
         let Ok(plan) = parse_mcp_entry(entry) else {
@@ -541,6 +602,7 @@ async fn preflight(
             }
         }
         if !unreachable.is_empty() {
+            needs_secrets.insert(entry.key.clone(), unreachable.clone());
             diagnostics.push(Diagnostic {
                 level: "warning",
                 scope: "entry",
@@ -562,7 +624,7 @@ async fn preflight(
         }
         probes.push(probe_entry(state, &vault.ciphertexts, provided, &entry.key, &plan).await?);
     }
-    Ok((diagnostics, probes))
+    Ok((diagnostics, probes, needs_secrets))
 }
 
 /// 把用户本次上传提供的凭据写进用户级 vault（明文只在请求里存在）。
@@ -760,6 +822,8 @@ async fn fan_out(
     user_id: &str,
     workspace_id: WorkspaceId,
     package: &ValidatedPackage,
+    needs_secrets: &BTreeMap<String, Vec<String>>,
+    report_needs_secrets: bool,
 ) -> Result<(Vec<PluginComponent>, Vec<Diagnostic>), PluginError> {
     let plugin_name = package.name();
     let mut components = Vec::new();
@@ -934,6 +998,15 @@ async fn fan_out(
         match state.stores.mcp.create_server(workspace_id, draft).await {
             Ok(server) => {
                 component.name = server.name;
+                // 内置包的凭据是可后补的：行已经落库，但报告要如实说还缺钥匙，
+                // 不能把"装上了"误报成"能用了"。
+                if report_needs_secrets && let Some(missing) = needs_secrets.get(&entry.key) {
+                    "needs_secrets".clone_into(&mut component.status);
+                    component.reason = format!(
+                        "已安装；缺少凭据 {}，请在 vault 补齐后使用",
+                        missing.join(", ")
+                    );
+                }
                 components.push(component);
             }
             Err(McpStoreError::ServerExists(_)) => {
