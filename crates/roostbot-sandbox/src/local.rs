@@ -26,6 +26,19 @@ use serde_json::Value;
 /// 这里只补 `PATH`，其余仍然清空。
 pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// 本地开发机常把 `uvx` / `uv` 装在 `~/.local/bin`；它在默认 PATH 之外。
+/// 只有该目录存在时才追加，生产镜像的默认 PATH 不受影响。
+fn default_path() -> String {
+    let Some(home) = std::env::var_os("HOME") else {
+        return DEFAULT_PATH.to_owned();
+    };
+    let user_bin = Path::new(&home).join(".local/bin");
+    if !user_bin.is_dir() {
+        return DEFAULT_PATH.to_owned();
+    }
+    format!("{}:{DEFAULT_PATH}", user_bin.display())
+}
+
 /// `ROOSTBOT_ALLOW_LOCAL_EXEC=1` 是否生效。
 ///
 /// 这是**本地执行面**的唯一开关（`LocalProvider::from_env` 与审批层共用同一份
@@ -247,7 +260,7 @@ impl ExecServer for LocalExecServer {
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
         if !request.env.iter().any(|(key, _)| key == "PATH") {
-            command.env("PATH", DEFAULT_PATH);
+            command.env("PATH", default_path());
         }
         // `output()` 会自动给 stdout/stderr 接管道；改成 `spawn()` 之后要显式接，
         // 否则子进程直接写继承来的 fd，输出就丢了。
