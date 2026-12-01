@@ -32,7 +32,7 @@ use roostbot_protocol::Workspace;
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
 use roostbot_store::{NewWakeup, Room, ThreadEvent, WakeupStatus};
 use roostbot_tools::{
-    AgentToolDeps, AgentToolError, ArtifactService, KnowledgeService, RoomService,
+    AgentToolDeps, AgentToolError, ArtifactService, FileSystem, KnowledgeService, RoomService,
     ThreadStatusService,
 };
 use serde_json::{Value, json};
@@ -42,12 +42,13 @@ use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::error::artifact::ArtifactError;
 use crate::error::bot::BotError;
+use crate::routes::files::map_file_error;
 use crate::routes::knowledge::{
-    SearchQuery, get_note, knowledge_path, list_notes, search as search_knowledge,
+    RelatedQuery, SearchQuery, get_note, knowledge_path, list_notes, search as search_knowledge,
 };
 use crate::routes::rooms::{ListQuery as RoomListQuery, LogQuery};
 use crate::routes::workspace_ops::record_event;
-use crate::routes::workspaces::{ensure_home_workspace, workspace_for};
+use crate::routes::workspaces::{ensure_home_workspace, workspace_backend, workspace_for};
 use crate::state::AppState;
 
 /// 装配一回合的核心工具依赖。
@@ -320,6 +321,14 @@ struct ApiKnowledge {
     state: AppState,
 }
 
+/// `to` → Obsidian 双链目标：去掉 `knowledge/` 前缀、首尾斜杠与 `.md` 后缀。
+fn wikilink_target(path: &str) -> String {
+    let path = path.trim().trim_matches('/');
+    let path = path.strip_prefix("knowledge/").unwrap_or(path);
+    let path = path.trim_matches('/');
+    path.strip_suffix(".md").unwrap_or(path).to_owned()
+}
+
 #[async_trait::async_trait]
 impl KnowledgeService for ApiKnowledge {
     async fn list_notes(
@@ -369,7 +378,7 @@ impl KnowledgeService for ApiKnowledge {
         // 复用文件写入接口：同一套路径校验 + 工作区变更事件（UI 能刷新）。
         let Json(written) = crate::routes::files::write_file(
             State(self.state.clone()),
-            principal,
+            principal.clone(),
             AxumPath(workspace.id.to_string()),
             Json(crate::routes::files::WriteBody {
                 path: target,
@@ -379,11 +388,79 @@ impl KnowledgeService for ApiKnowledge {
         )
         .await
         .map_err(|err| map_api(&err))?;
+
+        // 索引是派生视图：重建失败不能把已经落盘的笔记判成失败。
+        let index = match crate::knowledge_index::rebuild(&self.state, &principal).await {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(path, error = ?err, "重建 knowledge/index.md 失败");
+                json!({ "path": crate::knowledge_index::INDEX_PATH, "updated": false, "error": err.to_string() })
+            }
+        };
         Ok(json!({
             "root": "knowledge",
             "path": path.trim().trim_matches('/'),
             "size_bytes": written["size_bytes"].clone(),
+            "index": index,
         }))
+    }
+
+    async fn link_notes(
+        &self,
+        user_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Value, AgentToolError> {
+        let principal = principal(user_id);
+        let workspace = ensure_home_workspace(&self.state, &principal)
+            .await
+            .map_err(|err| map_api(&err))?;
+        let fs = workspace_backend(&self.state, &workspace).map_err(|err| map_api(&err))?;
+        let from = from.trim().trim_matches('/');
+        let target = wikilink_target(to);
+        if target.is_empty() {
+            return Err(AgentToolError::InvalidArgs("to 不能为空".to_owned()));
+        }
+        let content = fs
+            .read_whole_file(&knowledge_path(from))
+            .await
+            .map_err(map_file_error)
+            .map_err(|err| map_api(&err))?;
+        // 已有同目标链接（任意别名）就不再追加。
+        let marker = format!("[[{target}");
+        let changed = !content.contains(&marker);
+        if changed {
+            let mut updated = content.trim_end_matches(['\n', '\r']).to_owned();
+            updated.push_str(&format!("\n\n[[{target}]]\n"));
+            self.write_note(user_id, from, &updated).await?;
+        }
+        Ok(json!({
+            "from": from,
+            "to": to.trim(),
+            "link": format!("[[{target}]]"),
+            "changed": changed,
+        }))
+    }
+
+    async fn related(
+        &self,
+        user_id: &str,
+        symbol: Option<&str>,
+        sector: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, AgentToolError> {
+        let Json(value) = crate::routes::knowledge::related(
+            State(self.state.clone()),
+            principal(user_id),
+            Query(RelatedQuery {
+                symbol: symbol.map(str::to_owned),
+                sector: sector.map(str::to_owned),
+                limit: Some(limit),
+            }),
+        )
+        .await
+        .map_err(|err| map_api(&err))?;
+        Ok(value)
     }
 
     async fn search(
@@ -907,6 +984,8 @@ mod tests {
             "read_knowledge_note",
             "write_knowledge_note",
             "search_knowledge_base",
+            "link_knowledge_notes",
+            "find_related_notes",
             "list_rooms",
             "read_room",
             "post_to_room",
@@ -1021,13 +1100,65 @@ mod tests {
             .list_notes("user-alice", None, 2)
             .await
             .expect("列笔记");
-        assert_eq!(listing["entries"][0]["path"], "guide.md");
+        assert!(
+            listing["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .any(|entry| entry["path"] == "guide.md"),
+            "guide.md 应在列表里（索引文件也会出现）"
+        );
 
         let found = service
             .search("user-alice", "财报", 10)
             .await
             .expect("搜笔记");
         assert_eq!(found["items"][0]["path"], "guide.md");
+
+        // 结构化笔记 → related 能按 symbols 找到；写完后 index.md 同步更新。
+        service
+            .write_note(
+                "user-alice",
+                "entities/600519-贵州茅台.md",
+                "---\ntitle: 贵州茅台\ntype: entity\nsymbols: [600519.SH]\nsectors: [白酒]\n---\n\n# 贵州茅台\n\n护城河来自品牌。\n",
+            )
+            .await
+            .expect("写实体笔记");
+        let related = service
+            .related("user-alice", Some("600519.SH"), None, 10)
+            .await
+            .expect("查相关笔记");
+        assert_eq!(related["items"][0]["path"], "entities/600519-贵州茅台.md");
+
+        // 反写双链：正文末尾出现 [[entities/600519-贵州茅台]]。
+        let linked = service
+            .link_notes("user-alice", "guide.md", "entities/600519-贵州茅台.md")
+            .await
+            .expect("建双链");
+        assert_eq!(linked["changed"], true);
+        let guide =
+            std::fs::read_to_string(state.workspace_root(&workspace).join("knowledge/guide.md"))
+                .expect("读笔记");
+        assert!(
+            guide.contains("[[entities/600519-贵州茅台]]"),
+            "双链应写进正文：{guide}"
+        );
+        // 幂等：第二次不再追加。
+        let again = service
+            .link_notes("user-alice", "guide.md", "entities/600519-贵州茅台")
+            .await
+            .expect("重复建链");
+        assert_eq!(again["changed"], false);
+
+        let index =
+            std::fs::read_to_string(state.workspace_root(&workspace).join("knowledge/index.md"))
+                .expect("索引落盘");
+        assert!(index.contains("## entity (1)"), "{index}");
+        assert!(
+            index.contains("- [[entities/600519-贵州茅台|贵州茅台]]"),
+            "{index}"
+        );
+        assert!(index.contains("## note (1)"), "{index}");
     }
 
     // ----------------------------------------------------------- rooms

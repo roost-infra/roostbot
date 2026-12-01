@@ -16,6 +16,7 @@ pub mod chart;
 pub mod code_exec;
 pub mod exec;
 pub mod fs;
+pub mod knowledge_note;
 pub mod plan;
 pub mod research;
 pub mod skills;
@@ -68,6 +69,7 @@ pub use fs::{
     SKILLS_PREFIX, SandboxFs, USER_MEMORY_PREFIX, Usage, WORKSPACE_MEMORY_PREFIX, WriteFile,
     fs_tools, is_platform_skill_locked, is_within_workspace,
 };
+pub use knowledge_note::{NOTE_TYPES, compose_note, note_type_for_path};
 pub use plan::{PlanState, UpdatePlan};
 pub use research::{
     DEFAULT_HISTORY_LIMIT, DEFAULT_KNOWLEDGE_LIMIT, DEFAULT_NEWS_LIMIT, DEFAULT_PROVIDER_TIMEOUT,

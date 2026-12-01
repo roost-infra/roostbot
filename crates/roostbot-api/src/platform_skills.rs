@@ -202,9 +202,11 @@ pub const PLATFORM_SKILLS: &[PlatformSkill] = &[
     ),
     platform_skill!("check-deck"),
     platform_skill!("check-model"),
+    platform_skill!("company-note"),
     platform_skill!("company-profile"),
     platform_skill!("competitive-analysis"),
     platform_skill!("comps-analysis"),
+    platform_skill!("daily-review"),
     platform_skill!("dcf-model"),
     platform_skill!(
         "docx",
@@ -276,6 +278,7 @@ pub const PLATFORM_SKILLS: &[PlatformSkill] = &[
     platform_skill!("run-workflow"),
     platform_skill!("sec-filing-review"),
     platform_skill!("sec-ownership"),
+    platform_skill!("sector-map"),
     platform_skill!("sector-overview"),
     platform_skill!("sepa-trend-template"),
     platform_skill!("thesis-tracker"),
@@ -385,10 +388,10 @@ pub fn apply_tool_gating(
 mod tests {
     use super::*;
 
-    /// 45 个资产都在，名字唯一，frontmatter 与常量表的 `name` 一致。
+    /// 资产都在，名字唯一，frontmatter 与常量表的 `name` 一致。
     #[test]
     fn all_assets_are_embedded_and_named_consistently() {
-        assert_eq!(PLATFORM_SKILLS.len(), 45);
+        assert_eq!(PLATFORM_SKILLS.len(), 48);
         let mut seen = std::collections::HashSet::new();
         for skill in PLATFORM_SKILLS {
             assert!(seen.insert(skill.name), "技能名重复: {}", skill.name);
@@ -412,9 +415,11 @@ mod tests {
             "chart-annotation",
             "check-deck",
             "check-model",
+            "company-note",
             "company-profile",
             "competitive-analysis",
             "comps-analysis",
+            "daily-review",
             "dcf-model",
             "docx",
             "earnings-analysis",
@@ -439,6 +444,7 @@ mod tests {
             "run-workflow",
             "sec-filing-review",
             "sec-ownership",
+            "sector-map",
             "sector-overview",
             "sepa-trend-template",
             "thesis-tracker",
@@ -693,6 +699,24 @@ mod tests {
         // 技能清单没算出来（工作区 / 线程读不到）：不门控，保持既有工具面。
         assert!(hidden_tools(&[], None).is_empty());
         assert!(hidden_tools(&loaded, None).is_empty());
+    }
+
+    /// issue #107 P2 的三个知识库技能可被读到，且 frontmatter 正文分得开。
+    #[test]
+    fn knowledge_skills_are_readable() {
+        for (name, heading) in [
+            ("daily-review", "# Daily Review"),
+            ("company-note", "# Company Note"),
+            ("sector-map", "# Sector Map"),
+        ] {
+            let skill = get(name).unwrap_or_else(|| panic!("缺少技能 {name}"));
+            assert!(!skill.description().is_empty(), "{name} 缺 description");
+            assert!(
+                skill.body().starts_with(heading),
+                "{name} 正文应以 {heading} 开头"
+            );
+            assert!(skill.body().contains("write_knowledge_note"), "{name}");
+        }
     }
 
     /// 大小写不敏感查找，未知名字返回 None。

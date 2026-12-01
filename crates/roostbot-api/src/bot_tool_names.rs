@@ -65,6 +65,8 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     "read_knowledge_note",
     "write_knowledge_note",
     "search_knowledge_base",
+    "link_knowledge_notes",
+    "find_related_notes",
     "list_rooms",
     "read_room",
     "post_to_room",
@@ -268,7 +270,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 49, "全量工具面是 49 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 51, "全量工具面是 51 个");
     }
 
     #[test]

@@ -165,7 +165,7 @@ async fn file_updated(root: &std::path::Path, workspace_rel: &str) -> Option<Str
 }
 
 /// 只把 markdown 当 note 处理（图片/二进制不当文本读，也不带 frontmatter）。
-fn is_markdown(path: &str) -> bool {
+pub(crate) fn is_markdown(path: &str) -> bool {
     path.to_lowercase().ends_with(".md")
 }
 
@@ -303,7 +303,7 @@ fn note_relative(raw: &str) -> Result<String, ApiError> {
 }
 
 /// note 的标题：第一条 `#` 标题；没有就用文件名（去掉 `.md`）。
-fn note_title(content: &str, rel: &str) -> String {
+pub(crate) fn note_title(content: &str, rel: &str) -> String {
     let heading = content.lines().find_map(|line| {
         let text = line.trim_start().strip_prefix('#')?;
         let text = text.trim_start_matches('#').trim();
