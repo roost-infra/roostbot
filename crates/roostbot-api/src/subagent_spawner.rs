@@ -846,20 +846,19 @@ impl RealSubAgentSpawner {
         //
         // 读库有上限：`finish()` 还排在这后面，慢读不能把登记终态与父回合唤醒
         // 一起拖住（超时退回登记表词表，只影响卡片文案）。
-        let status_word = match tokio::time::timeout(
+        let status_word = if let Ok(word) = tokio::time::timeout(
             TERMINAL_ENRICH_TIMEOUT,
             self.child_status_word(handle.thread_id, turn_id, status),
         )
         .await
         {
-            Ok(word) => word,
-            Err(_) => {
-                tracing::warn!(
-                    name = %handle.id,
-                    "子代理终态状态词读取超时，退回登记表词表"
-                );
-                status.as_str()
-            }
+            word
+        } else {
+            tracing::warn!(
+                name = %handle.id,
+                "子代理终态状态词读取超时，退回登记表词表"
+            );
+            status.as_str()
         };
         let usage = self.child_usage(run_id, turn_id);
         let status_frame = Notification::SubAgentStatus {
