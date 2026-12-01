@@ -426,6 +426,23 @@ impl From<roostbot_store::AutomationStoreError> for ApiError {
     }
 }
 
+impl From<roostbot_store::UserSubAgentStoreError> for ApiError {
+    fn from(err: roostbot_store::UserSubAgentStoreError) -> Self {
+        use roostbot_store::UserSubAgentStoreError;
+        match err {
+            // 创建撞名与写入过期在 HTTP 上是同一件事：前端都用
+            // `version_conflict` 分支（新建时显示"名字已被占用"）。
+            UserSubAgentStoreError::Exists(_) | UserSubAgentStoreError::VersionConflict(_) => {
+                Self::conflict_with(json!({ "code": "version_conflict" }))
+            }
+            UserSubAgentStoreError::NotFound(_) => {
+                Self::not_found_with(json!({ "code": "subagent_not_found" }))
+            }
+            UserSubAgentStoreError::Store(err) => Self::from(err),
+        }
+    }
+}
+
 impl From<roostbot_store::ApprovalStoreError> for ApiError {
     fn from(err: roostbot_store::ApprovalStoreError) -> Self {
         use roostbot_store::ApprovalStoreError;

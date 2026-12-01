@@ -800,12 +800,13 @@ async fn providers_are_read_from_the_catalog() {
 // ---------------------------------------------------------------- subagents / keys
 
 #[tokio::test]
-async fn subagents_are_read_from_thread_parent_links() {
+async fn subagents_list_is_a_template_catalog_not_child_threads() {
     let harness = Harness::new().await;
     let parent = harness.seed_thread("父线程", None).await;
     let child = harness.seed_thread("子代理：查估值", Some(parent)).await;
     harness.seed_turn(child, "查一下估值", "PE 24x").await;
 
+    // issue #315：列表是 builtin 模版目录，child thread 不在里面。
     let listed = harness.get("/api/v1/subagents", ALICE).await;
     assert_eq!(listed.status(), StatusCode::OK);
     let listed = body_json(listed).await;
@@ -816,14 +817,14 @@ async fn subagents_are_read_from_thread_parent_links() {
         .iter()
         .map(|subagent| subagent["name"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(names, vec![child_name.as_str()]);
-    assert_eq!(
-        listed["subagents"][0]["parent_thread_id"],
-        json!(parent.to_string())
+    assert!(
+        !names.contains(&child_name.as_str()),
+        "child 不是模版: {listed}"
     );
+    assert!(names.contains(&"research"), "至少要有 builtin: {listed}");
 
-    // 按父线程过滤。
-    let listed = body_json(
+    // 旧的父线程过滤参数仍接受，但不会再筛 child（目录与线程无关）。
+    let filtered = body_json(
         harness
             .get(
                 format!("/api/v1/subagents?parent_thread_id={parent}"),
@@ -832,9 +833,9 @@ async fn subagents_are_read_from_thread_parent_links() {
             .await,
     )
     .await;
-    assert_eq!(listed["subagents"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["subagents"].as_array().unwrap().len(), names.len());
 
-    // 详情：只读查询，给出回合/条目数。
+    // 旧只读面保留：{name} 不是模版时回落到 child 线程详情。
     let detail = harness
         .get(format!("/api/v1/subagents/{child}"), ALICE)
         .await;
@@ -858,45 +859,8 @@ async fn subagents_are_read_from_thread_parent_links() {
         .await;
     assert_eq!(parent_as_subagent.status(), StatusCode::NOT_FOUND);
 
-    let other = body_json(harness.get("/api/v1/subagents", BOB).await).await;
-    assert_eq!(other["subagents"], json!([]));
     let other = harness.get(format!("/api/v1/subagents/{child}"), BOB).await;
     assert_eq!(other.status(), StatusCode::NOT_FOUND);
-
-    // 批次 6c：写面接上了。这个 child 没有登记行（批次 9a 的旧形状），
-    // PUT 按"没有在跑的回合"幂等回 finished；DELETE 移除关联但保留线程。
-    let response = harness
-        .call(
-            Method::PUT,
-            format!("/api/v1/subagents/{child}"),
-            Some(ALICE),
-            Some(json!({ "enabled": false })),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
-    assert_eq!(body["status"], json!("finished"));
-
-    let response = harness
-        .call(
-            Method::DELETE,
-            format!("/api/v1/subagents/{child}"),
-            Some(ALICE),
-            None,
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
-    let listed = body_json(
-        harness
-            .get(
-                format!("/api/v1/subagents?parent_thread_id={parent}"),
-                ALICE,
-            )
-            .await,
-    )
-    .await;
-    assert_eq!(listed["subagents"], json!([]));
 }
 
 #[tokio::test]
