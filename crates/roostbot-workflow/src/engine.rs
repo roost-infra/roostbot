@@ -456,15 +456,25 @@ impl RunState<'_> {
                 limit: self.limits.max_dispatches,
             });
         }
-        let request = AgentRequest {
+        // JSON 输出必须写成硬约束：只靠调用方 prompt 里的"输出 JSON"在
+        // 子代理没有数据/工具时会退化成解释性文字（#327）。
+        let prompt = if output == OutputFormat::Json {
+            format!(
+                "{prompt}\n\n只返回一个合法 JSON 对象或数组；不要 markdown 代码围栏，不要解释，不要前后缀。"
+            )
+        } else {
+            prompt
+        };
+        let make_request = |prompt: String| AgentRequest {
             step_id: step_id.clone(),
             prompt,
-            subagent,
+            subagent: subagent.clone(),
             output,
             schema: schema.clone(),
             timeout: Duration::from_secs(self.limits.step_timeout_s.max(1)),
             cancel: self.cancel.clone(),
         };
+        let request = make_request(prompt.clone());
         // `required` 步骤的任何失败都要把 run 一起带下去；非必需步骤沿用
         // `fail_fast` / continue 语义。两条收口路径共用同一个构造器。
         let fail = |message: String| {
@@ -491,6 +501,31 @@ impl RunState<'_> {
             Ok(Err(HostError::Timeout)) => return Err(fail("子 agent 超时".to_owned())),
             Ok(Err(HostError::Failed(message))) => return Err(fail(message)),
             Err(_) => return Err(fail("步骤超时".to_owned())),
+        };
+        let value = match interpret_output(value, output) {
+            Ok(value) => value,
+            Err(first) if output == OutputFormat::Json => {
+                // 解析失败重试一次；把错误原文回给子代理，避免它继续猜格式。
+                let retry_prompt =
+                    format!("{prompt}\n\n上一次输出无法解析为 JSON：{first}。请只返回合法 JSON。");
+                let retry = tokio::time::timeout(
+                    Duration::from_secs(self.limits.step_timeout_s.max(1)),
+                    self.host.run_agent(make_request(retry_prompt)),
+                )
+                .await;
+                let retry_value = match retry {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(HostError::Cancelled)) => return Err(WorkflowError::Cancelled),
+                    Ok(Err(HostError::Timeout)) => {
+                        return Err(fail("子 agent 重试超时".to_owned()));
+                    }
+                    Ok(Err(HostError::Failed(message))) => return Err(fail(message)),
+                    Err(_) => return Err(fail("重试超时".to_owned())),
+                };
+                interpret_output(retry_value, output)
+                    .map_err(|second| fail(format!("{first}；重试后仍失败：{second}")))?
+            }
+            Err(err) => return Err(fail(err)),
         };
         let value = interpret_output(value, output).map_err(&fail)?;
         if value.is_null() {
@@ -609,6 +644,12 @@ mod tests {
             }
             if request.prompt.contains("NULL") {
                 return Ok(Value::Null);
+            }
+            if request.prompt.contains("BADJSON") {
+                if request.prompt.contains("上一次输出无法解析") {
+                    return Ok(json!("{\"ok\":true}"));
+                }
+                return Ok(json!("先解释一下，然后没有 JSON"));
             }
             if request.prompt.contains("JSON") {
                 return Ok(json!("{\"ok\":true}"));
@@ -829,6 +870,21 @@ mod tests {
             .expect("run 成功");
         assert_eq!(outcome.outputs["j"], json!({"ok": true}));
         assert_eq!(outcome.outputs["p"], json!({"left": "L", "right": "R"}));
+    }
+
+    #[tokio::test]
+    async fn json_parse_failure_retries_once_with_corrective_prompt() {
+        let host = FakeHost::default();
+        let def = definition(json!({
+            "steps": [{"id": "j", "type": "agent", "prompt": "BADJSON", "output": "json"}]
+        }));
+        let outcome = execute(&def, &json!({}), &host, &NoopObserver, &CancelToken::new())
+            .await
+            .expect("重试后应成功");
+        assert_eq!(outcome.outputs["j"], json!({"ok": true}));
+        assert_eq!(host.calls.load(Ordering::SeqCst), 2);
+        let prompts = host.prompts.lock().expect("锁未毒化");
+        assert!(prompts[1].contains("上一次输出无法解析"));
     }
 
     #[tokio::test]
