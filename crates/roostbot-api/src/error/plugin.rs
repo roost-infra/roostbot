@@ -9,7 +9,7 @@
 //!   `invalid_source_url`（URL 安装：带 `field` / `reason`）
 //! - 404 `plugin_not_found`
 //! - 409 `plugin_exists` / `too_many_plugins` / `name_mismatch`
-//! - 413 `upload_too_large`（包 > 8 MiB；URL 下载同样适用）
+//! - 413 `upload_too_large`（multipart 包 > 8 MiB；URL 下载 > 64 MiB）
 //! - 422 `invalid_plugin_manifest`（带 `field`）/ `invalid_archive` /
 //!   `multiple_plugins`（带 `candidates`）/ `plugin_secrets_required`（带
 //!   `secrets`）/ `mcp_handshake_failed`（带 `component` / `reason`）
@@ -49,7 +49,7 @@ pub enum PluginError {
     SecretsRequired { secrets: Vec<Value> },
     /// 422：MCP server 握手 / 探活失败（整包不装）。
     ProbeFailed { component: String, reason: String },
-    /// 413：上传的包超过 8 MiB。
+    /// 413：包超过上限（multipart 上传 8 MiB / URL 下载 64 MiB）。
     UploadTooLarge { limit: usize },
     /// 400 + 自定义 detail（页面插件的字段校验等）。
     BadRequest(Value),

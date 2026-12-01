@@ -47,6 +47,7 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0044 | verify 中间件：编辑后跑 scoped check 并回灌 tool result（#214） | `agent/remote-214-mx39rk2r` | 待合入 |
 | 0045 | GitHub 连接器 + coding agent（#181） | `agent/remote-181-mx39rq6u` | 待合入 |
 | 0046 | provider 不透明内容（thinking 签名）随消息回放（#233） | `agent/remote-233-mx39rh8d` | 待合入 |
+| 0047 | 插件 URL 安装支持 forge tree URL（archive + subdir）（#312） | `agent/remote-312-mx3y6iw2` / #312 | 待合入 |
 
 
 

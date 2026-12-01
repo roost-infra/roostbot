@@ -503,6 +503,29 @@ fn select_subdir(files: PackageFiles, subdir: &str) -> Result<PackageFiles, Pack
             "subdir 非法（不能含 ..）: {subdir}"
         )));
     };
+    // forge 的 archive（GitHub / GitLab / Codeberg / Bitbucket）通常把整个仓库包在
+    // 一个顶层目录里（`repo-main/…`）。tree URL 的 subdir 是相对**仓库根**的，
+    // 所以先在归档根找；找不到再在唯一的顶层包装目录下找一次。
+    let has_prefix = |prefix: &str| {
+        let needle = format!("{prefix}/");
+        files.keys().any(|path| path.starts_with(&needle))
+    };
+    let prefix = if has_prefix(&prefix) {
+        prefix
+    } else if let Some(top) = single_top_level_dir(&files) {
+        let nested = format!("{top}/{prefix}");
+        if has_prefix(&nested) {
+            nested
+        } else {
+            return Err(PackageError::InvalidArchive(format!(
+                "subdir 在包里不存在: {subdir}"
+            )));
+        }
+    } else {
+        return Err(PackageError::InvalidArchive(format!(
+            "subdir 在包里不存在: {subdir}"
+        )));
+    };
     let prefix = format!("{prefix}/");
     let mut selected = PackageFiles::new();
     for (path, data) in files {
@@ -510,12 +533,24 @@ fn select_subdir(files: PackageFiles, subdir: &str) -> Result<PackageFiles, Pack
             selected.insert(rest.to_owned(), data);
         }
     }
-    if selected.is_empty() {
-        return Err(PackageError::InvalidArchive(format!(
-            "subdir 在包里不存在: {subdir}"
-        )));
-    }
     Ok(selected)
+}
+
+/// 归档里是否只有一个顶层目录且没有根文件；是则返回该目录名。
+fn single_top_level_dir(files: &PackageFiles) -> Option<String> {
+    let mut top: Option<&str> = None;
+    for path in files.keys() {
+        let (first, rest) = path.split_once('/')?;
+        if first.is_empty() || rest.is_empty() {
+            return None;
+        }
+        match top {
+            None => top = Some(first),
+            Some(existing) if existing != first => return None,
+            Some(_) => {}
+        }
+    }
+    top.map(str::to_owned)
 }
 
 // ---------------------------------------------------------------- 发现
@@ -1679,6 +1714,47 @@ mod tests {
         let one = validate_package(&one, Some("pack.zip"), None).expect("one");
         let two = validate_package(&two, Some("pack.zip"), None).expect("two");
         assert_ne!(one.content_hash, two.content_hash);
+    }
+
+    #[test]
+    fn subdir_is_relative_to_a_single_wrapper_directory() {
+        // forge 的 archive 把仓库包在 `<repo>-<ref>/` 里；tree URL 的 subdir
+        // 相对仓库根，应能在唯一顶层目录下再找一次。
+        let bytes = zip_of(&[
+            (
+                "repo-main/assets/plugins/a-share/plugin.json",
+                br#"{"name":"a-share","version":"1.0.0"}"#,
+            ),
+            (
+                "repo-main/assets/plugins/a-share/skills/x/SKILL.md",
+                b"# X\n",
+            ),
+            (
+                "repo-main/assets/plugins/other/plugin.json",
+                br#"{"name":"other","version":"1.0.0"}"#,
+            ),
+        ]);
+        let package = validate_package(
+            &bytes,
+            Some("repo-main.zip"),
+            Some("assets/plugins/a-share"),
+        )
+        .expect("wrapper-relative subdir");
+        assert_eq!(package.name(), "a-share");
+        assert_eq!(package.skills.len(), 1);
+
+        // 显式把包装目录写进 subdir 也工作（前端从 multiple_plugins candidates 回填）。
+        let package = validate_package(
+            &bytes,
+            Some("repo-main.zip"),
+            Some("repo-main/assets/plugins/a-share"),
+        )
+        .expect("full-path subdir");
+        assert_eq!(package.name(), "a-share");
+
+        let err = validate_package(&bytes, Some("repo-main.zip"), Some("does/not/exist"))
+            .expect_err("不存在的 subdir");
+        assert!(matches!(err, PackageError::InvalidArchive(_)));
     }
 
     #[test]
