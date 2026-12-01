@@ -1,4 +1,4 @@
-# ADR 0047：插件 URL 安装支持 forge tree URL（archive + subdir）
+# ADR 0049：插件 URL 安装支持 forge tree URL（archive + subdir）
 
 - 状态：**已采纳（issue #312）**
 - 日期：2026-12-01
