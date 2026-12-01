@@ -17,6 +17,7 @@
 //! （行上 `shadows_inherited = true`），内置行从列表里消失——与工作区遮住用户级
 //! 是同一条规则，只是多了一层。
 
+use roostbot_agent::tool::ToolRegistry;
 use serde_json::{Value, json};
 
 use crate::skills_sync::parse_frontmatter;
@@ -40,6 +41,18 @@ pub struct PlatformSkill {
     /// 这样 [`crate::skills_sync`] 的整树哈希与 [`crate::skills_fs`] 的只读视图
     /// 都只需要遍历这一个数组。
     pub files: &'static [(&'static str, &'static str)],
+    /// 需要先加载技能才对模型可见的工具（issue #93 / S3）。
+    ///
+    /// 这些工具**已经注册**在 registry 里（预注册），装配期按线程
+    /// `skills_loaded` 过滤掉未加载的那些——不是逐个条件注册。这样同一份工具
+    /// 定义（描述、schema、审批/并行语义）只有一处，门控只决定"这一步给不给模型看"。
+    pub gated_tools: &'static [&'static str],
+    /// 默认装载、但技能停用（DB `enabled=false` 或被 `bots.skills` 白名单排除）时
+    /// 要移除的工具（issue #93 / S3）。
+    ///
+    /// 与 [`Self::gated_tools`] 的区别：这里的工具不要求"先读 SKILL.md"，
+    /// 只要技能仍然可用就一直在工具面里；技能不可用时整族消失。
+    pub switched_tools: &'static [&'static str],
 }
 
 impl PlatformSkill {
@@ -88,7 +101,7 @@ impl PlatformSkill {
             "name": self.name,
             "scope": "platform",
             "origin": "platform",
-            // 内置技能不自带可调工具：工具面是这一轮的工具注册表，不是技能属性。
+            // 工具面是这一轮装配出来的注册表（含 S3 门控），不是技能行的属性。
             "tool_count": 0,
             "tools": Vec::<String>::new(),
             "plugin_id": Value::Null,
@@ -126,7 +139,27 @@ macro_rules! platform_skill {
     ($name:literal) => {
         platform_skill!($name, [("SKILL.md", "SKILL.md")])
     };
+    (
+        $name:literal,
+        gated_tools: [$($gated:literal),* $(,)?],
+        switched_tools: [$($switched:literal),* $(,)?]
+    ) => {
+        platform_skill!(
+            $name,
+            [("SKILL.md", "SKILL.md")],
+            gated_tools: [$($gated),*],
+            switched_tools: [$($switched),*]
+        )
+    };
     ($name:literal, [$(($rel:literal, $src:literal)),* $(,)?]) => {
+        platform_skill!($name, [$(($rel, $src)),*], gated_tools: [], switched_tools: [])
+    };
+    (
+        $name:literal,
+        [$(($rel:literal, $src:literal)),* $(,)?],
+        gated_tools: [$($gated:literal),* $(,)?],
+        switched_tools: [$($switched:literal),* $(,)?]
+    ) => {
         PlatformSkill {
             name: $name,
             entry: ENTRY,
@@ -137,6 +170,8 @@ macro_rules! platform_skill {
                     include_str!(concat!("../../../assets/skills/", $name, "/", $src)),
                 ),
             )*],
+            gated_tools: &[$($gated),*],
+            switched_tools: &[$($switched),*],
         }
     };
 }
@@ -150,7 +185,21 @@ pub const PLATFORM_SKILLS: &[PlatformSkill] = &[
     platform_skill!("a-share-market-review"),
     platform_skill!("browser"),
     platform_skill!("catalyst-calendar"),
-    platform_skill!("chart-annotation"),
+    // issue #93 / S3：图表标注工具是**整族**门控的——
+    // - `gated_tools`：没读过 SKILL.md（线程 `skills_loaded` 里没有）时对模型不可见；
+    // - `switched_tools`：技能被 DB 停用或被 `bots.skills` 白名单排除时整族移除，
+    //   即使线程里还留着旧的"已加载"记录。
+    platform_skill!(
+        "chart-annotation",
+        gated_tools: [
+            "draw_chart_annotation",
+            "manage_chart_annotations"
+        ],
+        switched_tools: [
+            "draw_chart_annotation",
+            "manage_chart_annotations"
+        ]
+    ),
     platform_skill!("check-deck"),
     platform_skill!("check-model"),
     platform_skill!("company-profile"),
@@ -263,6 +312,73 @@ pub fn names_lower() -> std::collections::HashSet<String> {
         .iter()
         .map(|skill| skill.name.to_lowercase())
         .collect()
+}
+
+/// 名字是否在集合里（大小写不敏感：线程设置里的历史数据不保证小写）。
+fn listed(names: &[String], name: &str) -> bool {
+    names
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(name))
+}
+
+/// 本回合要从工具面移除的平台工具名（issue #93 / S3）。
+///
+/// 输入：
+/// - `loaded`：线程已加载的技能（`ThreadSettings.skills_loaded` + 本轮消息级技能）；
+/// - `available`：本回合**可用**的技能名，由 `sync_session_system` 的清单算出——
+///   已经应用过"停用不进清单"与 `bots.skills` 白名单。`None` = 清单没算出来
+///   （工作区/线程读不到，或这条起跑路径本来就没有技能清单）：**不门控**，
+///   保持升级前的工具面，避免"技能服务不可用"被误判成"全部停用"。
+///
+/// 规则（两条独立，可同时命中）：
+/// 1. `gated_tools`：技能可用但**未加载** → 不可见；
+/// 2. `switched_tools`：技能**不可用**（DB 停用 / 白名单排除 / 被同名技能遮住）
+///    → 移除，即使线程里还留着旧的已加载记录。
+///
+/// 返回值按名字排序去重，调用方只负责从 registry 摘掉——过滤发生在装配期的
+/// 工具面层，不在每个工具的 `call` 里判断。
+#[must_use]
+pub fn hidden_tools(loaded: &[String], available: Option<&[String]>) -> Vec<&'static str> {
+    let Some(available) = available else {
+        return Vec::new();
+    };
+    let mut hidden: Vec<&'static str> = Vec::new();
+    for skill in PLATFORM_SKILLS {
+        if !listed(available, skill.name) {
+            hidden.extend(skill.gated_tools.iter().copied());
+            hidden.extend(skill.switched_tools.iter().copied());
+        } else if !listed(loaded, skill.name) {
+            hidden.extend(skill.gated_tools.iter().copied());
+        }
+    }
+    hidden.sort_unstable();
+    hidden.dedup();
+    hidden
+}
+
+/// 按 [`hidden_tools`] 裁剪本回合 registry（issue #93 / S3）。
+///
+/// 放在身份窄化之后、MCP direct 工具并入之前：direct 工具里即使有同名项也不是
+/// 平台技能声明的工具，不能被这条规则误删。`execute_code` 的二次装配在这之后，
+/// 但它不在这份清单里。
+#[must_use]
+pub fn apply_tool_gating(
+    registry: ToolRegistry,
+    loaded: &[String],
+    available: Option<&[String]>,
+) -> ToolRegistry {
+    let hidden = hidden_tools(loaded, available);
+    for name in &hidden {
+        registry.unregister(name);
+    }
+    if !hidden.is_empty() {
+        tracing::debug!(
+            removed = hidden.len(),
+            tools = ?hidden,
+            "按已加载技能裁剪本回合工具面"
+        );
+    }
+    registry
 }
 
 #[cfg(test)]
@@ -513,6 +629,72 @@ mod tests {
         assert_eq!(single.json()["size_bytes"], single.entry_bytes());
     }
 
+    /// issue #93：首批只有 chart-annotation 声明工具；其余 guidance-only 技能留空。
+    #[test]
+    fn only_chart_annotation_declares_skill_tools() {
+        let chart = get("chart-annotation").expect("内置技能");
+        let expected = ["draw_chart_annotation", "manage_chart_annotations"];
+        assert_eq!(chart.gated_tools, expected.as_slice());
+        assert_eq!(chart.switched_tools, expected.as_slice());
+        for skill in PLATFORM_SKILLS {
+            if skill.name == "chart-annotation" {
+                continue;
+            }
+            assert!(
+                skill.gated_tools.is_empty(),
+                "{} 不该有 gated_tools",
+                skill.name
+            );
+            assert!(
+                skill.switched_tools.is_empty(),
+                "{} 不该有 switched_tools",
+                skill.name
+            );
+        }
+    }
+
+    /// issue #93 的过滤矩阵：未加载不可见、加载后出现、停用后整族消失、
+    /// 没算出技能清单时完全不动工具面。
+    #[test]
+    fn gated_tools_follow_loaded_and_available_state() {
+        let available = vec!["chart-annotation".to_owned()];
+        let loaded = vec!["chart-annotation".to_owned()];
+        let both = ["draw_chart_annotation", "manage_chart_annotations"];
+
+        assert_eq!(
+            hidden_tools(&[], Some(&available)),
+            both.to_vec(),
+            "未加载 chart-annotation：两个工具都不可见"
+        );
+        assert!(
+            hidden_tools(&loaded, Some(&available)).is_empty(),
+            "加载后工具面出现"
+        );
+        assert_eq!(
+            hidden_tools(&loaded, Some(&[])),
+            both.to_vec(),
+            "DB 停用 / 白名单排除（可用集合里没有它）：即使已加载也要移除"
+        );
+        assert_eq!(
+            hidden_tools(&[], Some(&[])),
+            both.to_vec(),
+            "停用且未加载：同样不可见"
+        );
+        // 大小写不敏感（历史设置 / 手工写入不一定小写）。
+        assert!(hidden_tools(&["CHART-Annotation".to_owned()], Some(&available)).is_empty());
+        // 可用集合里有别的技能不影响 chart：它仍然按自己的加载状态判断。
+        assert_eq!(
+            hidden_tools(
+                &[],
+                Some(&["chart-annotation".to_owned(), "market-watch".to_owned()])
+            ),
+            both.to_vec()
+        );
+        // 技能清单没算出来（工作区 / 线程读不到）：不门控，保持既有工具面。
+        assert!(hidden_tools(&[], None).is_empty());
+        assert!(hidden_tools(&loaded, None).is_empty());
+    }
+
     /// 大小写不敏感查找，未知名字返回 None。
     #[test]
     fn lookup_is_case_insensitive() {
@@ -574,9 +756,7 @@ mod tests {
         const MISSING: &[&str] = &[
             "WebSearch",
             "WebFetch",
-            "get_company_overview",
             "yf_analysis",
-            "get_sec_filing",
             "get_earnings_calendar",
             "get_options_chain",
             "watch_market",

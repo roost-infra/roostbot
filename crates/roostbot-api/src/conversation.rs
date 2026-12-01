@@ -110,6 +110,14 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
         | Notification::WorkflowCompleted { .. }
         | Notification::WorkflowFailed { .. }
         | Notification::WorkflowCancelled { .. }
+        // issue #306：`subagent_*` 是父 run 上的传输层卡片帧，不是历史 item
+        // （子代理的真相在子线程历史里）。
+        | Notification::SubAgentStarted { .. }
+        | Notification::SubAgentToolCall { .. }
+        | Notification::SubAgentToolResult { .. }
+        | Notification::SubAgentMessage { .. }
+        | Notification::SubAgentStatus { .. }
+        | Notification::SubAgentDone { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }
@@ -738,6 +746,11 @@ pub(crate) struct RunStart {
     /// 在这里传而不是在 `spawn_run` 里再查一次：`start_turn` 已经读过线程设置，
     /// 而 `spawn_run` 是**同步**装配（工具面必须在后台任务里算，见它的文档）。
     pub role: Option<&'static crate::subagent_roles::RolePreset>,
+    /// 这条线程是不是**后台子代理**（`parent_thread_id` 非空）。
+    ///
+    /// 后台 run 没有人守着审批 / 问题卡，因此工具面与审批门的语义不同
+    /// （issue #309）：移除 `ask_user`，需要人工确认的动作直接拒绝。
+    pub background_subagent: bool,
 }
 
 /// 起跑用的模型句柄 + 身份：房间与线程两条路径共用。
@@ -934,6 +947,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         usage_source,
         fallbacks,
         role,
+        background_subagent,
     } = start;
     let telemetry = state.telemetry.clone();
     telemetry.run_started(source);
@@ -1179,13 +1193,18 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 工具卫生（issue #189）：重复调用守卫必须在最外层——一个注定被拒的调用
         // 不该再去问用户审批。
         middlewares.push(Arc::new(roostbot_agent::hygiene::RepeatCallGuard::new()));
-        // 提问（`ask_user`）：在审批门**之前**抬起中断，所以 ask_user 走的是
-        // 问题卡，而不是"批准我问你"的工具审批卡。
-        middlewares.push(Arc::new(
-            roostbot_agent::hygiene::AskUserGate::new(Arc::clone(&approval_broker))
-                .with_timeout_secs(approval_timeout.as_secs()),
-        ));
-        middlewares.push(Arc::new(gate));
+        // 后台子代理（issue #309）：没有人守着问题卡 / 审批卡。只读动作 auto，
+        // 需要人工确认的动作直接拒绝并把明确错误回给模型；`ask_user` 连门都不装。
+        // 前台线程维持原语义：提问在审批门**之前**抬起中断（问题卡）。
+        if background_subagent {
+            middlewares.push(Arc::new(bot_resolver::background_tool_gate(&turn_tools)));
+        } else {
+            middlewares.push(Arc::new(
+                roostbot_agent::hygiene::AskUserGate::new(Arc::clone(&approval_broker))
+                    .with_timeout_secs(approval_timeout.as_secs()),
+            ));
+            middlewares.push(Arc::new(gate));
+        }
         // issue #81：`wait_agent` 等子代理终态时 **park** 本回合，而不是在进程内
         // 阻塞。决策必须在 `before_tool`（`ToolCallStarted` 之前）做，park 掉的
         // 调用才不会在历史里留下一条没有结果的 tool_call。
@@ -1203,6 +1222,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // （本回合清单里出现过的技能名），中间件在 `read_file` 成功后识别
         // `.agents/skills/<name>/SKILL.md` 并记进线程设置。`None` = 清单没算出来 /
         // 房间回合：不装中间件——宁可不记，也不把拼错的目录记成"已加载"。
+        //
+        // issue #93：同一份集合也是工具门控的"可用技能"依据（停用 / 白名单过滤
+        // 已在清单里应用过）。`filter` 会消费 Option，先留一份给装配期。
+        let available_skills = known_skills.clone();
         if let Some(known) = known_skills.filter(|names| !names.is_empty()) {
             middlewares.push(Arc::new(roostbot_agent::SkillsReadMiddleware::new(
                 known,
@@ -1372,6 +1395,25 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             Arc::new(crate::subagent_spawner::FakeSubAgentSpawner)
         };
         let subagents = Arc::new(roostbot_agent::SubAgentHub::new(spawner));
+        // hub 是每回合新建的；把父线程已登记的子代理补进来，跨回合
+        // `read_agent_report` / `wait_agent` 才找得到上一回合 spawn 的 id。
+        if let Ok(records) = state
+            .stores
+            .subagent
+            .list_by_parent(thread_id, &research_user)
+            .await
+        {
+            for record in records {
+                subagents.register_handle(roostbot_agent::subagent::SubAgentHandle {
+                    id: record.name,
+                    thread_id: record.thread_id,
+                    run_id: record.run_id,
+                    parent_thread_id: record.parent_thread_id,
+                    parent_turn_id: record.parent_turn_id,
+                    role: record.role,
+                });
+            }
+        }
         // bot / 交棒工具（`list_bots` / `create_bot` / `delegate_to_analyst` / `report_to`）。
         let registry = crate::bot_tools::attach(
             registry,
@@ -1402,6 +1444,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 行情工具：`market` 能力（`ROOSTBOT_MARKET_BASE_URL`）不可用时不注册任何一条。
         let registry =
             roostbot_finance_tools::with_market_tools(registry, crate::market_tools::deps(&state));
+        // SEC filing：抓取层复用 `state.sec_fetcher`（无需 key），与行情能力分开门禁。
+        let registry =
+            roostbot_finance_tools::with_sec_tools(registry, crate::sec_tools::deps(&state));
         // 图表标注：工具自己从 thread 解析工作区；存储恒在（PG / 内存），不做能力门禁。
         let registry =
             roostbot_tools::with_chart_annotation_tools(registry, crate::chart_tools::deps(&state));
@@ -1410,6 +1455,33 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         registry.register(Arc::new(roostbot_tools::AskUser::new()));
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
         let toolset = turn_tools.narrow(registry);
+        // 后台子代理没有人能回答问题卡：`ask_user` 从工具面移除（issue #309）。
+        // 中间件层的 `BackgroundToolGate` 是第二道闸（模型硬调也能拿到明确错误）。
+        if background_subagent {
+            toolset.unregister(roostbot_agent::hygiene::ASK_USER_TOOL);
+        }
+        // issue #93 / S3：技能工具门控。装配期按**线程级** `skills_loaded` 与
+        // 本回合可用技能过滤整个工具面（`gated_tools` 未加载不可见、
+        // `switched_tools` 技能停用后移除），不是逐个条件注册。
+        //
+        // 位置在身份窄化之后、MCP direct 并入之前：direct 工具即使与平台工具
+        // 同名也不是技能声明的工具，不能被这条规则误删。
+        //
+        // 消息级技能（用户这一轮点名的 `skills`）视同已加载：正文已经在本轮
+        // 上下文里，工具面必须同步出现，否则"点名使用"会缺工具。
+        let mut loaded_skills = store
+            .load_thread(thread_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|thread| thread.settings.skills_loaded)
+            .unwrap_or_default();
+        loaded_skills.extend(skills.iter().map(|skill| skill.name.clone()));
+        let toolset = crate::platform_skills::apply_tool_gating(
+            toolset,
+            &loaded_skills,
+            available_skills.as_deref(),
+        );
         // T4：直接工具面。顺序是刻意的——**身份窄化之后**才并入 direct 工具，
         // 之后才是 PTC 二次装配（PTC 的 SDK 只导出本回合真正允许的工具，所以
         // direct 工具必须先就位）。`mcp_direct` 内部用
@@ -2245,6 +2317,7 @@ mod tests {
                 fallbacks: Vec::new(),
                 // 这条测试路径是普通线程（不是子代理）：没有角色预设。
                 role: None,
+                background_subagent: false,
             },
         );
     }
@@ -2470,6 +2543,7 @@ mod tests {
                 usage_source: None,
                 fallbacks: Vec::new(),
                 role: None,
+                background_subagent: false,
             },
         );
         wait_finished(&store, parent_thread).await;
@@ -2943,6 +3017,201 @@ mod tests {
                 .expect("至少一条会话 system")
                 .contains("- **demo**（已加载）"),
             "下一回合清单要标已加载: {systems:?}"
+        );
+    }
+
+    /// issue #93 / S3 验收：chart-annotation 的工具整族门控。
+    ///
+    /// - 未读过 SKILL.md：请求里没有 `draw_chart_annotation` / `manage_chart_annotations`；
+    /// - 回合内读到 `.agents/skills/chart-annotation/SKILL.md`：下一回合两个工具出现；
+    /// - DB 停用同名技能（遮住平台内置）：可用技能集合里没有它，工具再次消失。
+    #[tokio::test]
+    async fn skill_gated_tools_follow_loaded_and_disabled_state() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+
+        // 先同步一次会话 system：物化平台 SKILL.md，并拿到本回合可用技能名。
+        let known = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None)
+            .await
+            .expect("算出可用技能");
+        assert!(known.iter().any(|name| name == "chart-annotation"));
+
+        fn has_chart_tools(request: &ModelRequest) -> bool {
+            ["draw_chart_annotation", "manage_chart_annotations"]
+                .iter()
+                .all(|name| request.tools.iter().any(|tool| tool.name.as_str() == *name))
+        }
+
+        // 回合 1：未加载 → 工具不可见。
+        let model = Arc::new(RecordingModel::new(vec![
+            ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: "call-read-chart-skill".to_owned(),
+                    name: "read_file".to_owned(),
+                    args: serde_json::json!({
+                        "path": ".agents/skills/chart-annotation/SKILL.md"
+                    }),
+                }],
+                ..ModelResponse::default()
+            },
+            ModelResponse {
+                text: Some("读完了".to_owned()),
+                ..ModelResponse::default()
+            },
+        ]));
+        let (history, turn_index) = load_history(&state, thread_id).await.expect("读历史");
+        start_with_known_skills(
+            &state,
+            thread_id,
+            "画个图",
+            turn_index,
+            history,
+            model.clone(),
+            Vec::new(),
+            Some(known.clone()),
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+        let requests = model.requests();
+        let first = &requests[0];
+        assert!(
+            !has_chart_tools(first),
+            "未加载 chart-annotation 时不能广告图表工具: {:?}",
+            first
+                .tools
+                .iter()
+                .map(|tool| &tool.name)
+                .collect::<Vec<_>>()
+        );
+        // 读文件是生产路径：中间件把技能名合并进线程设置。
+        let loaded = store
+            .load_thread(thread_id)
+            .await
+            .expect("读线程")
+            .expect("线程存在")
+            .settings
+            .skills_loaded;
+        assert!(
+            loaded.iter().any(|name| name == "chart-annotation"),
+            "读到 SKILL.md 后线程设置要记已加载: {loaded:?}"
+        );
+
+        // 回合 2：已加载 → 下一回合出现。
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("画好了".to_owned()),
+            ..ModelResponse::default()
+        }]));
+        let (history, turn_index) = load_history(&state, thread_id).await.expect("读历史");
+        start_with_known_skills(
+            &state,
+            thread_id,
+            "标一下这条线",
+            turn_index,
+            history,
+            model.clone(),
+            Vec::new(),
+            Some(known.clone()),
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+        let requests = model.requests();
+        assert!(
+            has_chart_tools(&requests[0]),
+            "加载后下一回合必须出现图表工具: {:?}",
+            requests[0]
+                .tools
+                .iter()
+                .map(|tool| &tool.name)
+                .collect::<Vec<_>>()
+        );
+
+        // DB 停用同名技能：停用行遮住平台内置，可用技能集合里没有它。
+        state
+            .stores
+            .skills
+            .create(NewSkill::new(
+                "user-a",
+                None,
+                "chart-annotation",
+                "---\nname: chart-annotation\ndescription: 用户版\n---\n# 用户版\n",
+            ))
+            .await
+            .expect("建同名技能");
+        state
+            .stores
+            .skills
+            .update(
+                "user-a",
+                None,
+                "chart-annotation",
+                roostbot_store::SkillPatch {
+                    enabled: Some(false),
+                    ..roostbot_store::SkillPatch::default()
+                },
+            )
+            .await
+            .expect("停用技能");
+        let known_disabled =
+            sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None)
+                .await
+                .expect("重新算可用技能");
+        assert!(
+            !known_disabled.iter().any(|name| name == "chart-annotation"),
+            "停用后清单里不能再有 chart-annotation: {known_disabled:?}"
+        );
+
+        // 回合 3：即使线程里还留着旧的「已加载」记录，停用后工具也必须消失。
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("现在不能标注了".to_owned()),
+            ..ModelResponse::default()
+        }]));
+        let (history, turn_index) = load_history(&state, thread_id).await.expect("读历史");
+        start_with_known_skills(
+            &state,
+            thread_id,
+            "再标一条",
+            turn_index,
+            history,
+            model.clone(),
+            Vec::new(),
+            Some(known_disabled),
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+        let requests = model.requests();
+        assert!(
+            !has_chart_tools(&requests[0]),
+            "停用后图表工具必须从工具面移除: {:?}",
+            requests[0]
+                .tools
+                .iter()
+                .map(|tool| &tool.name)
+                .collect::<Vec<_>>()
         );
     }
 

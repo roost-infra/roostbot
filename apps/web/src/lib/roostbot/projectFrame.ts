@@ -19,6 +19,9 @@ import {
   reasoningChunk,
   reasoningSignal,
   retryNotice,
+  subagentDone,
+  subagentStarted,
+  subagentStatus,
   textChunk,
   textFinish,
   todoUpdate,
@@ -74,6 +77,13 @@ export interface FrameHint {
  * | `item_*`(plan) | `artifact{todo_update}` | 整表替换 |
  * | `item_completed`(command_output) | `artifact{command_output}` | 前端暂不认 |
  * | `item_completed`(sub_agent_result) | `workflow_status` | 部分映射 |
+ * | `subagent_started` | `subagent_started` | 卡片立即出现（issue #306）|
+ * | `subagent_tool_call` | `tool_calls` | 任务车道：子代理的工具行 |
+ * | `subagent_tool_result` | `tool_call_result` | 同上 |
+ * | `subagent_message`(reasoning) | `message_chunk`（`reasoning_signal` + 正文）| 同主车道 |
+ * | `subagent_message`(agent_message) | `message_chunk`（delta 正文 / 收尾）| 同主车道 |
+ * | `subagent_status` | `subagent_status` | 状态卡片（running / 终态）|
+ * | `subagent_done` | `subagent_done` | 终态 + 用量 |
  * | `inbox_spliced`(steered) | `steering_delivered` | 开延续气泡 |
  * | `turn_completed` | `finish`；failed+error 时 `error` | |
  * | 未知通知 / 未知 item 类型 | `[]` | 前向兼容 |
@@ -163,8 +173,96 @@ export function projectFrame(frame: RoostbotFrameWithEvent, hint?: FrameHint): F
       return stampAll([{ event: 'finish', finish_reason: finishReasonFor(status), agent: 'main' }]);
     }
 
+    // issue #306：后端把子代理的实时帧转发到**父 run 的 SSE** 上。这些帧不再
+    // 携带自己的 run_id/thread_id（外面那层是父 run 的），因此路由只认 `agent`
+    // ——事件必须盖上它，`processStreamEvent` 才会送进任务车道而不是主对话。
+    case 'subagent_started':
+    case 'subagent_tool_call':
+    case 'subagent_tool_result':
+    case 'subagent_message':
+    case 'subagent_status':
+    case 'subagent_done':
+      return stampAll(projectSubagentFrame(frame, type));
+
     default:
       // 未知通知类型：忽略（后端加通知类型是兼容变更）。
+      return [];
+  }
+}
+
+/**
+ * 子代理转发帧 → 前端事件（issue #306）。
+ *
+ * 和 `projectItem` 对主车道帧的映射**逐条对齐**：正文/推理的 start(快照)/
+ * delta(增量)/complete(全文) 三态语义完全相同（见
+ * `crates/roostbot-wire/src/lib.rs` 的 `WireMapper`），所以这里不再另立一套
+ * 渲染词汇，只是把事件盖上 `agent` 交给任务车道。
+ *
+ * 没有 `agent` 的子代理帧不投影：它无法被路由，落到主对话就是把子代理的正文
+ * 写进主回复。
+ */
+function projectSubagentFrame(frame: RoostbotFrameWithEvent, type: string): FrontendEvent[] {
+  const agent = asString(frame.agent);
+  if (!agent) return [];
+  const withAgent = (event: FrontendEvent): FrontendEvent => ({ ...event, agent });
+
+  switch (type) {
+    case 'subagent_started':
+      return [subagentStarted({
+        agent,
+        childThreadId: asString(frame.child_thread_id),
+        childRunId: asString(frame.child_run_id),
+        role: asString(frame.role),
+        title: asString(frame.title),
+        toolCallId: asString(frame.tool_call_id),
+      })];
+
+    case 'subagent_tool_call':
+      return toolCalls(asRecord(frame.item) as unknown as RoostbotItem).map(withAgent);
+
+    case 'subagent_tool_result':
+      return toolResult(asRecord(frame.item) as unknown as RoostbotItem).map(withAgent);
+
+    case 'subagent_message': {
+      const kind = asString(frame.kind) ?? '';
+      const phase = asString(frame.phase) ?? '';
+      const delta = asString(frame.delta) ?? '';
+      if (kind === 'reasoning') {
+        // 推理是快照：start 带全文，complete 的全文不再重发（否则重复）。
+        if (phase === 'start') {
+          return (delta
+            ? [reasoningSignal('start'), reasoningChunk(delta)]
+            : [reasoningSignal('start')]).map(withAgent);
+        }
+        if (phase === 'delta') return delta ? [withAgent(reasoningChunk(delta))] : [];
+        return phase === 'complete' ? [withAgent(reasoningSignal('complete'))] : [];
+      }
+      if (kind === 'agent_message') {
+        // start 的正文是空串（气泡占位由卡片自己建）；delta 逐字；complete
+        // 是累积全文，只用来收尾，不能再发正文。
+        if (phase === 'delta') return delta ? [withAgent(textChunk(delta))] : [];
+        return phase === 'complete' ? [withAgent(textFinish())] : [];
+      }
+      // plan / 工具之外的新 item 类型：当前卡片不画，忽略（加变体是兼容变更）。
+      return [];
+    }
+
+    case 'subagent_status':
+      return [subagentStatus({
+        agent,
+        status: asString(frame.status) ?? '',
+        error: asString(frame.error),
+      })];
+
+    case 'subagent_done':
+      return [subagentDone({
+        agent,
+        status: asString(frame.status) ?? '',
+        summary: asString(frame.summary),
+        usage: frame.usage !== undefined ? asRecord(frame.usage) : undefined,
+      })];
+
+    default:
       return [];
   }
 }

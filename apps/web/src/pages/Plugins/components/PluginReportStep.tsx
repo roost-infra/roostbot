@@ -35,7 +35,12 @@ import { DiagnosticLine } from './RefusalView';
  */
 
 /** In the user's lists now, from this plugin. */
-const IN_PLACE: ReadonlySet<PluginComponentStatus> = new Set(['created', 'updated', 'unchanged']);
+const IN_PLACE: ReadonlySet<PluginComponentStatus> = new Set([
+  'created',
+  'needs_secrets',
+  'updated',
+  'unchanged',
+]);
 /** Only an update reports these: they describe a component that was there. */
 const UPDATE_ONLY: ReadonlySet<PluginComponentStatus> = new Set([
   'updated',
@@ -46,6 +51,7 @@ const UPDATE_ONLY: ReadonlySet<PluginComponentStatus> = new Set([
 /** There is a row by this name to open, this plugin's or the user's own. */
 const HAS_ROW: ReadonlySet<PluginComponentStatus> = new Set([
   'created',
+  'needs_secrets',
   'updated',
   'unchanged',
   'exists',
@@ -61,6 +67,7 @@ const USER_NOTICES: ReadonlySet<string> = new Set([
 
 const STATUS_WORD: Record<Exclude<PluginComponentStatus, 'upgradable'>, string> = {
   created: 'statusAdded',
+  needs_secrets: 'statusNeedsSecrets',
   updated: 'statusUpdated',
   unchanged: 'statusUnchanged',
   exists: 'statusExists',
@@ -147,6 +154,7 @@ const diagnosticKey = (d: PluginDiagnostic, i: number) => `${d.code}-${d.target}
 /** Rows read top down from what the user got to what they did not. */
 const ROW_ORDER: Record<PluginComponentStatus, number> = {
   created: 0,
+  needs_secrets: 0,
   updated: 0,
   unchanged: 0,
   exists: 1,

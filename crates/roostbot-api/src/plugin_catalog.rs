@@ -61,6 +61,194 @@ pub const PACK_SOURCES: &[(&str, &str)] = &[
     ("yfinance", manifest!("yfinance")),
 ];
 
+/// `assets/plugins/<pack>/README.md`（9 个包都有）。
+macro_rules! readme {
+    ($pack:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/plugins/",
+            $pack,
+            "/README.md"
+        ))
+    };
+}
+
+/// `assets/mcp/<pack>.json`（只有 5 个数据包有 MCP server）。
+macro_rules! mcp_manifest {
+    ($pack:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/mcp/",
+            $pack,
+            ".json"
+        ))
+    };
+}
+
+/// 一个内置包：安装时从这些编译进来的资产组装成包，不经过 GitHub / 网络。
+///
+/// `dir` 是资产目录，`name` 是 `plugin.json.name`（也是 marketplace 条目名与
+/// `{pack}` 路径参数的规范拼写；目录名与规范名不同时两者都接受）。
+pub struct BundledPlugin {
+    pub dir: &'static str,
+    pub name: &'static str,
+    pub manifest: &'static str,
+    pub readme: &'static str,
+    /// `Some` = 有 `assets/mcp/<dir>.json`，安装时生成 `mcp.json`。
+    pub mcp: Option<&'static str>,
+}
+
+/// 9 个内置包。加包 = 拷贝资产 + 在这里加一行；单元测试会逐项对齐
+/// `PACK_SOURCES` 与磁盘目录。
+pub const BUNDLED_PLUGINS: &[BundledPlugin] = &[
+    BundledPlugin {
+        dir: "a-share",
+        name: "a-share",
+        manifest: manifest!("a-share"),
+        readme: readme!("a-share"),
+        mcp: Some(mcp_manifest!("a-share")),
+    },
+    BundledPlugin {
+        dir: "alternative_data",
+        name: "alternative-data",
+        manifest: manifest!("alternative_data"),
+        readme: readme!("alternative_data"),
+        mcp: Some(mcp_manifest!("alternative_data")),
+    },
+    BundledPlugin {
+        dir: "langalpha_deliverables",
+        name: "langalpha-deliverables",
+        manifest: manifest!("langalpha_deliverables"),
+        readme: readme!("langalpha_deliverables"),
+        mcp: None,
+    },
+    BundledPlugin {
+        dir: "langalpha_market_data",
+        name: "langalpha-market-data",
+        manifest: manifest!("langalpha_market_data"),
+        readme: readme!("langalpha_market_data"),
+        mcp: Some(mcp_manifest!("langalpha_market_data")),
+    },
+    BundledPlugin {
+        dir: "langalpha_research",
+        name: "langalpha-research",
+        manifest: manifest!("langalpha_research"),
+        readme: readme!("langalpha_research"),
+        mcp: None,
+    },
+    BundledPlugin {
+        dir: "langalpha_service",
+        name: "langalpha-service",
+        manifest: manifest!("langalpha_service"),
+        readme: readme!("langalpha_service"),
+        mcp: None,
+    },
+    BundledPlugin {
+        dir: "sec-filings",
+        name: "sec-filings",
+        manifest: manifest!("sec-filings"),
+        readme: readme!("sec-filings"),
+        mcp: Some(mcp_manifest!("sec-filings")),
+    },
+    BundledPlugin {
+        dir: "trading-desk",
+        name: "trading-desk",
+        manifest: manifest!("trading-desk"),
+        readme: readme!("trading-desk"),
+        mcp: None,
+    },
+    BundledPlugin {
+        dir: "yfinance",
+        name: "yfinance",
+        manifest: manifest!("yfinance"),
+        readme: readme!("yfinance"),
+        mcp: Some(mcp_manifest!("yfinance")),
+    },
+];
+
+/// 按 `{pack}` 找内置包：接受规范名（`langalpha-market-data`）或资产目录名
+/// （`langalpha_market_data`），与安装入口的路径参数一致。
+#[must_use]
+pub fn bundled_plugin(pack: &str) -> Option<&'static BundledPlugin> {
+    BUNDLED_PLUGINS
+        .iter()
+        .find(|plugin| plugin.name == pack || plugin.dir == pack)
+}
+
+impl BundledPlugin {
+    /// 组装安装管线认的包：`plugin.json` + README +（有 MCP 时）由
+    /// `assets/mcp/<dir>.json` 生成的 `mcp.json`。
+    ///
+    /// 生成 `mcp.json` 而不是直接吃预设文件：安装器只认
+    /// `{"mcpServers": {…}}` 的 closed schema，预设里的 `requires` / `enabled`
+    /// 是目录展示字段。server 的 `transport` 保留为 `type`，`env` 只保留键名
+    /// 语义（值仍以原样写进包；fan-out 只落键名，值不落库）。
+    ///
+    /// # Errors
+    ///
+    /// `assets/mcp/<dir>.json` 不是合法 JSON / 含未知字段；生成后的文档无法
+    /// 序列化（实际不会发生）。
+    pub fn package_files(&self) -> Result<crate::plugins_package::PackageFiles, String> {
+        let mut files = crate::plugins_package::PackageFiles::new();
+        files.insert(
+            "plugin.json".to_owned(),
+            install_manifest(self.manifest, self.dir)?,
+        );
+        files.insert("README.md".to_owned(), self.readme.as_bytes().to_vec());
+        if let Some(raw) = self.mcp {
+            let preset: crate::mcp_presets::McpPackPreset = serde_json::from_str(raw)
+                .map_err(|err| format!("assets/mcp/{}.json 不合法: {err}", self.dir))?;
+            let document = mcp_document(&preset);
+            let bytes = serde_json::to_vec_pretty(&document)
+                .map_err(|err| format!("assets/mcp/{}.json 序列化失败: {err}", self.dir))?;
+            files.insert("mcp.json".to_owned(), bytes);
+        }
+        Ok(files)
+    }
+}
+
+/// 展示用的 `plugin.json`（Agent Plugins 规范，`author` 是对象）→ 安装器
+/// 认的清单（`author` 是字符串）。目录展示继续读原文，安装包只做这一处归一化。
+fn install_manifest(raw: &str, dir: &str) -> Result<Vec<u8>, String> {
+    let mut manifest: Value = serde_json::from_str(raw)
+        .map_err(|err| format!("assets/plugins/{dir}/plugin.json 不合法: {err}"))?;
+    if let Some(object) = manifest.as_object_mut()
+        && let Some(author) = object.get_mut("author")
+        && let Some(name) = author
+            .as_object()
+            .and_then(|author| author.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    {
+        *author = Value::String(name);
+    }
+    serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| format!("assets/plugins/{dir}/plugin.json 序列化失败: {err}"))
+}
+
+/// 预设的 `servers` → 安装器的 `mcp.json`。
+fn mcp_document(preset: &crate::mcp_presets::McpPackPreset) -> Value {
+    let mut servers = serde_json::Map::new();
+    for (key, server) in &preset.servers {
+        let mut entry = serde_json::Map::new();
+        entry.insert("type".to_owned(), Value::String(server.transport.clone()));
+        if let Some(command) = &server.command {
+            entry.insert("command".to_owned(), Value::String(command.clone()));
+        }
+        if !server.args.is_empty() {
+            entry.insert("args".to_owned(), json!(server.args));
+        }
+        if !server.env.is_empty() {
+            entry.insert("env".to_owned(), json!(server.env));
+        }
+        if let Some(url) = server.url.as_ref().or(server.default_url.as_ref()) {
+            entry.insert("url".to_owned(), Value::String(url.clone()));
+        }
+        servers.insert(key.clone(), Value::Object(entry));
+    }
+    json!({ "mcpServers": Value::Object(servers) })
+}
+
 /// 前端 Discover 的分类 chip；`None` = 前端归到 `other`。
 ///
 /// `plugin.json` 没有分类字段，这是展示层映射（不是第二份目录元数据）：
@@ -101,6 +289,9 @@ pub struct MarketplaceEntry {
     pub requires: Option<String>,
     pub coverage: Option<Value>,
     pub contents: Option<Contents>,
+    /// `bundled` = 编进二进制、安装走 `POST /plugins/bundled/{pack}/install`；
+    /// 外部条目（未来的 marketplace.json）是 `external`，仍按 `source_url` 安装。
+    pub source: &'static str,
     pub source_url: String,
     pub installed: bool,
     pub plugin: Option<String>,
@@ -323,6 +514,7 @@ fn entry(pack: &'static str, raw: &'static str) -> Result<MarketplaceEntry, Stri
         requires: Some(requires),
         coverage: None,
         contents,
+        source: "bundled",
         source_url: format!("{SOURCE_BASE}/{pack}"),
         installed: false,
         plugin: None,
@@ -406,6 +598,7 @@ mod tests {
             );
             assert!(entry.license.is_some(), "缺少 license: {entry:?}");
             assert!(!entry.keywords.is_empty(), "缺少 keywords: {entry:?}");
+            assert_eq!(entry.source, "bundled", "内置条目必须标记安装来源");
             assert!(
                 entry.source_url.starts_with(SOURCE_BASE),
                 "source_url 必须指向目录出处: {entry:?}"
@@ -420,6 +613,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 3b) 每个内置条目都能离线组装并通过安装管线校验：
+    ///     manifest 名字与目录表一致，MCP server 数与预设逐项一致。
+    #[test]
+    fn bundled_packages_assemble_and_validate() {
+        assert_eq!(BUNDLED_PLUGINS.len(), 9);
+        let mut mcp_packs = 0;
+        for entry in entries().expect("内置目录必须可解析") {
+            if entry.source != "bundled" {
+                continue;
+            }
+            let bundled = bundled_plugin(&entry.name)
+                .unwrap_or_else(|| panic!("{} 没有内置安装定义", entry.name));
+            assert_eq!(bundled.name, entry.name, "目录表与 plugin.json 名字不一致");
+            let files = bundled.package_files().expect("内置包必须能组装");
+            assert!(files.contains_key("plugin.json"));
+            assert!(files.contains_key("README.md"));
+
+            let package = crate::plugins_package::validate_files(files, None, None)
+                .unwrap_or_else(|err| panic!("{} 安装校验失败: {err:?}", entry.name));
+            assert_eq!(package.name(), entry.name);
+            let expected = crate::mcp_presets::bundled_pack(&entry.name)
+                .map_or(0, |preset| preset.servers.len());
+            assert_eq!(
+                package.mcp.len(),
+                expected,
+                "{} 生成的 mcp.json server 数应与 assets/mcp 预设一致",
+                entry.name
+            );
+            if bundled.mcp.is_some() {
+                mcp_packs += 1;
+                assert!(package.mcp_document.is_some());
+            } else {
+                assert!(package.mcp_document.is_none());
+            }
+        }
+        assert_eq!(mcp_packs, 5, "带 MCP 预设的包应有 5 个");
+    }
+
+    /// 3c) `{pack}` 同时接受规范名与资产目录名。
+    #[test]
+    fn bundled_lookup_accepts_name_and_directory() {
+        assert_eq!(
+            bundled_plugin("langalpha-market-data").map(|pack| pack.dir),
+            Some("langalpha_market_data")
+        );
+        assert_eq!(
+            bundled_plugin("langalpha_market_data").map(|pack| pack.name),
+            Some("langalpha-market-data")
+        );
+        assert!(bundled_plugin("not-a-pack").is_none());
     }
 
     /// 4) 分类/认证/内容按包落位：数据包进 Connectors，纯技能包进 Skills。

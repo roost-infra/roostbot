@@ -7,11 +7,12 @@ description: "Mark Minervini's SEPA trend template and stage analysis for growth
 
 ## Availability in this deployment
 
-**Screening and fundamentals are unavailable.** Bars and the current quote work
-(`get_daily_prices`, `get_quote`) for names the user gives; `get_company_overview`
-(EPS/revenue/margins) and `screen_stocks` do not exist here. The template therefore
-runs one name at a time on price and volume criteria, and the fundamental points are
-marked missing rather than estimated. A universe-wide scan is not possible.
+**Screening is unavailable; native fundamentals are available.** Bars and the current
+quote work (`get_daily_prices`, `get_quote`) for names the user gives, and
+`get_company_overview` / `get_earnings` supply EPS / revenue / margins. `screen_stocks`
+does not exist here, so the template runs one name at a time on price and volume
+criteria, then checks the fundamental points with the company tool. A universe-wide
+scan is not possible.
 
 **Files this deployment does not ship.** This asset is the `SKILL.md` only. Where the
 text below points at a `references/`, `scripts/`, `assets/` or `TROUBLESHOOTING.md`

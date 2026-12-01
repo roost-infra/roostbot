@@ -6,6 +6,7 @@ import { AnimatePresence } from '@/lib/framer';
 import { useBfcacheRestore } from '@/hooks/useBfcacheRestore';
 import {
   markMarketplaceInstalled,
+  useInstallPluginBundled,
   useInstallPluginFromUrl,
   useMarketplace,
   usePlugins,
@@ -110,6 +111,7 @@ export function useCatalogInstall(
   const { data: pluginList } = usePlugins();
   const { data: marketplace } = useMarketplace();
   const install = useInstallPluginFromUrl();
+  const installBundled = useInstallPluginBundled();
   const { oauth, offer: offerSignIn } = useSignInOffer(returnTo);
   // Said where the user can act on it, on the entry's page, and kept there
   // until they try again: a toast is gone before the reason is read.
@@ -160,7 +162,15 @@ export function useCatalogInstall(
   const atCap = !!pluginList && maxPlugins > 0 && pluginList.remaining_slots <= 0;
   const installedNames = new Set((pluginList?.plugins ?? []).map((p) => p.name));
   const nameTaken = (entry: MarketplaceEntry) => !entry.plugin && installedNames.has(entry.name);
-  const busy = install.isPending || (signingIn !== null && !signingIn.handedOff);
+  const busy =
+    install.isPending ||
+    installBundled.isPending ||
+    (signingIn !== null && !signingIn.handedOff);
+  // A bundled entry installs from the server's own assets; an external one
+  // still takes its source URL. Older catalogs carry no per-entry source, so
+  // the response-level `source` is the fallback.
+  const installsBundled = (entry: MarketplaceEntry) =>
+    (entry.source ?? marketplace?.source) === 'bundled';
   // The question before the vendor's page is still open: nothing has started,
   // so the card does not say it is installing.
   const asking = !!oauth.pendingConfirm && oauth.connectingName !== oauth.pendingConfirm.name;
@@ -175,7 +185,9 @@ export function useCatalogInstall(
     // A failure already said stays up through the retry and is replaced by
     // its outcome, so the page does not close and reopen around the attempt.
     try {
-      const response = await install.mutateAsync({ sourceUrl: entry.source_url, secrets });
+      const response = installsBundled(entry)
+        ? await installBundled.mutateAsync({ pack: entry.name, secrets })
+        : await install.mutateAsync({ sourceUrl: entry.source_url, secrets });
       markMarketplaceInstalled(queryClient, entry.source_url, response.plugin.name);
       markJustAdded('plugin', response.plugin.name);
       setFailure((f) => (f?.entry === entry.name ? null : f));
@@ -231,7 +243,8 @@ export function useCatalogInstall(
     start: (entry, secrets) => void handleInstall(entry, secrets),
     installing: (entry) =>
       (signingIn?.url === entry.source_url && !asking) ||
-      (install.isPending && install.variables?.sourceUrl === entry.source_url),
+      (install.isPending && install.variables?.sourceUrl === entry.source_url) ||
+      (installBundled.isPending && installBundled.variables?.pack === entry.name),
     held: (entry) => busy || atCap || nameTaken(entry),
     holdReason: (entry) => {
       if (nameTaken(entry)) return t('plugins.discover.nameTaken', { name: entry.name });

@@ -108,6 +108,7 @@ pub mod runs;
 pub mod runtime_context;
 pub mod sandbox;
 pub mod sec_fetch;
+pub mod sec_tools;
 pub mod secrets;
 pub mod signing;
 mod skill_catalog;

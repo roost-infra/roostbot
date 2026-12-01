@@ -60,8 +60,9 @@ pub struct SkillPromptEntry {
     pub description: String,
     /// 正文来源（决定清单分节，不改变"去读 SKILL.md"这一条激活方式）。
     pub source: SkillPromptSource,
-    /// 非空时在条目末尾标注 `(tools: a, b)`。S1 只透传已有的 `allowed_tools`，
-    /// 不实现工具门控（那是 S3）。
+    /// 非空时在条目末尾标注 `(tools: a, b)`。S1 只透传已有的 `allowed_tools`；
+    /// 平台技能的工具门控（S3 / #93）在回合装配期由
+    /// [`crate::platform_skills::apply_tool_gating`] 处理，不改变清单形状。
     pub tools: Vec<String>,
     /// 线程设置里记录过这个技能已被读过（issue #92）。
     ///

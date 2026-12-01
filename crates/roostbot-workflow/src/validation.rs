@@ -159,6 +159,9 @@ fn validate_action(action: &StepAction, depth: usize) -> Result<(), crate::error
             match agent.output {
                 OutputFormat::Text | OutputFormat::Json => {}
             }
+            if let Some(schema) = &agent.schema {
+                validate_schema(schema)?;
+            }
         }
         StepAction::Map {
             over,
@@ -312,6 +315,15 @@ mod tests {
         assert_eq!(validate(&def).unwrap_err().code(), "invalid_step");
         assert!(validate_name("bad name").is_err());
         assert!(validate_name("ticker-briefs_1").is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_agent_output_schema() {
+        let def = definition(json!([
+            {"id": "a", "type": "agent", "prompt": "x",
+             "schema": {"type": "not-a-json-schema-type"}}
+        ]));
+        assert_eq!(validate(&def).unwrap_err().code(), "invalid_params_schema");
     }
 
     #[test]

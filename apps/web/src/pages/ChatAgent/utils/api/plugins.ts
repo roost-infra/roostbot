@@ -25,6 +25,8 @@ export interface PluginDiagnostic {
 
 export type PluginComponentStatus =
   | 'created'
+  /** Installed, but a referenced credential is not in the vault yet. */
+  | 'needs_secrets'
   | 'exists'
   | 'skipped'
   | 'invalid'
@@ -212,6 +214,23 @@ export async function installPluginFromUrl(
     ...(subdir !== null ? { subdir } : {}),
     ...(nonEmpty(secrets) ? { secrets } : {}),
   });
+  return data;
+}
+
+/**
+ * Install one of the catalog's built-in packs. The server assembles it from its
+ * own assets (`plugin.json` + README + `mcp.json`) and never fetches a URL, so
+ * a GitHub directory link is not involved. Keys are still optional: without
+ * them the components install and report `needs_secrets`.
+ */
+export async function installPluginBundled(
+  pack: string,
+  secrets: PluginSecrets = null,
+): Promise<PluginInstallResponse> {
+  const { data } = await api.post<PluginInstallResponse>(
+    `/api/v1/plugins/bundled/${encodeURIComponent(pack)}/install`,
+    nonEmpty(secrets) ? { secrets } : {},
+  );
   return data;
 }
 

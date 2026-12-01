@@ -7,6 +7,7 @@ import {
   deletePlugin,
   getMarketplace,
   getPlugins,
+  installPluginBundled,
   installPluginFromUrl,
   installPluginFromZip,
   setPluginEnabled,
@@ -94,6 +95,24 @@ export function useInstallPluginFromUrl() {
     // the MutationCache for gcTime after settling -- five minutes by default,
     // unaffected by the dialog closing. Nothing reads them again, so drop them
     // the moment the request settles.
+    gcTime: 0,
+  });
+}
+
+/** Install a catalog entry that ships inside the server binary. Same fan-out
+ *  and report as any other install; only the source lookup differs. */
+export function useInstallPluginBundled() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      pack,
+      secrets,
+    }: {
+      pack: string;
+      secrets?: Record<string, string>;
+    }) => installPluginBundled(pack, secrets ?? null),
+    onSuccess: () => invalidatePluginFanout(queryClient),
+    // Plaintext keys in the variables; see the URL install hook.
     gcTime: 0,
   });
 }

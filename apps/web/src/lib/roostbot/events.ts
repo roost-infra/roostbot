@@ -282,7 +282,10 @@ export function commandOutput(item: RoostbotItem): FrontendEvent {
 
 /**
  * 子代理结案 → `workflow_status`（设计表里的「部分映射」）。
- * 子代理是另一条 thread（ADR 0006），父线程只收到这一条摘要。
+ *
+ * 子代理是另一条 thread（ADR 0006），这条 item 只是父线程里的结案摘要；
+ * issue #306 的实时卡片走父 SSE 上的 `subagent_*` 帧（见上面的构造器），
+ * 本事件仍然没有处理器，**不得**再拿它建一张卡或再计一次 token。
  */
 export function workflowStatus(item: RoostbotItem): FrontendEvent {
   return {
@@ -291,6 +294,74 @@ export function workflowStatus(item: RoostbotItem): FrontendEvent {
     thread_id: asString(item.child_thread_id),
     summary: asString(item.summary),
     agent: 'main',
+  };
+}
+
+/**
+ * 子代理起跑（`subagent_started`）→ `subagent_started`。
+ *
+ * 后端在**父 run 的 SSE** 上转发（child 帧不需要前端再开一条 mux），`agent` 是
+ * 父线程里的稳定标识 `task:<sa-id>`：`processStreamEvent` 靠它把事件路由到
+ * 任务车道（`isSubagentEvent` / `taskIdFromEvent`）。空字段省略（wire 上是
+ * 空串/缺省），`tool_call_id` 用来把卡片挂回父会话里那次 `spawn_agent` 调用。
+ */
+export function subagentStarted(fields: {
+  agent: string;
+  childThreadId?: string;
+  childRunId?: string;
+  role?: string;
+  title?: string;
+  toolCallId?: string;
+}): FrontendEvent {
+  return {
+    event: 'subagent_started',
+    agent: fields.agent,
+    ...(fields.childThreadId ? { child_thread_id: fields.childThreadId } : {}),
+    ...(fields.childRunId ? { child_run_id: fields.childRunId } : {}),
+    ...(fields.role ? { role: fields.role } : {}),
+    ...(fields.title ? { title: fields.title } : {}),
+    ...(fields.toolCallId ? { tool_call_id: fields.toolCallId } : {}),
+  };
+}
+
+/**
+ * 子代理运行状态（`subagent_status`）→ `subagent_status`。
+ *
+ * `status` 用回合词表（`running` / `completed` / `failed` / `cancelled` /
+ * `interrupted`）；终态归一化由 handler 走 `normalizeWireStatus`。
+ */
+export function subagentStatus(fields: {
+  agent: string;
+  status: string;
+  error?: string;
+}): FrontendEvent {
+  return {
+    event: 'subagent_status',
+    agent: fields.agent,
+    status: fields.status,
+    ...(fields.error ? { error: fields.error } : {}),
+  };
+}
+
+/**
+ * 子代理终态（`subagent_done`）→ `subagent_done`。
+ *
+ * `usage` 是 core `Usage`（input/output/cache 等原始字段），映射成
+ * `SubagentTokenUsage` 由任务车道做（`lib/roostbot` 不依赖页面工具层）。
+ * 它**不是**增量：一次子回合的累计值，直接覆盖卡片用量。
+ */
+export function subagentDone(fields: {
+  agent: string;
+  status: string;
+  summary?: string;
+  usage?: Record<string, unknown>;
+}): FrontendEvent {
+  return {
+    event: 'subagent_done',
+    agent: fields.agent,
+    status: fields.status,
+    ...(fields.summary ? { summary: fields.summary } : {}),
+    ...(fields.usage ? { usage: fields.usage } : {}),
   };
 }
 

@@ -719,6 +719,7 @@ pub async fn start_turn_with_source(
             usage_source: is_subagent_thread.then(|| "subagent".to_owned()),
             fallbacks,
             role,
+            background_subagent: is_subagent_thread,
         },
     );
     Ok(StartedTurn { run_id, turn_id })

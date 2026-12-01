@@ -11,9 +11,10 @@
 //!   → **422**，一个字节都不落库；可容忍的问题（某个技能名非法、同名已存在）
 //!   → **201 + 每组件 status**；
 //! - `GET …/export` 重新打成 zip，能直接再上传（round-trip 有契约测试）；
-//! - `POST /plugins` 的 `{source_url}` 安装：只认 http/https，下载走
-//!   [`crate::plugin_source`]（禁止重定向、拒绝内网地址、DNS 钉住、10 s 总超时、
-//!   ≤ 8 MiB），拿到字节后复用 multipart 的校验 + 安装管线；
+//! - `POST /plugins` 的 `{source_url}` 安装：只认 https；GitHub / GitLab /
+//!   Codeberg / Bitbucket 的 repo / tree URL 先归一化成 archive + `subdir`，
+//!   下载走 [`crate::plugin_source`]（逐跳校验重定向、拒绝内网地址、DNS 钉住、
+//!   30 s 总超时、≤ 64 MiB），拿到字节后复用 multipart 的校验 + 安装管线；
 //! - `POST …/update` 的远程更新仍是 **501**：远程"更新"要保留 enabled 并先删旧
 //!   fan-out，v1 只提供 `update/upload`，不在这里猜；
 //! - `POST …/sse-upgrades` 仍 501：sse → streamable HTTP 的升级属于 MCP 细节
@@ -39,19 +40,25 @@ use serde_json::{Value, json};
 use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::error::plugin::PluginError;
+use crate::plugin_catalog;
 use crate::plugin_fanout::{self, ComponentStatus, InstallReport};
 use crate::plugin_source::{self, PluginSourceDownloader};
-use crate::plugins_package::validate_package;
+use crate::plugins_package::{validate_files, validate_package};
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
 
 pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/plugins", || get(list_plugins)),
     route(Method::POST, "/api/v1/plugins", || post(create_plugin)),
-    // 静态段 `upload` 排在动态段前面只是便于阅读：matchit 本身静态优先。
+    // 静态段 `upload` / `bundled` 排在动态段前面只是便于阅读：matchit 本身静态优先。
     route(Method::POST, "/api/v1/plugins/upload", || {
         post(upload_plugin)
     }),
+    route(
+        Method::POST,
+        "/api/v1/plugins/bundled/{pack}/install",
+        || post(install_bundled_plugin),
+    ),
     route(Method::GET, "/api/v1/plugins/{name}", || get(get_plugin)),
     route(Method::DELETE, "/api/v1/plugins/{name}", || {
         delete(uninstall_plugin)
@@ -408,21 +415,27 @@ pub async fn get_plugin(
 /// `POST /api/v1/plugins` 的请求体：只认 `{source_url}`（其他字段忽略）。
 #[derive(Debug, Deserialize)]
 pub struct CreatePluginBody {
-    /// 远程包地址（http/https）。缺字段 / 空串 → 400 `invalid_source_url`。
+    /// 远程包地址（https）。缺字段 / 空串 → 400 `invalid_source_url`。
     #[serde(default)]
     pub source_url: Option<String>,
 }
 
 /// `POST /api/v1/plugins`：`{source_url}` 远程安装 → 201 + `{plugin, report}`。
 ///
+/// 来源先经 [`plugin_source::resolve_source`] 归一化：forge tree URL 会换成
+/// 对应站点的 archive 地址，tree path / `#subdir=` 作为 `subdir` 传给
+/// `validate_package`；裸 repo 用 `HEAD`（默认分支）；直接 `.zip` / `.tar.gz`
+/// URL 原样下载。
+///
 /// 下载默认走 [`plugin_source::HttpPluginSourceDownloader`]；路由可以从请求
 /// extension 注入 [`PluginSourceDownloader`]——契约测试用它离网跑成功 / 失败
 /// 路径，生产路由不装这个 extension。拿到字节后与 multipart 上传走同一条
 /// 校验 + [`plugin_fanout::install`] 管线（同名插件同样是 409，不静默更新）。
 ///
-/// 错误：URL 非法 / 目标地址不允许 → 400 `invalid_source_url`；下载失败 / 超时 /
-/// 上游 3xx / 非 2xx → 502 `fetch_failed`；包超过 8 MiB → 413 `upload_too_large`；
-/// 包校验与安装冲突沿用上传的 422 / 409。
+/// 错误：URL 非法 / 目标地址不允许 / forge 路径无法识别 → 400
+/// `invalid_source_url`；下载失败 / 超时 / 重定向异常 / 非 2xx → 502
+/// `fetch_failed`；包超过 64 MiB → 413 `upload_too_large`；包校验与安装冲突
+/// 沿用上传的 422 / 409。
 pub async fn create_plugin(
     State(state): State<AppState>,
     principal: Principal,
@@ -436,24 +449,24 @@ pub async fn create_plugin(
             "reason": "invalid_body",
         }))
     })?;
-    let url = plugin_source::parse_source_url(body.source_url.as_deref().unwrap_or_default())?;
+    let source = plugin_source::resolve_source(body.source_url.as_deref().unwrap_or_default())?;
     let downloader = downloader.map_or_else(
         plugin_source::default_downloader,
         |Extension(downloader)| downloader,
     );
-    let bytes = downloader.download(url.as_str()).await?;
-    // 生产下载器已经流式截断；这里再守一次契约，注入的假下载器也绕不过 8 MiB。
-    if bytes.len() > MAX_PACKAGE_BYTES {
+    let bytes = downloader.download(source.download_url.as_str()).await?;
+    // 生产下载器已经流式截断；这里再守一次契约，注入的假下载器也绕不过上限。
+    if bytes.len() > plugin_source::MAX_SOURCE_PACKAGE_BYTES {
         return Err(PluginError::UploadTooLarge {
-            limit: MAX_PACKAGE_BYTES,
+            limit: plugin_source::MAX_SOURCE_PACKAGE_BYTES,
         }
         .into());
     }
     let upload = UploadedPackage {
-        filename: plugin_source::filename_from_url(&url),
-        subdir: None,
+        filename: source.filename,
+        subdir: source.subdir,
         secrets: BTreeMap::new(),
-        source_ref: Some(plugin_source::source_ref_from_url(&url)),
+        source_ref: Some(plugin_source::source_ref_from_url(&source.source_url)),
         bytes,
     };
     let (package, source_ref, secrets) = parse_package(upload).await?;
@@ -463,6 +476,60 @@ pub async fn create_plugin(
     let body = install_response(&state, &principal, installed).await?;
     let location = format!("/api/v1/plugins/{name}");
     Ok(created_response(&location, body)?)
+}
+
+/// `POST /api/v1/plugins/bundled/{pack}/install` 的可选请求体。
+#[derive(Debug, Default, Deserialize)]
+pub struct BundledInstallBody {
+    /// 本次安装一并写进用户 vault 的凭据；缺省 = 不写，组件报 `needs_secrets`。
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+}
+
+/// `POST /api/v1/plugins/bundled/{pack}/install`：安装编进二进制的内置包 → 201。
+///
+/// 不碰网络也不解析归档：`plugin.json` / README 来自 `assets/plugins/<pack>/`，
+/// `mcp.json` 由 `assets/mcp/<pack>.json` 生成，组装后走与上传 / URL 安装同一套
+/// [`validate_files`] + [`plugin_fanout::install_bundled`] 管线。包内声明的
+/// env / header 凭据缺失时**不拒绝整包**：组件行照常落库，报告为
+/// `needs_secrets`，用户之后在 vault 补齐即可。
+///
+/// 错误：未知 `{pack}` → 404 `plugin_not_found`；内置资产坏了 → 500
+/// `bundled_package_invalid`（构建期问题）；同名插件已安装 → 409 `plugin_exists`。
+pub async fn install_bundled_plugin(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(pack): AxumPath<String>,
+    body: Result<Json<BundledInstallBody>, JsonRejection>,
+) -> Result<Response, PluginError> {
+    let bundled =
+        plugin_catalog::bundled_plugin(&pack).ok_or_else(|| PluginError::NotFound(pack.clone()))?;
+    let files = bundled.package_files().map_err(|reason| {
+        PluginError::Internal(json!({
+            "code": "bundled_package_invalid",
+            "pack": bundled.name,
+            "reason": reason,
+        }))
+    })?;
+    let package = tokio::task::spawn_blocking(move || validate_files(files, None, None))
+        .await
+        .map_err(|err| {
+            PluginError::Internal(json!({
+                "code": "bundled_package_invalid",
+                "pack": bundled.name,
+                "reason": err.to_string(),
+            }))
+        })?
+        .map_err(PluginError::from)?;
+    // 请求体可选：无 body / 非 JSON 都按"没带凭据"处理（内置包不因缺 key 失败）。
+    let secrets = body.map(|Json(body)| body.secrets).unwrap_or_default();
+    let source_ref = Some(format!("bundled:{}", bundled.dir));
+    let installed =
+        plugin_fanout::install_bundled(&state, &principal, &package, source_ref, &secrets).await?;
+    let name = installed.plugin.name.clone();
+    let body = install_response(&state, &principal, installed).await?;
+    let location = format!("/api/v1/plugins/{name}");
+    created_response(&location, body)
 }
 
 /// `POST /api/v1/plugins/upload`：multipart（`file` + 可选 `subdir`）→ 201。

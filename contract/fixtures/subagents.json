@@ -1,7 +1,7 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/subagents.ts 的 SubagentsResponse / SubagentView，不是从后端生成）。形状对齐批次 P2a 已补齐顶层 main/connectors/skills/brokerages/limits 与行上的 SubagentView 字段；required 现在锁整行。没有数据来源的字段见 optional 的 honest_nulls。",
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/subagents.ts 的 SubagentsResponse / SubagentView）。issue #315 起 GET /api/v1/subagents 是模版目录（builtin base + 用户 custom/override），不再返回 child thread；行上的 name 是模版名（如 research），description 永远是字符串。",
   "endpoint": "GET /api/v1/subagents",
-  "source": "apps/web/src/pages/ChatAgent/utils/api/subagents.ts::SubagentsResponse, SubagentView, SubagentBaseValues, SubagentConnector",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/subagents.ts::SubagentsResponse, SubagentView, SubagentBaseValues",
   "required": {
     "main": {
       "model": "echo",
@@ -11,22 +11,16 @@
     },
     "subagents": [
       {
-        "name": "sa-shapecontract",
-        "thread_id": "00000000-0000-0000-0000-000000000000",
-        "parent_thread_id": "00000000-0000-0000-0000-000000000000",
-        "title": "子代理",
-        "description": null,
-        "persona": null,
-        "model": null,
-        "version": "2026-01-01T00:00:00.000Z",
-        "updated_at": "2026-01-01T00:00:00.000Z",
-        "source": "custom",
+        "name": "",
+        "source": null,
         "plugin": null,
-        "kind": "custom",
-        "edited": false,
+        "kind": null,
+        "edited": null,
         "user_fields": [],
+        "description": "",
         "instructions": "",
         "enabled": true,
+        "model": null,
         "effort": null,
         "tools": [],
         "search_provider": null,
@@ -42,12 +36,9 @@
         "updated_by": null,
         "updated_thread_id": null,
         "updated_thread_title": null,
+        "updated_at": null,
         "file": null,
-        "role": "research",
-        "status": "completed",
-        "depth": 1,
-        "summary": "结论",
-        "created_at": "2026-01-01T00:00:00.000Z"
+        "version": ""
       }
     ],
     "connectors": [],
@@ -56,48 +47,20 @@
       "connected": false
     },
     "limits": {
-      "max_custom": 0,
+      "max_custom": 50,
       "description_max": 400,
-      "instructions_max_bytes": 4000
+      "instructions_max_bytes": 40000
     },
     "next_cursor": null
   },
   "optional": {
-    "$comment": "已无 missing_on_rows。honest_nulls 是没有数据来源、按空值返回的字段（后端不编造）。行上的 role/status/depth/summary/created_at 是登记表额外提供的事实，前端 SubagentView 里没有，属向后兼容的多字段。",
+    "$comment": "source / kind / edited 的具体取值随行变化（builtin base / override / custom），fixture 只锁前端类型要求的键存在与可空性。base 是 base 自己的值（SubagentBaseValues），custom 行为 null。",
     "honest_nulls": {
       "top_level": ["connectors", "skills"],
-      "rows": [
-        "instructions",
-        "tools",
-        "connectors",
-        "brokerages",
-        "memory",
-        "preferred_connectors",
-        "preferred_skills",
-        "available_to",
-        "base",
-        "problems",
-        "updated_by",
-        "updated_thread_id",
-        "updated_thread_title",
-        "file"
-      ],
       "limits": {
-        "max_custom": "0 = v1 没有 POST /subagents（子代理只由引擎派生）",
-        "instructions_max_bytes": "4000 = PERSONA_MAX（v1 没有 instructions 列，用 persona 的上限）"
+        "max_custom": "50 = P0 用户可新建的 custom 上限",
+        "instructions_max_bytes": "40000 = custom instructions 的字节上限"
       }
-    },
-    "backend_only": [
-      "thread_id",
-      "parent_thread_id",
-      "title",
-      "persona",
-      "role",
-      "status",
-      "depth",
-      "summary",
-      "created_at",
-      "next_cursor"
-    ]
+    }
   }
 }

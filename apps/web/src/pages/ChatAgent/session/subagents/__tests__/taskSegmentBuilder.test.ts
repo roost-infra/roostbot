@@ -157,6 +157,60 @@ describe('deriveTaskSegment — legacy action vocabulary', () => {
   });
 });
 
+describe('deriveTaskSegment — spawn_agent (issue #306)', () => {
+  it('renders the same inline card for the backend spawn_agent tool', () => {
+    // The roostbot backend's multi-agent tool is `spawn_agent { message,
+    // agent_type }` — one inline card per launch, exactly like a Task spawn.
+    const derived = deriveTaskSegment(
+      { name: 'spawn_agent', args: { message: '查 AAPL 估值', agent_type: 'research' } },
+      'tc-9',
+      0,
+    );
+
+    expect(derived).toEqual({
+      segment: { type: 'subagent_task', subagentId: 'tc-9', order: 0 },
+      record: {
+        subagentId: 'tc-9',
+        description: '查 AAPL 估值',
+        prompt: '查 AAPL 估值',
+        type: 'research',
+        action: 'init',
+        status: 'running',
+      },
+      stacks: false,
+    });
+  });
+
+  it('falls back to general-purpose when the role is omitted', () => {
+    const derived = deriveTaskSegment({ name: 'spawn_agent', args: { message: 'go' } }, 'tc-9', 0);
+    expect(derived?.record.type).toBe('general-purpose');
+  });
+
+  it('merges a re-derived spawn_agent card in place', () => {
+    const { segments, tasks } = apply([
+      { toolCall: { name: 'spawn_agent', args: { message: 'first' } }, id: 'tc-9' },
+      { toolCall: { name: 'spawn_agent', args: { message: 'first', agent_type: 'research' } }, id: 'tc-9' },
+    ]);
+
+    expect(segments).toHaveLength(1);
+    expect(tasks['tc-9'].type).toBe('research');
+  });
+
+  it('keeps a launch that started running when its reply lands', () => {
+    const record = deriveTaskSegment(
+      { name: 'spawn_agent', args: { message: 'go' } }, 'tc-9', 0,
+    )!.record;
+    const applied = applyLaunchReply(record, {
+      content: '已派生 sa-1a2b3c4d',
+      artifact: { task_id: 'sa-1a2b3c4d', action: 'spawned' },
+    });
+    // The artifact is the call/task link, not a settle: the task's own
+    // subagent_done frame is what ends the card.
+    expect(applied.status).toBe('running');
+    expect(applied.launchFailed).toBeUndefined();
+  });
+});
+
 describe('applyTaskSegment', () => {
   it('merges a repeated spawn in place instead of duplicating its card', () => {
     // Live streaming re-derives the same tool call as the args fill in; each
@@ -218,6 +272,40 @@ describe('applyTaskSegment', () => {
 
     expect(segments).toHaveLength(1);
     expect(tasks['tc-3'].type).toBe(WORKFLOW_TASK_TYPE);
+  });
+
+  it('keeps a settled inline card settled when the same spawn is re-derived', () => {
+    // The same tool call is re-derived as its args fill in, and again by a
+    // reconnect replay or a later history replay in this message. A terminal
+    // status already on the record is authoritative; the merge must not paint
+    // the row back to running.
+    const derived = deriveTaskSegment(
+      { name: 'spawn_agent', args: { message: '查 AAPL 估值' } },
+      'tc-9',
+      0,
+    )!;
+    const segments: Segment[] = [];
+    const tasks: TaskMap = {};
+    applyTaskSegment(derived, 'tc-9', segments, tasks);
+
+    // A refused launch settles the card with no run behind it.
+    tasks['tc-9'] = applyLaunchReply(tasks['tc-9'], {
+      content: 'Refused: the user has turned subagents off for this thread.',
+      status: 'error',
+    });
+    applyTaskSegment(derived, 'tc-9', segments, tasks);
+    expect(tasks['tc-9']).toMatchObject({ status: 'error', launchFailed: true });
+    expect(segments).toHaveLength(1);
+
+    // The wire's `failed` spelling is normalized, never merged raw.
+    tasks['tc-9'] = { ...tasks['tc-9'], status: 'failed' };
+    applyTaskSegment(derived, 'tc-9', segments, tasks);
+    expect(tasks['tc-9'].status).toBe('error');
+
+    // And a completed stamp survives the same re-derivation.
+    tasks['tc-9'] = { ...tasks['tc-9'], status: 'completed' };
+    applyTaskSegment(derived, 'tc-9', segments, tasks);
+    expect(tasks['tc-9'].status).toBe('completed');
   });
 });
 

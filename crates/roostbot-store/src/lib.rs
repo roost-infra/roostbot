@@ -36,6 +36,7 @@ pub mod thread;
 pub mod thread_meta;
 pub mod user;
 pub mod user_center;
+pub mod user_subagent;
 pub mod workflow;
 pub mod workspace;
 pub mod workspace_files;
@@ -150,6 +151,10 @@ pub use user_center::{
     HoldingPatch, HoldingRecord, MemoryUserCenterStore, NewHolding, NewThreadEvent,
     PgUserCenterStore, ThreadEventKind, ThreadEventRecord, UserCenterError, UserCenterStore,
     WatchlistItemRecord, WatchlistRecord,
+};
+pub use user_subagent::{
+    MemoryUserSubAgentStore, PgUserSubAgentStore, UserSubAgent, UserSubAgentKind,
+    UserSubAgentStore, UserSubAgentStoreError, UserSubAgentWrite,
 };
 pub use workflow::{
     MemoryWorkflowStore, NewWorkflowRun, PgWorkflowStore, WorkflowRecord, WorkflowRun,

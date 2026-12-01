@@ -6322,6 +6322,7 @@
       "groupSkills": "技能",
       "groupSubagents": "子 Agent",
       "statusAdded": "已添加",
+      "statusNeedsSecrets": "待配置密钥",
       "statusUpdated": "已更新",
       "statusUnchanged": "无变化",
       "statusExists": "已有同名项",

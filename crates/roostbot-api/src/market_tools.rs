@@ -24,6 +24,8 @@
 //! | `get_quote` | `GET /api/v1/market-data/snapshots/{stocks\|indexes}?symbols=…` |
 //! | `get_daily_prices` | `GET /api/v1/market-data/daily/{stocks\|indexes}/{symbol}?from=…&to=…` |
 //! | `get_market_overview` | `GET /api/v1/market-data/snapshots/indexes?symbols=…` + `GET /api/v1/market-data/market-status` |
+//! | `get_company_overview` | `GET /api/v1/market-data/stocks/{symbol}/overview` + `…/analyst-data` |
+//! | `get_earnings` | `GET /api/v1/market-data/stocks/{symbol}/overview` |
 //!
 //! 上游**没有**涨跌幅榜（movers）与条件筛选（screener）接口，所以那两个工具不做。
 
@@ -49,6 +51,10 @@ const SNAPSHOTS_INDEXES: &str = "/api/v1/market-data/snapshots/indexes";
 const MARKET_STATUS: &str = "/api/v1/market-data/market-status";
 /// 日线的上游路径前缀。
 const DAILY: &str = "/api/v1/market-data/daily";
+/// 公司概览的上游路径前缀。
+const OVERVIEW: &str = "/api/v1/market-data/stocks";
+/// 分析师评级 / 目标价的路径后缀。
+const ANALYST_DATA_SUFFIX: &str = "/analyst-data";
 /// 读代理层回包的字节上限（日线最多约 500 根，4 MiB 绰绰有余）。
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -155,6 +161,14 @@ impl MarketGateway for NativeGateway {
                     .await
             }
             MarketRequest::MarketStatus => self.provider.market_status().await,
+            MarketRequest::Overview { symbol } => {
+                self.provider.overview(InstrumentKind::Stock, &symbol).await
+            }
+            MarketRequest::AnalystData { symbol } => {
+                self.provider
+                    .analyst_data(InstrumentKind::Stock, &symbol)
+                    .await
+            }
         }
         .map_err(map_native_error)?;
         decode_value(&envelope)
@@ -204,6 +218,16 @@ fn upstream_call(request: &MarketRequest) -> UpstreamCall {
             path: MARKET_STATUS.to_owned(),
             query: None,
             ttl: ttl::MARKET_STATUS,
+        },
+        MarketRequest::Overview { symbol } => UpstreamCall {
+            path: format!("{OVERVIEW}/{}/overview", encode_segment(symbol)),
+            query: None,
+            ttl: ttl::FUNDAMENTAL,
+        },
+        MarketRequest::AnalystData { symbol } => UpstreamCall {
+            path: format!("{OVERVIEW}/{}{ANALYST_DATA_SUFFIX}", encode_segment(symbol)),
+            query: None,
+            ttl: ttl::FUNDAMENTAL,
         },
     }
 }
@@ -509,7 +533,11 @@ mod tests {
             spawn_upstream(StatusCode::OK, vec![(SNAPSHOTS_STOCKS, snapshot_body())]).await;
         let state = test_state(Some(&upstream.base_url));
         let registry = registry_for(&state);
-        assert_eq!(registry.len(), 3, "三个行情工具都该注册");
+        assert_eq!(
+            registry.len(),
+            roostbot_finance_tools::MARKET_TOOL_NAMES.len(),
+            "全部行情 / 公司数据工具都该注册"
+        );
         let tool = registry
             .get(roostbot_finance_tools::GET_QUOTE_TOOL)
             .expect("已注册");

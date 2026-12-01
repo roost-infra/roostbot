@@ -52,6 +52,8 @@ pub struct AgentRequest {
     pub prompt: String,
     pub subagent: Option<String>,
     pub output: OutputFormat,
+    /// 输出 JSON Schema；`None` = 不校验（issue #309）。
+    pub schema: Option<Value>,
     pub timeout: Duration,
     pub cancel: CancelToken,
 }
@@ -234,7 +236,11 @@ impl RunState<'_> {
     fn abort_on(err: &WorkflowError) -> bool {
         matches!(
             err,
-            WorkflowError::Cancelled | WorkflowError::Timeout | WorkflowError::Internal(_)
+            WorkflowError::Cancelled
+                | WorkflowError::Timeout
+                | WorkflowError::Internal(_)
+                // `required` 步骤失败是 run 级失败：continue 语义不能把它吞成 null。
+                | WorkflowError::RequiredStepFailed { .. }
         )
     }
 
@@ -305,6 +311,8 @@ impl RunState<'_> {
                     prompt,
                     agent.subagent.clone(),
                     agent.output,
+                    agent.required,
+                    agent.schema.clone(),
                 )
                 .await
             }
@@ -433,12 +441,15 @@ impl RunState<'_> {
         Ok(Value::Object(object))
     }
 
+    #[allow(clippy::too_many_arguments)] // step 的五件事（id/prompt/role/格式/契约）本就是一个整体。
     async fn run_agent(
         &self,
         step_id: String,
         prompt: String,
         subagent: Option<String>,
         output: OutputFormat,
+        required: bool,
+        schema: Option<Value>,
     ) -> Result<Value, WorkflowError> {
         if !self.take_dispatch() {
             return Err(WorkflowError::DispatchLimit {
@@ -450,8 +461,24 @@ impl RunState<'_> {
             prompt,
             subagent,
             output,
+            schema: schema.clone(),
             timeout: Duration::from_secs(self.limits.step_timeout_s.max(1)),
             cancel: self.cancel.clone(),
+        };
+        // `required` 步骤的任何失败都要把 run 一起带下去；非必需步骤沿用
+        // `fail_fast` / continue 语义。两条收口路径共用同一个构造器。
+        let fail = |message: String| {
+            if required {
+                WorkflowError::RequiredStepFailed {
+                    step: step_id.clone(),
+                    message,
+                }
+            } else {
+                WorkflowError::StepFailed {
+                    step: step_id.clone(),
+                    message,
+                }
+            }
         };
         let result = tokio::time::timeout(
             Duration::from_secs(self.limits.step_timeout_s.max(1)),
@@ -461,30 +488,19 @@ impl RunState<'_> {
         let value = match result {
             Ok(Ok(value)) => value,
             Ok(Err(HostError::Cancelled)) => return Err(WorkflowError::Cancelled),
-            Ok(Err(HostError::Timeout)) => {
-                return Err(WorkflowError::StepFailed {
-                    step: step_id,
-                    message: "子 agent 超时".to_owned(),
-                });
-            }
-            Ok(Err(HostError::Failed(message))) => {
-                return Err(WorkflowError::StepFailed {
-                    step: step_id,
-                    message,
-                });
-            }
-            Err(_) => {
-                return Err(WorkflowError::StepFailed {
-                    step: step_id,
-                    message: "步骤超时".to_owned(),
-                });
-            }
+            Ok(Err(HostError::Timeout)) => return Err(fail("子 agent 超时".to_owned())),
+            Ok(Err(HostError::Failed(message))) => return Err(fail(message)),
+            Err(_) => return Err(fail("步骤超时".to_owned())),
         };
-        let value =
-            interpret_output(value, output).map_err(|message| WorkflowError::StepFailed {
-                step: step_id,
-                message,
-            })?;
+        let value = interpret_output(value, output).map_err(&fail)?;
+        if value.is_null() {
+            // `null` 输出在 continue 模式下会被下游当成"有结果但内容为空"；
+            // 必需步骤必须显式失败（issue #309）。
+            return Err(fail("步骤输出为 null".to_owned()));
+        }
+        if let Some(schema) = &schema {
+            validate_output(schema, &value).map_err(fail)?;
+        }
         Ok(enforce_output_limit(value, self.limits.max_output_bytes))
     }
 
@@ -527,6 +543,18 @@ fn interpret_output(value: Value, output: OutputFormat) -> Result<Value, String>
             other => Ok(other),
         },
     }
+}
+
+/// 按步骤的 `schema` 校验输出（issue #309）。
+///
+/// 与 `params_schema` 共用 `jsonschema`：定义保存时已校验过 schema 本身，
+/// 这里仍重新构造一次 validator，避免把"校验器"塞进可克隆的执行状态。
+fn validate_output(schema: &Value, output: &Value) -> Result<(), String> {
+    let validator =
+        jsonschema::validator_for(schema).map_err(|err| format!("步骤 schema 非法: {err}"))?;
+    validator
+        .validate(output)
+        .map_err(|err| format!("输出不符合 schema: {err}"))
 }
 
 fn strip_code_fence(text: &str) -> &str {
@@ -578,6 +606,9 @@ mod tests {
             self.active.fetch_sub(1, Ordering::SeqCst);
             if request.prompt.contains("FAIL") {
                 return Err(HostError::Failed("boom".to_owned()));
+            }
+            if request.prompt.contains("NULL") {
+                return Ok(Value::Null);
             }
             if request.prompt.contains("JSON") {
                 return Ok(json!("{\"ok\":true}"));
@@ -642,6 +673,93 @@ mod tests {
         )
         .await
         .expect_err("fail_fast");
+        assert_eq!(err.code(), "step_failed");
+    }
+
+    /// issue #309：`required` 步骤失败即便 `fail_fast = false` 也必须让 run 失败，
+    /// 不能把失败步骤静默置 null 后报 completed。
+    #[tokio::test]
+    async fn required_step_failure_fails_the_run_even_in_continue_mode() {
+        let host = FakeHost::default();
+        let def = definition(json!({
+            "fail_fast": false,
+            "steps": [
+                {"id": "must", "type": "agent", "prompt": "FAIL", "required": true},
+                {"id": "after", "type": "agent", "prompt": "never", "depends_on": ["must"]}
+            ]
+        }));
+        let err = execute(&def, &json!({}), &host, &NoopObserver, &CancelToken::new())
+            .await
+            .expect_err("必需步骤失败必须让 run 失败");
+        assert_eq!(err.code(), "step_failed");
+        assert_eq!(
+            host.calls.load(Ordering::SeqCst),
+            1,
+            "失败后不应继续派发下游步骤"
+        );
+    }
+
+    /// required 步骤拿到 `null` 输出同样算失败（不是"有结果的空内容"）。
+    #[tokio::test]
+    async fn required_step_with_null_output_fails_the_run() {
+        let host = FakeHost::default();
+        let def = definition(json!({
+            "fail_fast": false,
+            "steps": [{"id": "must", "type": "agent", "prompt": "NULL", "required": true}]
+        }));
+        let err = execute(&def, &json!({}), &host, &NoopObserver, &CancelToken::new())
+            .await
+            .expect_err("null 输出不能冒充成功");
+        assert_eq!(err.code(), "step_failed");
+    }
+
+    /// map 里的 required 子步骤失败也要带崩整次 run（默认 slot=null 语义不适用）。
+    #[tokio::test]
+    async fn required_map_item_failure_fails_the_run() {
+        let host = FakeHost::default();
+        let def = definition(json!({
+            "fail_fast": false,
+            "steps": [{
+                "id": "fan", "type": "map", "over": "params.items",
+                "step": {"type": "agent", "prompt": "{{item}}", "required": true}
+            }]
+        }));
+        let err = execute(
+            &def,
+            &json!({"items": ["ok", "FAIL"]}),
+            &host,
+            &NoopObserver,
+            &CancelToken::new(),
+        )
+        .await
+        .expect_err("required map 项失败必须让 run 失败");
+        assert_eq!(err.code(), "step_failed");
+    }
+
+    /// 输出 schema 校验失败按步骤失败处理：continue 模式置 null，fail_fast 报错。
+    #[tokio::test]
+    async fn output_schema_mismatch_fails_the_step() {
+        let host = FakeHost::default();
+        let mut def = definition(json!({
+            "steps": [{
+                "id": "j", "type": "agent", "prompt": "JSON", "output": "json",
+                "schema": {"type": "object", "required": ["answer"],
+                           "properties": {"answer": {"type": "string"}}}
+            }]
+        }));
+        let outcome = execute(&def, &json!({}), &host, &NoopObserver, &CancelToken::new())
+            .await
+            .expect("continue 模式");
+        assert_eq!(
+            outcome.outputs["j"],
+            Value::Null,
+            "schema 不符的步骤输出置 null"
+        );
+
+        def.fail_fast = true;
+        let err = execute(&def, &json!({}), &host, &NoopObserver, &CancelToken::new())
+            .await
+            .expect_err("fail_fast 下 schema 不符应失败");
         assert_eq!(err.code(), "step_failed");
     }
 

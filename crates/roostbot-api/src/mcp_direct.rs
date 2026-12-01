@@ -631,7 +631,13 @@ pub async fn attach_direct_tools(
         }
         registry.register(tool);
     }
-    crate::mcp_presets::attach_configured(registry, approval, sidecar, &state.telemetry).await
+    let registry =
+        crate::mcp_presets::attach_configured(registry, approval, sidecar, &state.telemetry).await;
+    // 预设 / sidecar 工具在 `narrow` **之后**才注册（它们需要沙箱执行面），所以
+    // 必须在这里再按同一份权限快照筛一遍：否则角色的 `deny_tools` 与身份的
+    // `tools_deny` 对 `a-share__*` 这类动态工具名不生效（issue #309）。
+    // 角色的 `tools` 白名单支持尾部 `*` 正是为了让 `a-share__*` 这类名字能通过。
+    tools.narrow(registry)
 }
 
 /// 快照里绑定进 direct 面的工具（`direct` + `both`），保持快照顺序。

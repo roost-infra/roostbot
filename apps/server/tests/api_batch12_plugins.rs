@@ -18,8 +18,8 @@
 
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -331,6 +331,8 @@ fn component<'a>(view: &'a Value, kind: &str, key: &str) -> &'a Value {
 struct FakeDownloader {
     outcome: FakeOutcome,
     calls: AtomicUsize,
+    /// 最后一次请求的 URL：验证 forge URL 被归一化成 archive 端点。
+    last_url: Mutex<Option<String>>,
 }
 
 enum FakeOutcome {
@@ -343,6 +345,7 @@ impl FakeDownloader {
         Self {
             outcome: FakeOutcome::Bytes(bytes),
             calls: AtomicUsize::new(0),
+            last_url: Mutex::new(None),
         }
     }
 
@@ -350,18 +353,24 @@ impl FakeDownloader {
         Self {
             outcome: FakeOutcome::Error(error),
             calls: AtomicUsize::new(0),
+            last_url: Mutex::new(None),
         }
     }
 
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    fn last_url(&self) -> Option<String> {
+        self.last_url.lock().expect("下载 URL 锁").clone()
+    }
 }
 
 #[async_trait]
 impl PluginSourceDownloader for FakeDownloader {
-    async fn download(&self, _url: &str) -> Result<Vec<u8>, FetchError> {
+    async fn download(&self, url: &str) -> Result<Vec<u8>, FetchError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_url.lock().expect("下载 URL 锁") = Some(url.to_owned());
         match &self.outcome {
             FakeOutcome::Bytes(bytes) => Ok(bytes.clone()),
             FakeOutcome::Error(error) => Err(error.clone()),
@@ -971,6 +980,133 @@ async fn source_url_install_downloads_and_installs() {
 }
 
 #[tokio::test]
+async fn source_url_install_resolves_github_tree_to_archive_and_subdir() {
+    let h = Harness::new();
+    // GitHub archive 会把仓库包在 `roostbot-main/` 下；tree URL 的 subdir 相对
+    // 仓库根，下载器应拿到 archive URL，validate_package 再在包装目录下选中它。
+    let bytes = tgz_file(&[
+        (
+            "roostbot-main/assets/plugins/a-share/plugin.json",
+            plugin_manifest("a-share", "1.0.0"),
+        ),
+        (
+            "roostbot-main/assets/plugins/a-share/skills/quote/SKILL.md",
+            skill_md("A 股报价"),
+        ),
+    ]);
+    let fake = Arc::new(FakeDownloader::bytes(bytes));
+    let app = with_downloader(&h.app, &fake);
+    let source_url = "https://github.com/roost-infra/roostbot/tree/main/assets/plugins/a-share";
+    let response = install_from_url(&app, source_url).await;
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["plugin"]["name"], "a-share");
+    assert_eq!(body["report"]["skills_created"], 1);
+    assert_eq!(
+        fake.last_url().as_deref(),
+        Some("https://github.com/roost-infra/roostbot/archive/main.tar.gz"),
+        "tree URL 必须换成 archive 端点再下载"
+    );
+    let stored = h.stored_plugins().await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].source_ref.as_deref(),
+        Some(source_url),
+        "source_ref 保留用户粘贴的 tree URL（不含 fragment/query）"
+    );
+    let skills = h.stored_skills().await;
+    assert_eq!(skills.len(), 1);
+    assert!(skills[0].content.contains("A 股报价"));
+}
+
+#[tokio::test]
+async fn source_url_install_bare_repo_uses_default_branch() {
+    let h = Harness::new();
+    let fake = Arc::new(FakeDownloader::bytes(plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[],
+    )));
+    let app = with_downloader(&h.app, &fake);
+    let source_url = "https://github.com/roost-infra/roostbot";
+    let response = install_from_url(&app, source_url).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        fake.last_url().as_deref(),
+        Some("https://github.com/roost-infra/roostbot/archive/HEAD.tar.gz"),
+        "裸 repo 用 HEAD（默认分支）"
+    );
+    let stored = h.stored_plugins().await;
+    assert_eq!(stored[0].source_ref.as_deref(), Some(source_url));
+}
+
+#[tokio::test]
+async fn source_url_install_rejects_forge_html_pages() {
+    let h = Harness::new();
+    let fake = Arc::new(FakeDownloader::bytes(plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[],
+    )));
+    let app = with_downloader(&h.app, &fake);
+    for source_url in [
+        "https://github.com/roost-infra/roostbot/blob/main/plugin.json",
+        "https://gitlab.com/group/repo/-/blob/main/plugin.json",
+        "https://codeberg.org/owner/repo/src/branch",
+    ] {
+        let response = install_from_url(&app, source_url).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{source_url}");
+        let detail = body_json(response).await;
+        assert_eq!(
+            detail["detail"]["code"], "invalid_source_url",
+            "{source_url}"
+        );
+        assert_eq!(
+            detail["detail"]["reason"], "unsupported_forge_path",
+            "{source_url}"
+        );
+    }
+    assert_eq!(
+        fake.calls(),
+        0,
+        "HTML 页面不能当成归档下载（这正是 #312 要修的）"
+    );
+    assert!(h.stored_plugins().await.is_empty());
+}
+
+#[tokio::test]
+async fn source_url_install_honours_fragment_subdir_for_direct_archives() {
+    let h = Harness::new();
+    let bytes = zip_file(&[
+        ("one/plugin.json", plugin_manifest("one", "1.0.0")),
+        ("two/plugin.json", plugin_manifest("two", "1.0.0")),
+        ("two/skills/x/SKILL.md", skill_md("第二个插件")),
+    ]);
+    let fake = Arc::new(FakeDownloader::bytes(bytes));
+    let app = with_downloader(&h.app, &fake);
+    let source_url = "https://93.184.216.34/bundle.zip#subdir=two";
+    let response = install_from_url(&app, source_url).await;
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["plugin"]["name"], "two",
+        "显式 #subdir= 应优先于归档内多插件的歧义"
+    );
+    assert_eq!(
+        fake.last_url().as_deref(),
+        Some("https://93.184.216.34/bundle.zip"),
+        "fragment 不应发给上游"
+    );
+    let stored = h.stored_plugins().await;
+    assert_eq!(
+        stored[0].source_ref.as_deref(),
+        Some("https://93.184.216.34/bundle.zip")
+    );
+}
+
+#[tokio::test]
 async fn source_url_install_rejects_unsafe_targets_before_downloading() {
     let h = Harness::new();
     let fake = Arc::new(FakeDownloader::bytes(plugin_zip(
@@ -980,17 +1116,17 @@ async fn source_url_install_rejects_unsafe_targets_before_downloading() {
     )));
     let app = with_downloader(&h.app, &fake);
     for (source_url, reason) in [
-        ("http://127.0.0.1:8099/plugin.zip", "loopback"),
-        ("http://localhost/plugin.zip", "loopback"),
+        ("https://127.0.0.1:8099/plugin.zip", "loopback"),
+        ("https://localhost/plugin.zip", "loopback"),
         ("https://[::1]/plugin.zip", "loopback"),
-        ("http://10.0.0.1/plugin.zip", "private"),
-        ("http://192.168.1.10/plugin.zip", "private"),
+        ("https://10.0.0.1/plugin.zip", "private"),
+        ("https://192.168.1.10/plugin.zip", "private"),
         (
-            "http://169.254.169.254/latest/meta-data/plugin.zip",
+            "https://169.254.169.254/latest/meta-data/plugin.zip",
             "link_local",
         ),
-        ("http://[fe80::1]/plugin.zip", "link_local"),
-        ("http://[::ffff:127.0.0.1]/plugin.zip", "loopback"),
+        ("https://[fe80::1]/plugin.zip", "link_local"),
+        ("https://[::ffff:127.0.0.1]/plugin.zip", "loopback"),
     ] {
         let response = install_from_url(&app, source_url).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{source_url}");
@@ -1368,6 +1504,108 @@ async fn legacy_marketplace_file_is_ignored() {
             .all(|entry| entry["name"] != "legacy"),
         "旧文件不应出现在内置目录里: {body}"
     );
+}
+
+// ------------------------------------------------------------ 6b. 内置包安装
+
+/// issue #311：9 个内置条目都能离线安装——不碰 GitHub、不需要归档字节。
+#[tokio::test]
+async fn bundled_install_covers_every_catalog_entry_offline() {
+    let h = Harness::new();
+    let entries = roostbot_api::plugin_catalog::entries().expect("内置目录必须可解析");
+    for entry in entries {
+        let uri = format!("/api/v1/plugins/bundled/{}/install", entry.name);
+        let response = call(&h.app, Method::POST, &uri, None, Some(ALICE)).await;
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(header::CONTENT_LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = body_json(response).await;
+        assert_eq!(status, StatusCode::CREATED, "{}: {body}", entry.name);
+        assert_eq!(body["plugin"]["name"], entry.name);
+        let expected_location = format!("/api/v1/plugins/{}", entry.name);
+        assert_eq!(location.as_deref(), Some(expected_location.as_str()));
+    }
+    assert_eq!(h.stored_plugins().await.len(), 9, "9 个内置包都落库");
+}
+
+/// 市场数据包：4 个 MCP server 照常 fan-out；未配 FMP/GINLIX key 时组件报
+/// `needs_secrets`，不是整包 422 `invalid_archive`。
+#[tokio::test]
+async fn bundled_market_data_installs_four_servers_and_reports_needs_secrets() {
+    let h = Harness::new();
+    let response = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/bundled/langalpha-market-data/install",
+        None,
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    assert_eq!(body["plugin"]["name"], "langalpha-market-data");
+
+    let components = body["report"]["components"].as_array().expect("组件");
+    let mcp: Vec<&Value> = components
+        .iter()
+        .filter(|component| component["kind"] == "mcp")
+        .collect();
+    let keys: Vec<&str> = mcp
+        .iter()
+        .map(|component| component["key"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(keys, vec!["fundamentals", "macro", "options", "price_data"]);
+    for component in &mcp {
+        assert_eq!(
+            component["status"], "needs_secrets",
+            "缺 key 不是 invalid: {component}"
+        );
+        assert!(!component["reason"].as_str().unwrap_or_default().is_empty());
+    }
+    assert_eq!(
+        body["report"]["servers_created"], 4,
+        "行已创建，只是凭据待补"
+    );
+
+    let servers = h.stored_servers().await;
+    assert_eq!(servers.len(), 4);
+    assert!(servers.iter().all(|server| {
+        server.source_plugin.as_deref() == Some("langalpha-market-data")
+            && server.transport == roostbot_store::McpTransport::Stdio
+    }));
+}
+
+#[tokio::test]
+async fn bundled_install_unknown_pack_is_404_and_duplicate_is_409() {
+    let h = Harness::new();
+    let missing = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/bundled/not-a-pack/install",
+        None,
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(missing).await["detail"]["code"],
+        "plugin_not_found"
+    );
+
+    let dir_name = "/api/v1/plugins/bundled/langalpha_market_data/install";
+    assert_eq!(
+        call(&h.app, Method::POST, dir_name, None, Some(ALICE))
+            .await
+            .status(),
+        StatusCode::CREATED,
+        "目录名与规范名一样可安装"
+    );
+    let again = call(&h.app, Method::POST, dir_name, None, Some(ALICE)).await;
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(again).await["detail"]["code"], "plugin_exists");
 }
 
 // ------------------------------------------------------------ 7. 页面插件

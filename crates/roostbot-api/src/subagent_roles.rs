@@ -278,9 +278,14 @@ mod tests {
         let capability_tools = [roostbot_tools::LOAD_SKILL_TOOL];
         for role in all() {
             for name in role.tools.iter().chain(role.deny_tools.iter()) {
+                // 尾部 `*` 是动态命名空间（MCP 的 `<server>__<tool>` 在定义角色
+                // 时还不存在）。它只在 `TurnTools` 的 allow/deny 里按前缀匹配，
+                // 不需要逐个出现在已知工具名清单里（issue #309）。
+                let dynamic = name.ends_with('*') && name.len() > 1;
                 assert!(
                     crate::bot_tool_names::KNOWN_TOOL_NAMES.contains(&name.as_str())
-                        || capability_tools.contains(&name.as_str()),
+                        || capability_tools.contains(&name.as_str())
+                        || dynamic,
                     "角色 {} 引用了不存在的工具 {name}",
                     role.name
                 );
