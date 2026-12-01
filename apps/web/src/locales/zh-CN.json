@@ -8222,6 +8222,25 @@
       "noResults": "没有匹配的笔记",
       "failed": "搜索失败，稍后再试",
       "close": "关闭"
+    },
+    "export": {
+      "action": "导出",
+      "exporting": "导出中…",
+      "failed": "导出失败，稍后再试"
+    },
+    "history": {
+      "action": "历史",
+      "title": "版本历史",
+      "close": "关闭",
+      "loading": "正在读取历史…",
+      "loadingVersion": "正在读取这一版…",
+      "failed": "读不到历史版本",
+      "empty": "还没有历史版本。保存一次后就会出现在这里。",
+      "pick": "选一个版本预览内容。",
+      "viewing": "查看 {{time}}",
+      "restore": "恢复这一版",
+      "restoring": "恢复中…",
+      "restoreFailed": "恢复历史版本失败"
     }
   }
 }

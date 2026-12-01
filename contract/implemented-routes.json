@@ -1164,6 +1164,22 @@
     "path": "/api/v1/knowledge/graph"
   },
   {
+    "method": "GET",
+    "path": "/api/v1/knowledge/versions"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/knowledge/versions/{hash}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/knowledge/notes/restore"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/knowledge/export"
+  },
+  {
     "method": "POST",
     "path": "/api/v1/knowledge/reconcile"
   },

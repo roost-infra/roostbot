@@ -6,13 +6,14 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use roostbot_core::WorkspaceId;
 
-use super::{KnowledgeLink, KnowledgeNote, KnowledgeStore};
+use super::{KnowledgeLink, KnowledgeNote, KnowledgeStore, KnowledgeVersion};
 use crate::StoreError;
 
 #[derive(Debug, Default)]
 struct Index {
     notes: HashMap<WorkspaceId, Vec<KnowledgeNote>>,
     links: HashMap<WorkspaceId, Vec<KnowledgeLink>>,
+    versions: HashMap<WorkspaceId, Vec<KnowledgeVersion>>,
 }
 
 #[derive(Debug, Default)]
@@ -127,6 +128,99 @@ impl KnowledgeStore for MemoryKnowledgeStore {
         sort_links(&mut links);
         Ok(links)
     }
+
+    async fn record_version(
+        &self,
+        workspace_id: WorkspaceId,
+        version: KnowledgeVersion,
+    ) -> Result<(), StoreError> {
+        let mut index = self.index.lock().expect("知识库索引锁未被毒化");
+        let versions = index.versions.entry(workspace_id).or_default();
+        let exists = versions.iter().any(|existing| {
+            existing.path == version.path && existing.content_hash == version.content_hash
+        });
+        if !exists {
+            versions.push(version);
+        }
+        Ok(())
+    }
+
+    async fn list_versions(
+        &self,
+        workspace_id: WorkspaceId,
+        path: &str,
+    ) -> Result<Vec<KnowledgeVersion>, StoreError> {
+        let index = self.index.lock().expect("知识库索引锁未被毒化");
+        let mut versions: Vec<KnowledgeVersion> = index
+            .versions
+            .get(&workspace_id)
+            .map(|versions| {
+                versions
+                    .iter()
+                    .filter(|version| version.path == path)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        sort_versions(&mut versions);
+        Ok(versions)
+    }
+
+    async fn version(
+        &self,
+        workspace_id: WorkspaceId,
+        path: &str,
+        content_hash: &str,
+    ) -> Result<Option<KnowledgeVersion>, StoreError> {
+        let index = self.index.lock().expect("知识库索引锁未被毒化");
+        Ok(index.versions.get(&workspace_id).and_then(|versions| {
+            versions
+                .iter()
+                .find(|version| version.path == path && version.content_hash == content_hash)
+                .cloned()
+        }))
+    }
+
+    async fn copy_versions(
+        &self,
+        workspace_id: WorkspaceId,
+        from: &str,
+        to: &str,
+    ) -> Result<(), StoreError> {
+        let mut index = self.index.lock().expect("知识库索引锁未被毒化");
+        let mut copied: Vec<KnowledgeVersion> = index
+            .versions
+            .get(&workspace_id)
+            .map(|versions| {
+                versions
+                    .iter()
+                    .filter(|version| version.path == from)
+                    .cloned()
+                    .map(|mut version| {
+                        to.clone_into(&mut version.path);
+                        version
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let versions = index.versions.entry(workspace_id).or_default();
+        copied.retain(|candidate| {
+            !versions.iter().any(|existing| {
+                existing.path == candidate.path && existing.content_hash == candidate.content_hash
+            })
+        });
+        versions.extend(copied);
+        Ok(())
+    }
+}
+
+fn sort_versions(versions: &mut [KnowledgeVersion]) {
+    versions.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.content_hash.cmp(&right.content_hash))
+    });
 }
 
 fn sort_links(links: &mut [KnowledgeLink]) {

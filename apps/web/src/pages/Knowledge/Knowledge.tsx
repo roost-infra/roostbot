@@ -14,12 +14,12 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { LibraryBig, Network, Plus, RefreshCw, Search } from 'lucide-react';
+import { Download, LibraryBig, Network, Plus, RefreshCw, Search } from 'lucide-react';
 
 import { queryKeys } from '@/lib/queryKeys';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { EmptyState } from '@/pages/Plugins/components/EmptyState';
-import { VAULT_DEPTH, listVaultNotes, writeVaultNote } from './utils/api';
+import { VAULT_DEPTH, exportVault, listVaultNotes, writeVaultNote } from './utils/api';
 import { buildVaultTree, findNote } from './utils/vaultTree';
 import VaultTree from './components/VaultTree';
 import NotePane from './components/NotePane';
@@ -43,6 +43,8 @@ export default function Knowledge() {
   const graphView = searchParams.get('view') === 'graph';
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState(false);
 
   const { data, isPending, isError, refetch } = useQuery({
     queryKey: queryKeys.knowledge.notes(VAULT_DEPTH),
@@ -92,6 +94,28 @@ export default function Knowledge() {
     const clean = path?.trim().replace(/^\/+/, '');
     if (!clean) return;
     createNote.mutate(/\.md$/i.test(clean) ? clean : `${clean}.md`);
+  };
+
+  // The export route wants a Bearer token, so fetch the archive through the
+  // API client and hand the Blob to a synthetic download.
+  const downloadVault = async () => {
+    setExporting(true);
+    setExportError(false);
+    try {
+      const blob = await exportVault();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'knowledge.tar';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setExportError(true);
+    } finally {
+      setExporting(false);
+    }
   };
 
   const toggleFolder = useCallback((path: string) => {
@@ -166,7 +190,21 @@ export default function Knowledge() {
                 <Plus size={13} aria-hidden="true" />
                 {t('knowledge.newNote.action')}
               </button>
+              <button
+                type="button"
+                className="knowledge-tree-action tap-target"
+                onClick={() => void downloadVault()}
+                disabled={exporting}
+              >
+                <Download size={13} aria-hidden="true" />
+                {exporting ? t('knowledge.export.exporting') : t('knowledge.export.action')}
+              </button>
             </div>
+            {exportError ? (
+              <p className="knowledge-tree-status" role="alert">
+                {t('knowledge.export.failed')}
+              </p>
+            ) : null}
           </div>
 
           <div className="knowledge-tree-scroll">
