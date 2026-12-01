@@ -167,7 +167,7 @@ GET    /v1/workspaces/{id}/mcp/servers/{name}/tools   读工具快照（含每�
 另有跨工作区汇总 `GET /v1/mcp/servers`（当前用户的工作区级行）与试连
 `POST /v1/mcp/servers/probe`（503）。
 
-### 3.2 用户级（8 条，批次 5b，已实现）
+### 3.2 用户级（9 条，批次 5b / issue #286，已实现）
 
 用户级 server 属于账号，不绑工作区；`enabled` 是账号级开关，`new_workspaces`
 决定它是否进入之后新建的工作区。
@@ -180,8 +180,14 @@ PATCH  /v1/mcp/servers/{name}/enabled                启停（{enabled}）
 PATCH  /v1/mcp/servers/{name}/binding                改 vault 引用
 PATCH  /v1/mcp/servers/{name}/new-workspaces         是否自动带入新工作区
 GET    /v1/mcp/servers/{name}/tools                  读工具快照（含每工具 binding/source）
+POST   /v1/mcp/servers/{name}/discover               重拉 tools/list（http/sse；stdio 503）
 POST   /v1/mcp/servers/import                        批量导入（原子）
 ```
+
+用户级 `discover` 与工作区级共用同一套发现缓存 / 失败语义（§4）；只是没有
+单一工作区上下文，stdio 行返回 503 `sandbox_not_ready`。Composio app connector
+（`name=composio`、`transport=http`、`placement=sandbox`）在 `/apps` 完成 OAuth
+后用它刷新工具面。
 
 响应比工作区级多两个字段：`source: "user"`、`new_workspaces`。
 `PATCH .../new-workspaces` 接受 `{"enabled": bool}`（dsalpha 前端形状）或
@@ -311,7 +317,7 @@ POST   /v1/mcp/servers/{name}/oauth/refresh-schemas 重新 tools/list + 重写�
 
 ## 4. 发现（discover）的语义
 
-`POST .../discover` 真连一次 `initialize` → `tools/list`（issue #256）。
+`POST .../discover`（工作区级与用户级）真连一次 `initialize` → `tools/list`（issue #256）。
 
 - **remote（http/sse）**：控制面 probe。只有 `discovery_uses_secrets=true` 时
   才把 `header_refs` 解析后的 vault 值带进发现请求。

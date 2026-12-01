@@ -158,3 +158,10 @@ impl From<crate::secrets::SecretError> for IntegrationError {
         Self::Api(ApiError::Internal("集成凭据存储失败".to_owned()))
     }
 }
+
+impl From<roostbot_store::McpStoreError> for IntegrationError {
+    fn from(err: roostbot_store::McpStoreError) -> Self {
+        tracing::error!(error = %err, "连接器 MCP 存储错误");
+        Self::Api(ApiError::Internal("连接器 MCP 存储不可用".to_owned()))
+    }
+}

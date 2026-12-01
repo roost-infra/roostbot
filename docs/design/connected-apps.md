@@ -106,6 +106,32 @@
 上游调用统一经 `integrations::call`：10s 超时、幂等 GET 重试一次、429 按
 `Retry-After` 进退避窗口；凭据只以 `Authorization: Bearer` 发出。
 
+## 5.1 桥接到沙箱 HTTP MCP（issue #286）
+
+连接成功（OAuth 链接已返回且上游给了 `account_id`）后，服务把 Composio 的
+MCP 端点注册成一条**用户级** `mcp_servers` 行：
+
+```text
+name=composio, scope=user, transport=http, placement=sandbox
+new_workspaces=true, enabled=true, discovery_uses_secrets=true
+header_refs=[x-api-key] 或 [Authorization]
+```
+
+- 端点来源：上游 connect 响应的 `mcp_url` / `mcp.url` / `tool_router.url`，
+  其次是部署配置 `ROOSTBOT_CONNECTED_APPS_MCP_URL`，都没有时登记
+  `base_url/mcp` 占位（**不触发发现**，避免把 key 发给未声明的端点）。
+- 直接模式：vault secret `x-api-key` = project key（用户 key 优先，部署 key 兜底）。
+  沙箱里的 MCP client 用 `${vault:x-api-key}` 调 Composio。
+- 托管模式：上游额外返回 `managed_mcp_url` + `connector_token` 时，vault secret
+  `Authorization` = `Bearer <proxy token>`；project key 留在控制面/部署，不落沙箱。
+- 控制面只做一次 `tools/list` 发现并写 `mcp_tool_snapshots`，**不装配 host-side
+  callTool**；`placement=sandbox` 让工具调用发生在沙箱。
+- 用户级 `POST /api/v1/mcp/servers/composio/discover` 可在 OAuth 完成后重拉工具。
+- 断连最后一个账号：删除 `composio` 行与两个 connector vault secret，工具立即
+  从 overlay / 工具面消失；还有账号时按上游当前状态重新发现。
+- 响应里的 connector 视图只有 `server/transport/placement/secret_refs/tools`，
+  没有 key 或 token 明文。
+
 ## 6. 测试
 
 - `crates/roostbot-api/src/routes/features.rs::connected_apps_defaults_to_whether_the_upstream_is_configured`

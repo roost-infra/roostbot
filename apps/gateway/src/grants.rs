@@ -14,7 +14,7 @@ use roostbot_grant::{
 };
 use roostbot_policy::SandboxPolicy;
 use roostbot_protocol::workspace::{Workspace, WorkspaceAccess};
-use roostbot_vault::{collect_server_refs, resolve_vault};
+use roostbot_vault::{collect_vault_refs, resolve_vault};
 use uuid::Uuid;
 
 use crate::error::GatewayError;
@@ -201,7 +201,16 @@ async fn issue_vault(
             };
         }
     };
-    let refs = collect_server_refs(&servers);
+    // 用户级 app connector（Composio）也会进沙箱 overlay；缺了它的 header 引用，
+    // 沙箱里的 HTTP MCP 调用会没有凭据。同名以工作区级为准。
+    let inherited = match state.mcp_user.list_inherited_servers(user_id).await {
+        Ok(servers) => servers,
+        Err(err) => {
+            tracing::warn!(%user_id, error = %err, "读取用户级 MCP server 失败；vault 只签发工作区级引用");
+            Vec::new()
+        }
+    };
+    let refs = collect_vault_refs(&servers, &inherited);
     match resolve_vault(state.mcp.as_ref(), state.secrets.as_ref(), user_id, &refs).await {
         Ok(None) => empty,
         Ok(Some(resolved)) => {

@@ -133,6 +133,11 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/mcp/servers/{name}/tools", || {
         get(user_server_tools)
     }),
+    // 用户级发现（issue #286 补上 ADR 0042 里记的缺口）：Composio 这类 connector
+    // 在上游完成 OAuth 之后可以重拉一次 `tools/list`，不必等修改配置。
+    route(Method::POST, "/api/v1/mcp/servers/{name}/discover", || {
+        post(discover_user_server)
+    }),
     // MCP OAuth 的 `start`（"返回待授权 URL，或者 503"）。另外 5 条在
     // `routes/mcp_oauth.rs`（start-pending / upload / callback / refresh-schemas /
     // disconnect），本模块只注册 `start` 以免路径表分裂。
@@ -1867,6 +1872,127 @@ pub async fn user_server_tools(
         order_modes: Vec::new(),
         discovered_at: snapshot.synced_at.clone(),
         synced_at: snapshot.synced_at,
+    }))
+}
+
+/// `POST /api/v1/mcp/servers/{name}/discover`：用户级 HTTP/SSE 发现。
+///
+/// 与工作区级 `discover` 共用同一套缓存与失败语义（配置指纹、失败清空旧快照、
+/// `discovery_uses_secrets` 才带 vault header）。stdio 用户行没有单一工作区上下文，
+/// 这里不猜一个沙箱：返回 503 `sandbox_not_ready`，让调用方在具体工作区里触发。
+pub async fn discover_user_server(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<DiscoverEnvelope>, McpError> {
+    let server = state
+        .stores
+        .mcp_user
+        .get_server(&principal.user_id, &name)
+        .await?;
+    if server.transport == McpTransport::Stdio {
+        return Err(McpError::service_unavailable(json!({
+            "code": "sandbox_not_ready",
+            "server": name,
+            "hint": "用户级 stdio server 的发现需要在具体工作区的沙箱里进行",
+        })));
+    }
+    let url = server
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| {
+            McpError::bad_request(json!({
+                "code": "mcp_server_url_required",
+                "server": name,
+                "hint": "discover 需要 server 的 HTTP/SSE 地址",
+            }))
+        })?;
+    let key = McpServerKey::user(principal.user_id.clone(), name.clone());
+    let fingerprint = crate::mcp_surface::user_fingerprint(&server);
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if server.discovery_uses_secrets && !server.header_refs.is_empty() {
+        let values =
+            crate::vault::resolve_secret_values(&state, &principal.user_id, &server.header_refs)
+                .await
+                .map_err(|err| {
+                    McpError::service_unavailable(json!({
+                        "code": "mcp_vault_unavailable",
+                        "server": name,
+                        "message": err.to_string(),
+                        "hint": "在 /apps 重新连接 App 以刷新 vault 凭据",
+                    }))
+                })?;
+        for header in &server.header_refs {
+            let Some(value) = values.get(header) else {
+                return Err(McpError::service_unavailable(json!({
+                    "code": "mcp_vault_unavailable",
+                    "server": name,
+                    "name": header,
+                    "hint": "在 /apps 重新连接 App 以刷新 vault 凭据",
+                })));
+            };
+            if crate::mcp_direct::is_reserved_header(header) {
+                tracing::warn!(server = %name, header = %header, "发现用 header 是协议保留头；跳过");
+                continue;
+            }
+            headers.push((header.clone(), value.clone()));
+        }
+    }
+
+    let outcome = crate::mcp_oauth::HttpMcpDiscovery::with_timeout(
+        crate::mcp_surface::REMOTE_DISCOVERY_TIMEOUT,
+    )
+    .discover_with_headers(url, &headers)
+    .await;
+    let record = match outcome {
+        Ok(listing) => {
+            let (tools, skipped) = crate::mcp_surface::sanitize_discovered_tools(listing.tools);
+            if !skipped.is_empty() {
+                tracing::warn!(
+                    server = %name,
+                    skipped = skipped.len(),
+                    "用户级发现结果里有形状不合法的工具；已丢弃"
+                );
+            }
+            DiscoveryRecord::Ok {
+                fingerprint,
+                server_name: listing.server_name,
+                server_version: listing.server_version,
+                tools,
+            }
+        }
+        Err(err) => {
+            let failure = crate::mcp_surface::DiscoveryFailure::from_http(&err);
+            state.telemetry.mcp_discovery_failure(&name);
+            tracing::warn!(
+                server = %name,
+                kind = failure.kind.as_str(),
+                error = %failure.message,
+                "用户级 MCP 工具发现失败；已缓存错误并清空旧快照"
+            );
+            DiscoveryRecord::Error {
+                fingerprint,
+                kind: failure.kind,
+                message: failure.message,
+            }
+        }
+    };
+    let cached = state
+        .stores
+        .mcp_snapshots
+        .record_discovery(&key, record)
+        .await?;
+    // 用户级 server 可能被多个工作区继承：逐个 refresh（无执行面时自动跳过）。
+    if let Ok(workspaces) = state.stores.workspace.list(&principal.user_id, 100).await {
+        for workspace in workspaces {
+            crate::mcp_overlay::refresh_best_effort(&state, workspace.id).await;
+        }
+    }
+    Ok(Json(DiscoverEnvelope {
+        server: discover_view(&state, &key, cached).await?,
     }))
 }
 

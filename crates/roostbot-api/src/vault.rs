@@ -30,8 +30,8 @@ use crate::state::AppState;
 
 /// 与 `roostbot-vault` 保持同一份常量 / 函数（旧调用点路径不变）。
 pub use roostbot_vault::{
-    VAULT_FILE_NAME, VaultError, collect_server_refs, referenced_plaintexts, remove_vault_file,
-    run_dir,
+    VAULT_FILE_NAME, VaultError, collect_server_refs, collect_vault_refs, referenced_plaintexts,
+    remove_vault_file, run_dir,
 };
 
 /// 一次待提交的 vault 文件。
@@ -218,7 +218,18 @@ async fn publish_in_process(
             return None;
         }
     };
-    let refs = collect_server_refs(&servers);
+    // 用户级 server（Composio 等 app connector）也会随 `new_workspaces` 进 overlay，
+    // 它们的 vault 引用必须一起发布；同名以工作区级为准（与 overlay 合并规则一致）。
+    let inherited = state
+        .stores
+        .mcp_user
+        .list_inherited_servers(user_id)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(%user_id, error = %err, "读取继承的用户级 MCP server 失败；vault 只发布工作区级引用");
+            Vec::new()
+        });
+    let refs = collect_vault_refs(&servers, &inherited);
     if refs.is_empty() {
         return None;
     }

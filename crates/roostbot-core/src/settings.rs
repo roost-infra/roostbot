@@ -41,6 +41,12 @@ pub struct ProviderSettings {
     pub base_url: Option<String>,
     pub client_id: Option<String>,
     pub secret: Option<String>,
+    /// 可选的托管 MCP 端点（`ROOSTBOT_<PROVIDER>_MCP_URL`）。
+    ///
+    /// 目前只有 connected-apps 使用：Composio 的工具面是一个 HTTP MCP 端点，
+    /// 连接账号后注册成用户级 `mcp_servers` 行（issue #286）。上游 connect
+    /// 响应里带 `mcp_url` 时优先用响应里的值。
+    pub mcp_url: Option<String>,
 }
 
 impl ProviderSettings {
@@ -57,6 +63,7 @@ impl std::fmt::Debug for ProviderSettings {
             .field("base_url", &self.base_url)
             .field("client_id", &self.client_id)
             .field("secret", &redacted(self.secret.as_ref()))
+            .field("mcp_url", &self.mcp_url)
             .finish()
     }
 }
@@ -232,27 +239,31 @@ fn market_base_url() -> CoreResult<Option<String>> {
     Ok(Some(base))
 }
 
-/// 一个 provider 的三项配置。`base_url` 必须是 http(s) 绝对地址。
+/// 一个 provider 的配置。`base_url` / `mcp_url` 必须是 http(s) 绝对地址。
 fn provider_settings(prefix: &str) -> CoreResult<ProviderSettings> {
-    let base_url = match non_empty(&format!("{prefix}_BASE_URL")) {
-        Some(raw) => {
-            let base = raw.trim_end_matches('/').to_owned();
-            if !(base.starts_with("http://") || base.starts_with("https://")) {
-                return Err(CoreError::Config {
-                    key: format!("{prefix}_BASE_URL"),
-                    reason: "必须是 http(s):// 开头的绝对地址".to_owned(),
-                });
-            }
-            Some(base)
-        }
-        None => None,
-    };
     Ok(ProviderSettings {
-        base_url,
+        base_url: provider_url(prefix, "BASE_URL")?,
         client_id: non_empty(&format!("{prefix}_CLIENT_ID")),
         // 空字符串同样视为未配置：docker compose 常用空值占位。
         secret: non_empty(&format!("{prefix}_SECRET")),
+        mcp_url: provider_url(prefix, "MCP_URL")?,
     })
+}
+
+/// 读一个可选的 http(s) 绝对地址，去掉尾部 `/`。
+fn provider_url(prefix: &str, suffix: &str) -> CoreResult<Option<String>> {
+    let key = format!("{prefix}_{suffix}");
+    let Some(raw) = non_empty(&key) else {
+        return Ok(None);
+    };
+    let url = raw.trim_end_matches('/').to_owned();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(CoreError::Config {
+            key,
+            reason: "必须是 http(s):// 开头的绝对地址".to_owned(),
+        });
+    }
+    Ok(Some(url))
 }
 
 /// 读环境变量，空白视为未配置。
@@ -288,6 +299,7 @@ mod tests {
             base_url: Some("https://wechat.example.test".to_owned()),
             client_id: Some("client-1".to_owned()),
             secret: Some("super-secret-token".to_owned()),
+            mcp_url: Some("https://mcp.example.test/mcp".to_owned()),
         };
         let debug = format!("{settings:?}");
         assert!(!debug.contains("super-secret-token"), "Debug 泄露了 secret");
