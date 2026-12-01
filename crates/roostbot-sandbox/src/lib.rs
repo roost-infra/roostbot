@@ -254,12 +254,13 @@ impl SandboxSettings {
         );
         // 错误恢复阈值（issue #97 P1）：非法值告警后保留默认。
         if let Some(value) = non_empty(daytona::REBUILD_AFTER_ENV) {
-            match value.parse::<u32>() {
-                Ok(minutes) => settings.daytona.rebuild_after_minutes = minutes,
-                Err(_) => tracing::warn!(
+            if let Ok(minutes) = value.parse::<u32>() {
+                settings.daytona.rebuild_after_minutes = minutes;
+            } else {
+                tracing::warn!(
                     value,
                     "非法的 ROOSTBOT_DAYTONA_REBUILD_AFTER_MINUTES（整数分钟），忽略"
-                ),
+                );
             }
         }
         settings.ssh = SshSettings::from_env();
