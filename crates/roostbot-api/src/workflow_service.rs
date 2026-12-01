@@ -117,12 +117,11 @@ pub async fn get_definition(
 ) -> Result<(WorkflowDefinition, String, i64), WorkflowError> {
     validate_name(name)?;
     let (definition, record) = resolve_definition(state, owner_id, name).await?;
-    match record {
-        Some(record) => Ok((definition, "user".to_owned(), record.version)),
-        None => {
-            let version = i64::from(definition.version);
-            Ok((definition, "builtin".to_owned(), version))
-        }
+    if let Some(record) = record {
+        Ok((definition, "user".to_owned(), record.version))
+    } else {
+        let version = i64::from(definition.version);
+        Ok((definition, "builtin".to_owned(), version))
     }
 }
 
