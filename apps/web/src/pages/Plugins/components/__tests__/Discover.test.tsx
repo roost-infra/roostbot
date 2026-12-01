@@ -17,6 +17,7 @@ import {
 } from '@/pages/ChatAgent/utils/api/marketplace';
 import {
   getPlugins,
+  installPluginBundled,
   installPluginFromUrl,
   type PluginInstallResponse,
 } from '@/pages/ChatAgent/utils/api/plugins';
@@ -30,6 +31,7 @@ vi.mock('@/pages/ChatAgent/utils/api/plugins', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/pages/ChatAgent/utils/api/plugins')>()),
   getPlugins: vi.fn().mockResolvedValue({ plugins: [], max_plugins: 20, remaining_slots: 20 }),
   installPluginFromUrl: vi.fn(),
+  installPluginBundled: vi.fn(),
 }));
 
 // What the sign-in offer reads: which vendor a server is, and its catalog row.
@@ -183,6 +185,7 @@ describe('Discover', () => {
   beforeEach(() => {
     vi.mocked(getMarketplace).mockResolvedValue(catalog);
     vi.mocked(installPluginFromUrl).mockReset();
+    vi.mocked(installPluginBundled).mockReset();
     vi.mocked(toast).mockReset();
     oauth.connect.mockReset();
     vi.mocked(getPlugins).mockResolvedValue({ plugins: [], max_plugins: 20, remaining_slots: 20 });
@@ -348,6 +351,22 @@ describe('Discover', () => {
     await user.click(await screen.findByRole('button', { name: 'Install wind' }));
     // The first try sends no keys: the server says which, if any, it needs.
     expect(installPluginFromUrl).toHaveBeenCalledWith(catalog.entries[0].source_url, null, null);
+    expect(await screen.findByText('wind installed')).toBeInTheDocument();
+  });
+
+  it('installs a bundled entry through the bundled endpoint, not its source URL', async () => {
+    const user = userEvent.setup();
+    vi.mocked(getMarketplace).mockResolvedValue({
+      ...catalog,
+      source: 'bundled',
+      entries: catalog.entries.map((e) => ({ ...e, source: 'bundled' as const })),
+    });
+    vi.mocked(installPluginBundled).mockResolvedValue(installResponse);
+    renderWithProviders(<Discover scope="plugins" />);
+
+    await user.click(await screen.findByRole('button', { name: 'Install wind' }));
+    expect(installPluginBundled).toHaveBeenCalledWith('wind', null);
+    expect(installPluginFromUrl).not.toHaveBeenCalled();
     expect(await screen.findByText('wind installed')).toBeInTheDocument();
   });
 

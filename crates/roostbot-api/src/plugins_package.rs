@@ -257,7 +257,16 @@ pub fn validate_package(
     if let Some(subdir) = subdir.map(str::trim).filter(|value| !value.is_empty()) {
         files = select_subdir(files, subdir)?;
     }
+    validate_files(files, filename, subdir)
+}
 
+/// 校验一份已在内存里的包：内置包（`assets/plugins/<pack>/`）不经过归档，
+/// 但必须走与上传 / URL 安装**完全相同**的发现、清单与组件校验。
+pub fn validate_files(
+    files: PackageFiles,
+    filename: Option<&str>,
+    subdir: Option<&str>,
+) -> Result<ValidatedPackage, PackageError> {
     let root = discover_root(&files, filename, subdir)?;
     let manifest = match &root.manifest_path {
         Some(path) => {

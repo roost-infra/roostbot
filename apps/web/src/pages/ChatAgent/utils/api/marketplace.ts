@@ -1,7 +1,8 @@
 /**
- * Plugin marketplace: the curated catalog the Discover tab lists. Read-only;
- * installing an entry goes through `installPluginFromUrl` with its
- * `source_url`, the same path a pasted git URL takes.
+ * Plugin marketplace: the curated catalog the Discover tab lists. Read-only.
+ * A `bundled` entry installs through `installPluginBundled` (the pack ships in
+ * the server binary); an external entry still goes through
+ * `installPluginFromUrl` with its `source_url`, the path a pasted git URL takes.
  */
 import { api } from '@/api/client';
 
@@ -51,6 +52,10 @@ export interface MarketplaceEntry {
   /** Read from the entry's own files, so known only when they ship in the
    *  catalog repository; absent for an entry that lives upstream. */
   contents?: MarketplaceContents | null;
+  /** `bundled` = ships in the binary, installed through the bundled endpoint;
+   *  `external` = installed from `source_url`. Older servers omit it, which
+   *  the response-level `source` covers. */
+  source?: 'bundled' | 'external';
   source_url: string;
   installed: boolean;
   /** The installed plugin that is this entry, matched on its source the way
@@ -74,6 +79,9 @@ export interface MarketplaceResponse {
   name: string | null;
   description: string | null;
   url: string | null;
+  /** Where the catalog's entries come from: `bundled` installs from the
+   *  binary, anything else from each entry's `source_url`. */
+  source?: 'bundled' | 'external' | string;
   vocabulary: MarketplaceVocabulary;
   entries: MarketplaceEntry[];
 }

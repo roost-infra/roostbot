@@ -1370,6 +1370,108 @@ async fn legacy_marketplace_file_is_ignored() {
     );
 }
 
+// ------------------------------------------------------------ 6b. 内置包安装
+
+/// issue #311：9 个内置条目都能离线安装——不碰 GitHub、不需要归档字节。
+#[tokio::test]
+async fn bundled_install_covers_every_catalog_entry_offline() {
+    let h = Harness::new();
+    let entries = roostbot_api::plugin_catalog::entries().expect("内置目录必须可解析");
+    for entry in entries {
+        let uri = format!("/api/v1/plugins/bundled/{}/install", entry.name);
+        let response = call(&h.app, Method::POST, &uri, None, Some(ALICE)).await;
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(header::CONTENT_LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = body_json(response).await;
+        assert_eq!(status, StatusCode::CREATED, "{}: {body}", entry.name);
+        assert_eq!(body["plugin"]["name"], entry.name);
+        let expected_location = format!("/api/v1/plugins/{}", entry.name);
+        assert_eq!(location.as_deref(), Some(expected_location.as_str()));
+    }
+    assert_eq!(h.stored_plugins().await.len(), 9, "9 个内置包都落库");
+}
+
+/// 市场数据包：4 个 MCP server 照常 fan-out；未配 FMP/GINLIX key 时组件报
+/// `needs_secrets`，不是整包 422 `invalid_archive`。
+#[tokio::test]
+async fn bundled_market_data_installs_four_servers_and_reports_needs_secrets() {
+    let h = Harness::new();
+    let response = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/bundled/langalpha-market-data/install",
+        None,
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    assert_eq!(body["plugin"]["name"], "langalpha-market-data");
+
+    let components = body["report"]["components"].as_array().expect("组件");
+    let mcp: Vec<&Value> = components
+        .iter()
+        .filter(|component| component["kind"] == "mcp")
+        .collect();
+    let keys: Vec<&str> = mcp
+        .iter()
+        .map(|component| component["key"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(keys, vec!["fundamentals", "macro", "options", "price_data"]);
+    for component in &mcp {
+        assert_eq!(
+            component["status"], "needs_secrets",
+            "缺 key 不是 invalid: {component}"
+        );
+        assert!(!component["reason"].as_str().unwrap_or_default().is_empty());
+    }
+    assert_eq!(
+        body["report"]["servers_created"], 4,
+        "行已创建，只是凭据待补"
+    );
+
+    let servers = h.stored_servers().await;
+    assert_eq!(servers.len(), 4);
+    assert!(servers.iter().all(|server| {
+        server.source_plugin.as_deref() == Some("langalpha-market-data")
+            && server.transport == roostbot_store::McpTransport::Stdio
+    }));
+}
+
+#[tokio::test]
+async fn bundled_install_unknown_pack_is_404_and_duplicate_is_409() {
+    let h = Harness::new();
+    let missing = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/bundled/not-a-pack/install",
+        None,
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(missing).await["detail"]["code"],
+        "plugin_not_found"
+    );
+
+    let dir_name = "/api/v1/plugins/bundled/langalpha_market_data/install";
+    assert_eq!(
+        call(&h.app, Method::POST, dir_name, None, Some(ALICE))
+            .await
+            .status(),
+        StatusCode::CREATED,
+        "目录名与规范名一样可安装"
+    );
+    let again = call(&h.app, Method::POST, dir_name, None, Some(ALICE)).await;
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(again).await["detail"]["code"], "plugin_exists");
+}
+
 // ------------------------------------------------------------ 7. 页面插件
 
 #[tokio::test]
