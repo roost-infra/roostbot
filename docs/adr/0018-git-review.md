@@ -184,6 +184,7 @@ git cat-file
 - 不通过 shell 拼接；argv 逐项传入；
 - `base_sha/head_sha` 必须是仓库内可解析的 commit；
 - 路径必须 canonicalize 后仍在 workspace 内；
+- 创建 review 的 `repo_path` 必须指向 workspace 内的 git 工作树根目录（见“接口”节）；
 - 禁止 `--ext-diff`、`textconv`、外部 driver；
 - diff 有文件数、单文件字节数、总字节数上限；二进制文件只返回元信息；
 - 在沙箱执行的 workspace 通过现有 execution placement/exec server 运行，
@@ -286,10 +287,23 @@ POST   /v1/workspaces/{workspace_id}/code-reviews/{review_id}/send
 {
   "thread_id": "…",
   "bot_id": "…",
+  "repo_path": ".",
   "base_ref": "origin/main",
   "head_sha": "…"
 }
 ```
+
+`repo_path` 是创建 review 的**必填**字段（v1，issue #333 / PR #336 起）：
+
+- 值是 workspace 内 git 仓库**根目录**相对 workspace 根的规范化路径；workspace
+  根本身是仓库时显式传 `.`，不能省略。
+- 省略 / 空串 / 纯空白 → `400`（`detail.message = "repo_path 必填"`）；相对路径
+  不合法（绝对路径、含 `..`、不存在）或越界 → `400`；路径存在但不是 git 工作树
+  根目录 → `400`（`detail.message = "repo_path 不是工作区内的 git 仓库根目录"`）。
+- **不兼容变化**：旧客户端省略该字段会收到 `400`（旧行为是默认 `.`）；根仓库的
+  调用方必须显式传 `.`。
+- 契约测试：`apps/server/tests/api_workspace_git.rs::create_review_requires_repo_path_contract`；
+  前端形状与当前 P0 固定传 `.` 的说明见 `docs/design/git-review-ui.md` §2.4。
 
 diff 响应只返回评审所需信息：
 
@@ -370,6 +384,7 @@ PR 集成应作为 P2 的一个来源/目的地，而不是 review 的前置条�
 
 ```text
 create review → diff 文件/行正确
+create review 的 repo_path：省略/空值/非仓库根 → 400，根仓库显式传 `.`
 line comment → 锚定 blob，不因展示上下文变化而漂移
 报表评论的回复 / 已读 / unread 语义在 code review 上一致
 send → 生成一个普通 turn，bot 在上下文中看到评论

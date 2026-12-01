@@ -557,6 +557,18 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/repos"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/git/status"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/git/diff"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/orders"
   },
   {

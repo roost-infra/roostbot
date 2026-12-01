@@ -1,5 +1,5 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/reviews.ts::ReviewView，不是从后端生成）。`GET /workspaces/{id}/code-reviews?thread_id=` 是**裸数组**（前端 listReviews 直接把 data 当 ReviewView[]），不是 {reviews} 信封。sent_at / closed_at 可为 null；comment_count / unread 由后端聚合。",
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/reviews.ts::ReviewView，不是从后端生成）。`GET /workspaces/{id}/code-reviews?thread_id=` 是**裸数组**（前端 listReviews 直接把 data 当 ReviewView[]），不是 {reviews} 信封。sent_at / closed_at 可为 null；comment_count / unread 由后端聚合。创建（POST）请求的 `repo_path` 必填：workspace 内 git 仓库根目录相对 workspace 根，根仓库显式传 `.`；省略/空值返回 400（旧客户端不兼容）。请求体契约见 docs/design/git-review-ui.md §2.4 与 ADR 0018；本 fixture 仍只锁响应形状。",
   "endpoint": "GET /api/v1/workspaces/{workspace_id}/code-reviews?thread_id={thread_id}",
   "source": "apps/web/src/pages/ChatAgent/utils/api/reviews.ts::ReviewView, listReviews",
   "required": [

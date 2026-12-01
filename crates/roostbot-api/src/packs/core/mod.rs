@@ -28,6 +28,8 @@ pub fn modules_before_finance() -> Vec<Module> {
         crate::routes::approvals::module(),
         crate::routes::artifacts::module(),
         crate::routes::reviews::module(),
+        // issue #333：workspace 多仓库发现 + 当前 changes/status/worktree diff。
+        crate::routes::git::module(),
         // 订单尝试账本（只读，issue #201）。
         crate::routes::orders::module(),
         // SEC 文档代理（白名单 + 安全响应头，issue #201）。

@@ -25,6 +25,8 @@ pub mod content_desk;
 pub mod dm;
 pub mod features;
 pub mod files;
+/// 工作区多仓库 git 视图（issue #333）：仓库发现 / status / worktree diff。
+pub mod git;
 pub mod health;
 pub mod insights;
 pub mod keys;

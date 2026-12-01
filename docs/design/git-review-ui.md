@@ -1,6 +1,7 @@
 # Git Review UI
 
-> 对应 [ADR 0018](../adr/0018-git-review.md)。本文只定前端形状，不改后端契约。
+> 对应 [ADR 0018](../adr/0018-git-review.md)。本文定前端形状；请求体与错误码契约以
+> ADR 0018 为准，§2.4 记录创建 review 的 `repo_path` 必填变化。
 
 ## 1. 目标
 
@@ -59,6 +60,8 @@ Diff:  3 files · +42 / -8
 
 v1 不自动 commit / stash。
 
+> 创建接口要求显式 `repo_path`（根仓库传 `.`），见 §2.4。
+
 ### 2.3 已存在的 review
 
 一个 thread 可能有多个 review。FilePanel 的 Review tab 可以切换：
@@ -68,6 +71,28 @@ Review 7c1e9a2   ▾
 ```
 
 下拉列出同一 thread 的 review：时间、base/head、状态。
+
+### 2.4 创建 review：`repo_path` 必填（v1）
+
+多仓库 workspace 下，创建 review 必须指定评审哪个仓库。`POST …/code-reviews`
+的 `repo_path` **必填**：值是 workspace 内 git 仓库**根目录**相对 workspace 根的
+路径；workspace 根本身是仓库时显式传 `.`，不能省略（旧版有默认 `.`，本版移除）。
+
+| 输入 | 结果 |
+|---|---|
+| 省略 `repo_path` / 空串 / 纯空白 | `400`，`detail.message = "repo_path 必填"` |
+| 相对路径不合法（绝对路径、含 `..`、不存在）或越界 | `400`（`detail.message` 说明原因） |
+| 路径存在但不是 git 仓库根目录 | `400`，`detail.message = "repo_path 不是工作区内的 git 仓库根目录"` |
+| `repo_path = "."` 且 workspace 根是干净仓库 | `201`，响应 `repo_path` 回显 `.` |
+
+这是**不兼容变化**：旧客户端省略该字段会从“默认 `.`”变成 `400`。当前 P0 前端固定显式
+传 `.`（`apps/web/src/pages/ChatAgent/components/review/ReviewPanel.tsx` 的
+`createReview(..., repo_path: '.')`），所以现有界面行为不变；多仓库选择属于 P1
+（§9 “P0 不做：多仓库 / 多 base 选择”）。
+
+> 请求体与错误码的完整契约见 [ADR 0018](../adr/0018-git-review.md) 的“接口（v1 最小面）”；
+> 本文记录表单必须提供的字段与前端可见的失败状态。响应形状仍以
+> `contract/fixtures/review_list.json` 为准。
 
 ## 3. 界面结构
 
@@ -118,6 +143,7 @@ Review 7c1e9a2   ▾
 | binary | 文件行显示 `Binary file · not rendered`，可评论文件级 |
 | too large | 文件显示摘要和“只显示前 N 行”，可打开/下载 |
 | dirty worktree | 不创建；显示 `worktree_dirty` 和“让 bot 提交检查点” |
+| repo_path 缺失/非法 | 400；保留表单，按 `detail.message` 提示（见 §2.4） |
 | unauthorized | 404，不泄露 review 存在性 |
 | sent | 顶部 `Sent to bot`，评论只读；Send 变成 `Sent ✓` |
 | stale | base/head 不可解析时只读，提示“创建新 review” |
@@ -247,9 +273,9 @@ queryKeys.reviews.list(threadId)
 ### 6.1 创建
 
 1. FilePanel `+` → Review changes。
-2. 表单拉取 base refs / HEAD / diff 统计。
+2. 表单拉取 base refs / HEAD / diff 统计，并带上 `repo_path`（P0 固定 `.`；多仓库选择 P1）。
 3. 创建成功 → 打开 Review tab；此时只在 review 列表里可见，不产生 thread 卡片。
-4. dirty / 无 repo / 无变更 → 停留在表单，展示原因。
+4. dirty / `repo_path` 不是仓库根 / 无变更 → 停留在表单，展示原因。
 
 ### 6.2 评论
 
@@ -313,6 +339,7 @@ CodeReview item 卡片打开 tab
 
 ```text
 create review 后 item 形状
+create review 的 repo_path 必填：省略/空值 → 400，根仓库显式传 `.`
 send 后 thread 出现 user turn
 重复 send 不重复开 turn
 ```
