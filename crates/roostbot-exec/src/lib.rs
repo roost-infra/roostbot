@@ -25,9 +25,10 @@ use thiserror::Error;
 pub mod sandbox;
 
 pub use sandbox::{
-    PreviewProvider, PreviewUrl, SandboxFailureKind, SandboxHandle, SandboxProvider,
-    SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error, map_workspace_path,
-    sandbox_join,
+    EnvProvider, EnvUpdate, FileTransferProvider, MetricsProvider, PreviewProvider, PreviewUrl,
+    RecoveryProvider, SandboxFailureKind, SandboxHandle, SandboxMetrics, SandboxProvider,
+    SandboxProviderKind, SandboxSpec, SandboxState, SessionCommand, SessionLogs, SessionProvider,
+    classify_exec_error, map_workspace_path, sandbox_join,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

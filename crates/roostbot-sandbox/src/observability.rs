@@ -143,6 +143,26 @@ impl SandboxProvider for ObservedProvider {
         self.inner.preview()
     }
 
+    fn file_transfer(&self) -> Option<Arc<dyn roostbot_exec::FileTransferProvider>> {
+        self.inner.file_transfer()
+    }
+
+    fn sessions(&self) -> Option<Arc<dyn roostbot_exec::SessionProvider>> {
+        self.inner.sessions()
+    }
+
+    fn env_update(&self) -> Option<Arc<dyn roostbot_exec::EnvProvider>> {
+        self.inner.env_update()
+    }
+
+    fn metrics(&self) -> Option<Arc<dyn roostbot_exec::MetricsProvider>> {
+        self.inner.metrics()
+    }
+
+    fn recovery(&self) -> Option<Arc<dyn roostbot_exec::RecoveryProvider>> {
+        self.inner.recovery()
+    }
+
     fn map_path(&self, host: &Path) -> Option<String> {
         self.inner.map_path(host)
     }

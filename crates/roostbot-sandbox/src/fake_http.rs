@@ -70,7 +70,8 @@ impl RecordedRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeResponse {
     pub status: u16,
-    pub body: String,
+    /// 原始字节：二进制文件下载（截图 / 制品）不能强制 UTF-8。
+    pub body: Vec<u8>,
     pub content_type: String,
 }
 
@@ -79,7 +80,7 @@ impl FakeResponse {
     pub fn json(status: u16, body: impl Into<String>) -> Self {
         Self {
             status,
-            body: body.into(),
+            body: body.into().into_bytes(),
             content_type: "application/json".to_owned(),
         }
     }
@@ -88,8 +89,18 @@ impl FakeResponse {
     pub fn text(status: u16, body: impl Into<String>) -> Self {
         Self {
             status,
-            body: body.into(),
+            body: body.into().into_bytes(),
             content_type: "text/plain; charset=utf-8".to_owned(),
+        }
+    }
+
+    /// 二进制响应（非 UTF-8 也按原字节回放）。
+    #[must_use]
+    pub fn bytes(status: u16, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+            content_type: "application/octet-stream".to_owned(),
         }
     }
 
@@ -97,7 +108,7 @@ impl FakeResponse {
     pub fn empty(status: u16) -> Self {
         Self {
             status,
-            body: String::new(),
+            body: Vec::new(),
             content_type: "application/json".to_owned(),
         }
     }
@@ -187,7 +198,7 @@ async fn serve_one(
         requests.push(request.clone());
     }
     let response = handler(&request);
-    let body = response.body.as_bytes();
+    let body = &response.body;
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         response.status,
