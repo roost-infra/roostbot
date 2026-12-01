@@ -64,7 +64,8 @@ README.md                可选
   上游细节只进服务端日志）。只有**真正执行了探测且失败**才返回该错误：stdio
   一律不在安装期执行，非回环 HTTP 不探活（这些在 `report.probes` 里记
   `skipped`，握手推迟到首次运行，见 §3）；
-- 包 ≤ **8 MiB**（`MAX_PACKAGE_BYTES`）→ 超限 **413 `upload_too_large`**；
+- multipart 上传包 ≤ **8 MiB**（`MAX_PACKAGE_BYTES`）；URL 下载 ≤ **64 MiB**
+  （`MAX_SOURCE_PACKAGE_BYTES`）→ 超限都是 **413 `upload_too_large`**；
 - 解包总量 ≤ 64 MiB、文件数 ≤ 2000（防 zip bomb）；路径逃逸（`..`）直接 422；
 - 没建模的顶层条目（LICENSE / 扩展目录）报 `info` 诊断，不阻断安装；
 - 技能内容约定：`SKILL.md` 是正文，同目录其它文本文件按路径排序后用
@@ -110,7 +111,7 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/v1/plugins` | 列表（`?limit=`，默认 50 / 上限 200） |
-| `POST` | `/api/v1/plugins` | `{source_url}` 远程安装（http/https，≤ 8 MiB）→ 201 + `Content-Location` + `{plugin, report}` |
+| `POST` | `/api/v1/plugins` | `{source_url}` 远程安装（https；forge repo/tree URL 或直接归档，≤ 64 MiB）→ 201 + `Content-Location` + `{plugin, report}` |
 | `POST` | `/api/v1/plugins/upload` | **multipart**（`file` + 可选 `subdir`），201 |
 | `POST` | `/api/v1/plugins/bundled/{pack}/install` | 安装内置包（`assets/plugins/<pack>` + `assets/mcp/<pack>.json`，不走网络）→ 201 |
 | `GET` | `/api/v1/plugins/{name}` | 单个（含组件状态） |
@@ -215,17 +216,28 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
 请求体只认 `{"source_url": "https://…/pack.zip"}`（其它字段忽略；请求体不是
 合法 JSON → 400 `invalid_source_url`，`reason: "invalid_body"`）。
 
-- 只认 `http` / `https`；URL 里不允许 username / password。预签名 URL 的 query
-  可以带，但写进 `plugins.source_ref` 时只保留 `scheme://host[:port]/path`
+- 只认 `https`；URL 里不允许 username / password。预签名 URL 的 query 可以带，
+  但写进 `plugins.source_ref` 时只保留 `scheme://host[:port]/path`
   （丢掉 query / fragment），避免把签名落库；
+- 支持 forge URL（issue #312，归一化成站点 archive 端点后再下载）：
+  - `https://github.com/{owner}/{repo}` / `…/tree/{ref}/{path}`；
+  - `https://gitlab.com/{group}/{repo}/-/tree/{ref}/{path}`；
+  - `https://codeberg.org/{owner}/{repo}/src/branch/{ref}/{path}`；
+  - `https://bitbucket.org/{owner}/{repo}/src/{ref}/{path}`；
+  - 裸 repo 用 `HEAD`（默认分支）；tree URL 的 `{path}` 作为 `subdir` 传给
+    包校验，`#subdir=<path>` 片段可显式覆盖它（显式优先）；
+  - 直接 `.zip` / `.tar.gz` / `.tgz` URL（含 forge release / archive 资源）
+    原样下载；forge 上无法识别的路径（如 GitHub `blob` 页面）→ 400
+    `invalid_source_url`，`reason: "unsupported_forge_path"`，不再把 HTML
+    当归档；
 - 下载成功后与 multipart 上传走**完全同一条**校验 + 安装管线：**201**、
   `Content-Location: /api/v1/plugins/{name}`、响应体 `{plugin, report}`
   （report 含 `probes` 等，见上）；同名插件仍是 **409 `plugin_exists`**
   （不静默更新）；
 - URL 安装没有 multipart 的 `subdir` / `secrets` 请求字段：包里声明的凭据必须
   已在 vault，否则 422 `plugin_secrets_required`；多插件归档 → 422
-  `multiple_plugins`；
-- 包 > 8 MiB → **413 `upload_too_large`**（先看 `Content-Length`，再对流式字节
+  `multiple_plugins`（`candidates` 用于回填 `#subdir=`）；
+- 包 > 64 MiB → **413 `upload_too_large`**（先看 `Content-Length`，再对流式字节
   累加兜底，都在下载闸门内完成）；
 - 远程更新 `POST /api/v1/plugins/{name}/update` **仍是 501
   `source_url_unsupported`**（本次只做新装）。
@@ -242,15 +254,18 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
 
 - `invalid_source_url`（400）的 `reason`：URL 形状 `missing` / `invalid_body` /
   `too_long` / `malformed` / `unsupported_scheme` / `credentials_not_allowed` /
-  `missing_host` / `missing_port` / `invalid_host`；目标地址 `loopback` /
-  `private` / `link_local` / `unspecified` / `multicast` / `broadcast` /
-  `reserved` / `documentation` / `unique_local`。地址检查覆盖 URL 字面量与 DNS
-  解析结果（IPv4-mapped IPv6 按内嵌 IPv4 判）；
+  `missing_host` / `missing_port` / `invalid_host` / `unsupported_forge_path`；
+  目标地址 `loopback` / `private` / `link_local` / `unspecified` / `multicast` /
+  `broadcast` / `reserved` / `documentation` / `unique_local`。地址检查覆盖 URL
+  字面量与 DNS 解析结果（IPv4-mapped IPv6 按内嵌 IPv4 判），重定向的每一跳也
+  重复这套检查；
 - `fetch_failed`（502）的 `reason`：`dns` / `connect` / `timeout` / `redirect` /
-  `body` / `upstream_status`（后者带 `status`）。上游响应体与 reqwest 错误原文
-  不返回给客户端，只进服务端日志；
-- 出站闸门：禁止重定向（3xx 直接失败）、不读代理环境变量、自行解析并 DNS
-  钉住、10 s 总超时（建连 5 s）、只允许公网目标。
+  `body` / `upstream_status`（后者带 `status`）。`redirect` 只在重定向链无法
+  安全跟随时出现（缺 `Location` / 非 https / 超过 5 跳）；合法 3xx 会逐跳校验
+  后继续。上游响应体与 reqwest 错误原文不返回给客户端，只进服务端日志；
+- 出站闸门：只允许 https；禁止 reqwest 自动跟随，由安装器手动跟随最多 5 跳并对
+  每跳重新校验 scheme / 公网地址 / DNS 钉住；不读代理环境变量；30 s 总超时
+  （建连 10 s）；只允许公网目标。
 
 ### 3.2 内置包安装（`POST /api/v1/plugins/bundled/{pack}/install`）
 

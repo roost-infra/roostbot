@@ -49,6 +49,7 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0046 | provider 不透明内容（thinking 签名）随消息回放（#233） | `agent/remote-233-mx39rh8d` | 待合入 |
 | 0047 | 子代理实时卡片走父 run SSE 转发（#306） | `agent/subagent-live-cards-3d7d1ec14839` | 待合入 |
 | 0048 | 子代理按 dsalpa 语义执行（硬工具面 / 后台无提问 / workflow 必需步骤）（#309） | `agent/remote-309-mx3xsthe` | 待合入 |
+| 0049 | 插件 URL 安装支持 forge tree URL（archive + subdir）（#312） | `agent/remote-312-mx3y6iw2` / #312 | 待合入 |
 
 
 

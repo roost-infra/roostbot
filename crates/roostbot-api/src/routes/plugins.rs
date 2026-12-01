@@ -11,9 +11,10 @@
 //!   → **422**，一个字节都不落库；可容忍的问题（某个技能名非法、同名已存在）
 //!   → **201 + 每组件 status**；
 //! - `GET …/export` 重新打成 zip，能直接再上传（round-trip 有契约测试）；
-//! - `POST /plugins` 的 `{source_url}` 安装：只认 http/https，下载走
-//!   [`crate::plugin_source`]（禁止重定向、拒绝内网地址、DNS 钉住、10 s 总超时、
-//!   ≤ 8 MiB），拿到字节后复用 multipart 的校验 + 安装管线；
+//! - `POST /plugins` 的 `{source_url}` 安装：只认 https；GitHub / GitLab /
+//!   Codeberg / Bitbucket 的 repo / tree URL 先归一化成 archive + `subdir`，
+//!   下载走 [`crate::plugin_source`]（逐跳校验重定向、拒绝内网地址、DNS 钉住、
+//!   30 s 总超时、≤ 64 MiB），拿到字节后复用 multipart 的校验 + 安装管线；
 //! - `POST …/update` 的远程更新仍是 **501**：远程"更新"要保留 enabled 并先删旧
 //!   fan-out，v1 只提供 `update/upload`，不在这里猜；
 //! - `POST …/sse-upgrades` 仍 501：sse → streamable HTTP 的升级属于 MCP 细节
@@ -414,21 +415,27 @@ pub async fn get_plugin(
 /// `POST /api/v1/plugins` 的请求体：只认 `{source_url}`（其他字段忽略）。
 #[derive(Debug, Deserialize)]
 pub struct CreatePluginBody {
-    /// 远程包地址（http/https）。缺字段 / 空串 → 400 `invalid_source_url`。
+    /// 远程包地址（https）。缺字段 / 空串 → 400 `invalid_source_url`。
     #[serde(default)]
     pub source_url: Option<String>,
 }
 
 /// `POST /api/v1/plugins`：`{source_url}` 远程安装 → 201 + `{plugin, report}`。
 ///
+/// 来源先经 [`plugin_source::resolve_source`] 归一化：forge tree URL 会换成
+/// 对应站点的 archive 地址，tree path / `#subdir=` 作为 `subdir` 传给
+/// `validate_package`；裸 repo 用 `HEAD`（默认分支）；直接 `.zip` / `.tar.gz`
+/// URL 原样下载。
+///
 /// 下载默认走 [`plugin_source::HttpPluginSourceDownloader`]；路由可以从请求
 /// extension 注入 [`PluginSourceDownloader`]——契约测试用它离网跑成功 / 失败
 /// 路径，生产路由不装这个 extension。拿到字节后与 multipart 上传走同一条
 /// 校验 + [`plugin_fanout::install`] 管线（同名插件同样是 409，不静默更新）。
 ///
-/// 错误：URL 非法 / 目标地址不允许 → 400 `invalid_source_url`；下载失败 / 超时 /
-/// 上游 3xx / 非 2xx → 502 `fetch_failed`；包超过 8 MiB → 413 `upload_too_large`；
-/// 包校验与安装冲突沿用上传的 422 / 409。
+/// 错误：URL 非法 / 目标地址不允许 / forge 路径无法识别 → 400
+/// `invalid_source_url`；下载失败 / 超时 / 重定向异常 / 非 2xx → 502
+/// `fetch_failed`；包超过 64 MiB → 413 `upload_too_large`；包校验与安装冲突
+/// 沿用上传的 422 / 409。
 pub async fn create_plugin(
     State(state): State<AppState>,
     principal: Principal,
@@ -442,24 +449,24 @@ pub async fn create_plugin(
             "reason": "invalid_body",
         }))
     })?;
-    let url = plugin_source::parse_source_url(body.source_url.as_deref().unwrap_or_default())?;
+    let source = plugin_source::resolve_source(body.source_url.as_deref().unwrap_or_default())?;
     let downloader = downloader.map_or_else(
         plugin_source::default_downloader,
         |Extension(downloader)| downloader,
     );
-    let bytes = downloader.download(url.as_str()).await?;
-    // 生产下载器已经流式截断；这里再守一次契约，注入的假下载器也绕不过 8 MiB。
-    if bytes.len() > MAX_PACKAGE_BYTES {
+    let bytes = downloader.download(source.download_url.as_str()).await?;
+    // 生产下载器已经流式截断；这里再守一次契约，注入的假下载器也绕不过上限。
+    if bytes.len() > plugin_source::MAX_SOURCE_PACKAGE_BYTES {
         return Err(PluginError::UploadTooLarge {
-            limit: MAX_PACKAGE_BYTES,
+            limit: plugin_source::MAX_SOURCE_PACKAGE_BYTES,
         }
         .into());
     }
     let upload = UploadedPackage {
-        filename: plugin_source::filename_from_url(&url),
-        subdir: None,
+        filename: source.filename,
+        subdir: source.subdir,
         secrets: BTreeMap::new(),
-        source_ref: Some(plugin_source::source_ref_from_url(&url)),
+        source_ref: Some(plugin_source::source_ref_from_url(&source.source_url)),
         bytes,
     };
     let (package, source_ref, secrets) = parse_package(upload).await?;
