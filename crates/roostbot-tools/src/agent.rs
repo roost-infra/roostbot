@@ -121,6 +121,21 @@ pub trait KnowledgeService: Send + Sync + Debug {
         query: &str,
         limit: usize,
     ) -> Result<Value, AgentToolError>;
+    /// 在 `from` 笔记末尾插入指向 `to` 的 wikilink（已存在则不重复写）。
+    async fn link_notes(
+        &self,
+        user_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Value, AgentToolError>;
+    /// 按 frontmatter 的 `symbols` / `sectors` 查相关笔记。
+    async fn related(
+        &self,
+        user_id: &str,
+        symbol: Option<&str>,
+        sector: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, AgentToolError>;
 }
 
 /// 房间：列表、读日志、发消息。
@@ -373,6 +388,14 @@ pub fn with_agent_tools(registry: ToolRegistry, deps: AgentToolDeps) -> ToolRegi
             user_id: user.clone(),
         }));
         registry.register(Arc::new(SearchKnowledgeBase {
+            service: service.clone(),
+            user_id: user.clone(),
+        }));
+        registry.register(Arc::new(LinkKnowledgeNotes {
+            service: service.clone(),
+            user_id: user.clone(),
+        }));
+        registry.register(Arc::new(FindRelatedNotes {
             service,
             user_id: user,
         }));
@@ -753,8 +776,16 @@ impl Tool for ReadKnowledgeNote {
 pub struct WriteKnowledgeNoteArgs {
     /// 相对知识库根目录的路径（`.md` 结尾更合适）。已存在则覆盖。
     pub path: String,
-    /// 整篇正文（整文件替换，不是追加）。
-    pub content: String,
+    /// 结构化 frontmatter（`type` / `symbols` / `sectors` / `tags` …）。
+    /// 给了它就校验并渲染，正文用 `body`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontmatter: Option<Value>,
+    /// frontmatter 之后的正文（不含 `---` 围栏）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// 整篇 markdown（兼容旧调用：自己带 frontmatter 时用它，不再校验）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
 /// 单篇笔记的字节上限（与工作区文件写入的 1 MiB 上限一致）。
@@ -771,8 +802,10 @@ impl Tool for WriteKnowledgeNote {
     fn spec(&self) -> ToolSpec {
         spec_of::<WriteKnowledgeNoteArgs>(
             "write_knowledge_note",
-            "写一篇知识库笔记（整文件覆盖）。用于把值得长期记住的结论沉淀下来；\
-             一次写完整篇，不要用它记流水账。",
+            "写一篇知识库笔记（整文件覆盖）。推荐传 frontmatter + body：type 必须是 \
+             entity / sector / concept / regime / causal_chain / daily / note 之一；\
+             entity 必须有 symbols，sector 必须有 sectors。已有整篇 markdown 时用 content。\
+             用于把值得长期记住的结论沉淀下来；一次写完整篇，不要用它记流水账。",
         )
     }
 
@@ -787,15 +820,43 @@ impl Tool for WriteKnowledgeNote {
         if path.is_empty() {
             return Err(ToolError::InvalidArgs("path 不能为空".to_owned()));
         }
-        if parsed.content.len() > MAX_NOTE_BYTES {
+        let content = match (parsed.frontmatter, parsed.body, parsed.content) {
+            (Some(frontmatter), body, None) => {
+                let Some(map) = frontmatter.as_object() else {
+                    return Err(ToolError::InvalidArgs(
+                        "frontmatter 必须是 JSON 对象".to_owned(),
+                    ));
+                };
+                crate::knowledge_note::compose_note(path, map, body.as_deref().unwrap_or_default())
+                    .map_err(ToolError::InvalidArgs)?
+            }
+            (Some(_), _, Some(_)) => {
+                return Err(ToolError::InvalidArgs(
+                    "frontmatter 与 content 不能同时给；正文用 body".to_owned(),
+                ));
+            }
+            (None, Some(body), None) => body,
+            (None, None, Some(content)) => content,
+            (None, Some(_), Some(_)) => {
+                return Err(ToolError::InvalidArgs(
+                    "body 与 content 只能给一个".to_owned(),
+                ));
+            }
+            (None, None, None) => {
+                return Err(ToolError::InvalidArgs(
+                    "需要 frontmatter + body，或直接给 content".to_owned(),
+                ));
+            }
+        };
+        if content.len() > MAX_NOTE_BYTES {
             return Err(ToolError::InvalidArgs(format!(
-                "content 超过 {} KiB 上限",
+                "笔记超过 {} KiB 上限",
                 MAX_NOTE_BYTES / 1024
             )));
         }
         let value = self
             .service
-            .write_note(&self.user_id, path, &parsed.content)
+            .write_note(&self.user_id, path, &content)
             .await
             .map_err(AgentToolError::into_tool_error)?;
         Ok(json_output(&value))
@@ -839,6 +900,122 @@ impl Tool for SearchKnowledgeBase {
             .search(&self.user_id, query, limit)
             .await
             .map_err(AgentToolError::into_tool_error)?;
+        Ok(json_output(&value))
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct LinkKnowledgeNotesArgs {
+    /// 源笔记路径（相对知识库根）。双链会追加到它的正文末尾。
+    pub from: String,
+    /// 目标笔记路径（相对知识库根；`.md` 可带可不带）。
+    pub to: String,
+}
+
+#[derive(Debug)]
+pub struct LinkKnowledgeNotes {
+    service: Arc<dyn KnowledgeService>,
+    user_id: String,
+}
+
+#[async_trait]
+impl Tool for LinkKnowledgeNotes {
+    fn spec(&self) -> ToolSpec {
+        spec_of::<LinkKnowledgeNotesArgs>(
+            "link_knowledge_notes",
+            "在两篇知识库笔记之间建立 Obsidian 双链：在 from 正文末尾插入 \
+             [[to]]。已有同目标链接时不重复写。",
+        )
+    }
+
+    /// 读改写同一篇文件：必须串行。
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let parsed: LinkKnowledgeNotesArgs = parse_args(args)?;
+        let from = parsed.from.trim();
+        let to = parsed.to.trim();
+        if from.is_empty() || to.is_empty() {
+            return Err(ToolError::InvalidArgs("from 与 to 都不能为空".to_owned()));
+        }
+        let value = self
+            .service
+            .link_notes(&self.user_id, from, to)
+            .await
+            .map_err(AgentToolError::into_tool_error)?;
+        Ok(json_output(&value))
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct FindRelatedNotesArgs {
+    /// 股票代码（frontmatter `symbols` 精确匹配，如 600519.SH）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// 板块名（frontmatter `sectors` 精确匹配，如 白酒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sector: Option<String>,
+    /// 关键词（正文子串搜索）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// 最多返回多少条（1–100，默认 20）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug)]
+pub struct FindRelatedNotes {
+    service: Arc<dyn KnowledgeService>,
+    user_id: String,
+}
+
+#[async_trait]
+impl Tool for FindRelatedNotes {
+    fn spec(&self) -> ToolSpec {
+        spec_of::<FindRelatedNotesArgs>(
+            "find_related_notes",
+            "找与某个个股 / 板块 / 关键词相关的知识库笔记。symbol / sector / query \
+             三选一；symbol 与 sector 按 frontmatter 精确匹配，query 按正文子串搜索。",
+        )
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let parsed: FindRelatedNotesArgs = parse_args(args)?;
+        let symbol = parsed
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let sector = parsed
+            .sector
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let query = parsed
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if usize::from(symbol.is_some())
+            + usize::from(sector.is_some())
+            + usize::from(query.is_some())
+            != 1
+        {
+            return Err(ToolError::InvalidArgs(
+                "symbol / sector / query 三选一".to_owned(),
+            ));
+        }
+        let limit = parsed.limit.unwrap_or(20).clamp(1, 100);
+        let value = if let Some(query) = query {
+            self.service.search(&self.user_id, query, limit).await
+        } else {
+            self.service
+                .related(&self.user_id, symbol, sector, limit)
+                .await
+        }
+        .map_err(AgentToolError::into_tool_error)?;
         Ok(json_output(&value))
     }
 }
@@ -1129,7 +1306,37 @@ mod tests {
             self.calls
                 .lock()
                 .expect("锁未被毒化")
-                .push(format!("write_note:{user_id}:{path}:{}", content.len()));
+                .push(format!("write_note:{user_id}:{path}:{content}"));
+            self.take_error()?;
+            Ok(self.result())
+        }
+
+        async fn link_notes(
+            &self,
+            user_id: &str,
+            from: &str,
+            to: &str,
+        ) -> Result<Value, AgentToolError> {
+            self.calls
+                .lock()
+                .expect("锁未被毒化")
+                .push(format!("link_notes:{user_id}:{from}:{to}"));
+            self.take_error()?;
+            Ok(self.result())
+        }
+
+        async fn related(
+            &self,
+            user_id: &str,
+            symbol: Option<&str>,
+            sector: Option<&str>,
+            limit: usize,
+        ) -> Result<Value, AgentToolError> {
+            self.calls.lock().expect("锁未被毒化").push(format!(
+                "related:{user_id}:{}:{}:{limit}",
+                symbol.unwrap_or(""),
+                sector.unwrap_or("")
+            ));
             self.take_error()?;
             Ok(self.result())
         }
@@ -1290,6 +1497,16 @@ mod tests {
         }
         .spec();
         let search = SearchKnowledgeBase {
+            service: service.clone(),
+            user_id: "u".to_owned(),
+        }
+        .spec();
+        let link = LinkKnowledgeNotes {
+            service: service.clone(),
+            user_id: "u".to_owned(),
+        }
+        .spec();
+        let related = FindRelatedNotes {
             service,
             user_id: "u".to_owned(),
         }
@@ -1298,9 +1515,21 @@ mod tests {
         assert_eq!(read.name, "read_knowledge_note");
         assert_eq!(write.name, "write_knowledge_note");
         assert_eq!(search.name, "search_knowledge_base");
+        assert_eq!(link.name, "link_knowledge_notes");
+        assert_eq!(related.name, "find_related_notes");
         assert!(read.parameters["properties"]["path"].is_object());
+        assert!(write.parameters["properties"]["frontmatter"].is_object());
+        assert!(write.parameters["properties"]["body"].is_object());
         assert!(write.parameters["properties"]["content"].is_object());
         assert!(search.parameters["properties"]["query"].is_object());
+        assert!(link.parameters["properties"]["from"].is_object());
+        assert!(link.parameters["properties"]["to"].is_object());
+        for field in ["symbol", "sector", "query"] {
+            assert!(
+                related.parameters["properties"][field].is_object(),
+                "{field} 应在 schema 里"
+            );
+        }
     }
 
     #[test]
@@ -1603,11 +1832,81 @@ mod tests {
             .call(&ctx(), serde_json::json!({}))
             .await
             .expect("列表成功");
+        registry
+            .get("link_knowledge_notes")
+            .expect("已注册")
+            .call(
+                &ctx(),
+                serde_json::json!({"from": "guide.md", "to": "entities/600519-贵州茅台.md"}),
+            )
+            .await
+            .expect("建链成功");
+        registry
+            .get("find_related_notes")
+            .expect("已注册")
+            .call(&ctx(), serde_json::json!({"symbol": "600519.SH"}))
+            .await
+            .expect("查相关成功");
         let calls = backend.calls();
         assert!(calls[0].starts_with("write_note:user-1:guide.md:"));
         assert_eq!(calls[1], "read_note:user-1:guide.md");
         assert_eq!(calls[2], "search:user-1:指南:5");
         assert_eq!(calls[3], "list_notes:user-1::2");
+        assert_eq!(
+            calls[4],
+            "link_notes:user-1:guide.md:entities/600519-贵州茅台.md"
+        );
+        assert_eq!(calls[5], "related:user-1:600519.SH::20");
+    }
+
+    /// 结构化 frontmatter 先校验再拼装：entity 缺 symbols 不落盘。
+    #[tokio::test]
+    async fn write_knowledge_note_validates_frontmatter() {
+        let backend = FakeBackend::with_result(serde_json::json!({}));
+        let deps = AgentToolDeps::new("user-1").with_knowledge(backend.clone());
+        let registry = with_agent_tools(ToolRegistry::new(), deps);
+
+        let error = registry
+            .get("write_knowledge_note")
+            .expect("已注册")
+            .call(
+                &ctx(),
+                serde_json::json!({
+                    "path": "entities/600519-贵州茅台.md",
+                    "frontmatter": {"type": "entity", "title": "贵州茅台"},
+                    "body": "正文"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::InvalidArgs(_)), "{error:?}");
+        assert!(backend.calls().is_empty(), "校验失败不能调用后端");
+
+        registry
+            .get("write_knowledge_note")
+            .expect("已注册")
+            .call(
+                &ctx(),
+                serde_json::json!({
+                    "path": "entities/600519-贵州茅台.md",
+                    "frontmatter": {
+                        "type": "entity",
+                        "title": "贵州茅台",
+                        "symbols": ["600519.SH"],
+                        "sectors": ["白酒"]
+                    },
+                    "body": "护城河来自品牌。"
+                }),
+            )
+            .await
+            .expect("写入成功");
+        let calls = backend.calls();
+        let content = calls[0]
+            .strip_prefix("write_note:user-1:entities/600519-贵州茅台.md:")
+            .expect("调用形状");
+        assert!(content.contains("symbols: [600519.SH]"), "{content}");
+        assert!(content.contains("sectors: [白酒]"), "{content}");
+        assert!(content.ends_with("---\n\n护城河来自品牌。\n"), "{content}");
     }
 
     #[tokio::test]
@@ -1693,6 +1992,15 @@ mod tests {
             ),
             ("read_knowledge_note", serde_json::json!({"path": "  "})),
             ("search_knowledge_base", serde_json::json!({"query": ""})),
+            (
+                "link_knowledge_notes",
+                serde_json::json!({"from": "a.md", "to": " "}),
+            ),
+            ("find_related_notes", serde_json::json!({})),
+            (
+                "find_related_notes",
+                serde_json::json!({"symbol": "600519.SH", "query": "茅台"}),
+            ),
             ("post_to_room", serde_json::json!({"content": ""})),
             (
                 "schedule_wakeup",
