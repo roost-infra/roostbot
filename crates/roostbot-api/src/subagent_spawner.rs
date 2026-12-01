@@ -1921,6 +1921,17 @@ mod tests {
         let stored = state.stores.thread.load(handle.thread_id).await.unwrap();
         let child = stored.thread.expect("子线程应存在");
         assert_eq!(child.parent_thread_id, Some(parent.thread_id));
+        // issue #309：子代理继承父线程的工作区（sandbox / MCP sidecar 都挂在它上面）。
+        let parent_workspace = state
+            .stores
+            .thread
+            .load(parent.thread_id)
+            .await
+            .unwrap()
+            .thread
+            .expect("父线程应存在")
+            .workspace_id;
+        assert_eq!(child.workspace_id, parent_workspace);
         assert_eq!(
             state
                 .stores
@@ -2619,6 +2630,83 @@ mod tests {
             tools.as_slice(),
             ["spawn_agent"],
             "工具面应被 bot 的 tools_allow 窄化"
+        );
+    }
+
+    /// issue #309 P0：角色预设的 `tools` / `deny_tools` 必须真正收窄子代理的
+    /// 工具面，后台子代理还必须看不到 `ask_user`。
+    #[tokio::test]
+    async fn research_role_narrows_the_background_tool_surface() {
+        let seen_tools: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+        let catalog = Arc::new(ModelCatalog::from_json(CATALOG).expect("测试目录合法"));
+        let state = AppState::builder(settings(), None)
+            .with_catalog(catalog)
+            .with_model_factory(Arc::new(RecordingFactory {
+                seen_keys: Arc::default(),
+                seen_tools: seen_tools.clone(),
+            }))
+            .with_artifact_blobs(Arc::new(crate::artifacts::FakeBlobs::new()))
+            .build();
+        let parent = seed_parent(&state, "user-a").await;
+        let spawner = spawner(&state, SubAgentLimits::default());
+        let handle = spawner
+            .spawn(parent, SubAgentSpec::new("查行情").with_role("research"))
+            .await
+            .unwrap();
+        spawner
+            .wait(&handle, Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+
+        let seen = seen_tools.lock().unwrap();
+        let tools = seen.first().expect("子代理回合应调用过模型");
+        assert!(
+            tools.iter().any(|tool| tool == "report_to"),
+            "research 的只读工具应保留: {tools:?}"
+        );
+        for denied in [
+            "run_command",
+            "write_file",
+            "edit_file",
+            "ask_user",
+            "spawn_agent",
+        ] {
+            assert!(
+                !tools.iter().any(|tool| tool == denied),
+                "research 角色不能看到 {denied}: {tools:?}"
+            );
+        }
+    }
+
+    /// 默认角色（`tools` 为空）不额外收窄，但 `ask_user` 仍必须被后台移除。
+    #[tokio::test]
+    async fn background_agents_never_see_ask_user() {
+        let seen_tools: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+        let catalog = Arc::new(ModelCatalog::from_json(CATALOG).expect("测试目录合法"));
+        let state = AppState::builder(settings(), None)
+            .with_catalog(catalog)
+            .with_model_factory(Arc::new(RecordingFactory {
+                seen_keys: Arc::default(),
+                seen_tools: seen_tools.clone(),
+            }))
+            .with_artifact_blobs(Arc::new(crate::artifacts::FakeBlobs::new()))
+            .build();
+        let parent = seed_parent(&state, "user-a").await;
+        let spawner = spawner(&state, SubAgentLimits::default());
+        let handle = spawner
+            .spawn(parent, SubAgentSpec::new("随便做点事"))
+            .await
+            .unwrap();
+        spawner
+            .wait(&handle, Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+
+        let seen = seen_tools.lock().unwrap();
+        let tools = seen.first().expect("子代理回合应调用过模型");
+        assert!(
+            !tools.iter().any(|tool| tool == "ask_user"),
+            "后台子代理没有人能回答问题卡: {tools:?}"
         );
     }
 

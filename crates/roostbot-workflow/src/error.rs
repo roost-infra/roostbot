@@ -22,6 +22,10 @@ pub enum WorkflowError {
     DispatchLimit { limit: usize },
     #[error("步骤 {step} 失败: {message}")]
     StepFailed { step: String, message: String },
+    /// `required` 步骤失败：**不**受 `fail_fast = false` 的 continue 语义影响，
+    /// 必须让整次 run 失败（issue #309）。
+    #[error("必需步骤 {step} 失败: {message}")]
+    RequiredStepFailed { step: String, message: String },
     #[error("workflow 存储不可用: {0}")]
     Store(String),
     #[error("workflow 内部错误: {0}")]
@@ -51,7 +55,7 @@ impl WorkflowError {
             Self::Cancelled => "workflow_cancelled",
             Self::Timeout => "workflow_timeout",
             Self::DispatchLimit { .. } => "dispatch_limit",
-            Self::StepFailed { .. } => "step_failed",
+            Self::StepFailed { .. } | Self::RequiredStepFailed { .. } => "step_failed",
             Self::Store(_) => "workflow_store_unavailable",
             Self::Internal(_) => "workflow_internal",
         }

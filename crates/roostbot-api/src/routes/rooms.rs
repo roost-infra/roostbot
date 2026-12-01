@@ -954,6 +954,7 @@ pub async fn post_message(
                 usage_source: None,
                 fallbacks,
                 role: None,
+                background_subagent: false,
             },
         ),
         (None, _) => {

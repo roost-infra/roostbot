@@ -746,6 +746,11 @@ pub(crate) struct RunStart {
     /// 在这里传而不是在 `spawn_run` 里再查一次：`start_turn` 已经读过线程设置，
     /// 而 `spawn_run` 是**同步**装配（工具面必须在后台任务里算，见它的文档）。
     pub role: Option<&'static crate::subagent_roles::RolePreset>,
+    /// 这条线程是不是**后台子代理**（`parent_thread_id` 非空）。
+    ///
+    /// 后台 run 没有人守着审批 / 问题卡，因此工具面与审批门的语义不同
+    /// （issue #309）：移除 `ask_user`，需要人工确认的动作直接拒绝。
+    pub background_subagent: bool,
 }
 
 /// 起跑用的模型句柄 + 身份：房间与线程两条路径共用。
@@ -942,6 +947,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         usage_source,
         fallbacks,
         role,
+        background_subagent,
     } = start;
     let telemetry = state.telemetry.clone();
     telemetry.run_started(source);
@@ -1187,13 +1193,18 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 工具卫生（issue #189）：重复调用守卫必须在最外层——一个注定被拒的调用
         // 不该再去问用户审批。
         middlewares.push(Arc::new(roostbot_agent::hygiene::RepeatCallGuard::new()));
-        // 提问（`ask_user`）：在审批门**之前**抬起中断，所以 ask_user 走的是
-        // 问题卡，而不是"批准我问你"的工具审批卡。
-        middlewares.push(Arc::new(
-            roostbot_agent::hygiene::AskUserGate::new(Arc::clone(&approval_broker))
-                .with_timeout_secs(approval_timeout.as_secs()),
-        ));
-        middlewares.push(Arc::new(gate));
+        // 后台子代理（issue #309）：没有人守着问题卡 / 审批卡。只读动作 auto，
+        // 需要人工确认的动作直接拒绝并把明确错误回给模型；`ask_user` 连门都不装。
+        // 前台线程维持原语义：提问在审批门**之前**抬起中断（问题卡）。
+        if background_subagent {
+            middlewares.push(Arc::new(bot_resolver::background_tool_gate(&turn_tools)));
+        } else {
+            middlewares.push(Arc::new(
+                roostbot_agent::hygiene::AskUserGate::new(Arc::clone(&approval_broker))
+                    .with_timeout_secs(approval_timeout.as_secs()),
+            ));
+            middlewares.push(Arc::new(gate));
+        }
         // issue #81：`wait_agent` 等子代理终态时 **park** 本回合，而不是在进程内
         // 阻塞。决策必须在 `before_tool`（`ToolCallStarted` 之前）做，park 掉的
         // 调用才不会在历史里留下一条没有结果的 tool_call。
@@ -1437,6 +1448,11 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         registry.register(Arc::new(roostbot_tools::AskUser::new()));
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
         let toolset = turn_tools.narrow(registry);
+        // 后台子代理没有人能回答问题卡：`ask_user` 从工具面移除（issue #309）。
+        // 中间件层的 `BackgroundToolGate` 是第二道闸（模型硬调也能拿到明确错误）。
+        if background_subagent {
+            toolset.unregister(roostbot_agent::hygiene::ASK_USER_TOOL);
+        }
         // T4：直接工具面。顺序是刻意的——**身份窄化之后**才并入 direct 工具，
         // 之后才是 PTC 二次装配（PTC 的 SDK 只导出本回合真正允许的工具，所以
         // direct 工具必须先就位）。`mcp_direct` 内部用
@@ -2272,6 +2288,7 @@ mod tests {
                 fallbacks: Vec::new(),
                 // 这条测试路径是普通线程（不是子代理）：没有角色预设。
                 role: None,
+                background_subagent: false,
             },
         );
     }
@@ -2497,6 +2514,7 @@ mod tests {
                 usage_source: None,
                 fallbacks: Vec::new(),
                 role: None,
+                background_subagent: false,
             },
         );
         wait_finished(&store, parent_thread).await;
