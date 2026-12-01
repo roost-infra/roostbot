@@ -745,6 +745,38 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/workflows"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workflows/runs/{run_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workflows/runs/{run_id}/cancel"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workflows/runs/{run_id}/events"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workflows/{name}"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/workflows/{name}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/workflows/{name}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workflows/{name}/run"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/mcp/vault/secrets"
   },
   {
@@ -1558,5 +1590,33 @@
   {
     "method": "GET",
     "path": "/api/v1/workspaces/{workspace_id}/chart-annotations"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/github/connection"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/github/connection"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/github/connection"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/github/repos/{owner}/{repo}/pull-requests"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/github/repos/{owner}/{repo}/pull-requests/{number}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/github/repos/{owner}/{repo}/pull-requests/{number}/comments"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/github/repos/{owner}/{repo}/pull-requests/{number}/task"
   }
 ]
