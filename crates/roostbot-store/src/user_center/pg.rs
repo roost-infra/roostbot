@@ -7,15 +7,16 @@
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use roostbot_db::{
-    AvatarRepo, HoldingRepo, HoldingRow, ThreadEventRepo, ThreadEventRow, WatchlistItemRow,
-    WatchlistRepo, WatchlistRow,
+    AvatarRepo, HoldingRepo, HoldingRow, PushDeviceRepo, PushDeviceRow, PushDeviceUpsertRow,
+    ThreadEventRepo, ThreadEventRow, WatchlistItemRow, WatchlistRepo, WatchlistRow,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    HoldingPatch, HoldingRecord, NewHolding, NewThreadEvent, ThreadEventKind, ThreadEventRecord,
-    UserCenterError, UserCenterStore, WatchlistItemRecord, WatchlistRecord,
+    HoldingPatch, HoldingRecord, NewHolding, NewPushDevice, NewThreadEvent, PushDeviceRecord,
+    ThreadEventKind, ThreadEventRecord, UserCenterError, UserCenterStore, WatchlistItemRecord,
+    WatchlistRecord,
 };
 
 #[derive(Debug, Clone)]
@@ -83,6 +84,32 @@ fn event_record(row: ThreadEventRow) -> ThreadEventRecord {
         payload: row.payload,
         created_at: fmt_time(row.created_at),
     }
+}
+
+fn push_device_record(row: PushDeviceRow) -> PushDeviceRecord {
+    PushDeviceRecord {
+        id: row.id.to_string(),
+        fingerprint: row.fingerprint,
+        platform: row.platform,
+        device_name: row.device_name,
+        app_version: row.app_version,
+        created_at: fmt_time(row.created_at),
+        updated_at: fmt_time(row.updated_at),
+    }
+}
+
+fn upserted_push_device(row: PushDeviceUpsertRow) -> (PushDeviceRecord, bool) {
+    let created = row.inserted;
+    let record = PushDeviceRecord {
+        id: row.id.to_string(),
+        fingerprint: row.fingerprint,
+        platform: row.platform,
+        device_name: row.device_name,
+        app_version: row.app_version,
+        created_at: fmt_time(row.created_at),
+        updated_at: fmt_time(row.updated_at),
+    };
+    (record, created)
 }
 
 #[async_trait]
@@ -359,6 +386,51 @@ impl UserCenterStore for PgUserCenterStore {
 
     async fn avatar_path(&self, user_id: &str) -> Result<Option<String>, UserCenterError> {
         AvatarRepo::path(&self.pool, user_id)
+            .await
+            .map_err(|err| unavailable(&err))
+    }
+
+    async fn list_push_devices(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<PushDeviceRecord>, UserCenterError> {
+        PushDeviceRepo::list(&self.pool, user_id)
+            .await
+            .map(|rows| rows.into_iter().map(push_device_record).collect())
+            .map_err(|err| unavailable(&err))
+    }
+
+    async fn upsert_push_device(
+        &self,
+        user_id: &str,
+        device: NewPushDevice,
+    ) -> Result<(PushDeviceRecord, bool), UserCenterError> {
+        PushDeviceRepo::upsert(
+            &self.pool,
+            Uuid::now_v7(),
+            user_id,
+            &device.token_sha256,
+            &device.token_sealed,
+            &device.fingerprint,
+            &device.platform,
+            &device.device_name,
+            &device.app_version,
+        )
+        .await
+        .map(upserted_push_device)
+        .map_err(|err| unavailable(&err))
+    }
+
+    async fn delete_push_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<bool, UserCenterError> {
+        // 非 UUID / 别人的 id 都按"不存在"处理（404），不泄露存在性。
+        let Ok(id) = Uuid::parse_str(device_id) else {
+            return Ok(false);
+        };
+        PushDeviceRepo::delete(&self.pool, user_id, id)
             .await
             .map_err(|err| unavailable(&err))
     }

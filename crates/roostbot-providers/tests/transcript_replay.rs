@@ -166,6 +166,7 @@ fn items_from(frames: &[Frame]) -> Vec<Item> {
             | Notification::Retry { .. }
             // issue #187：降级是回合内的事实，不是历史 item（与 `retry` 同口径）。
             | Notification::ModelFallback { .. }
+            | Notification::Provenance(_)
             | Notification::TurnCompleted { .. }
             // issue #180：workflow 生命周期帧不进 chat items。
             | Notification::WorkflowStarted { .. }

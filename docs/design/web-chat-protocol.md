@@ -46,10 +46,11 @@ SubAgentStatus · SubAgentDone
 | `model_fallback` | `model_fallback`（瞬时帧）| issue #187：主模型失败后切链 |
 | `model_retry` | 无（我们发的是 `retry`，回合已结束）| 语义不同，见 ADR 0023 / 0031 |
 | `task_steering_accepted` | 子代理没有 steering | 恒不发 |
-| `provenance` | 我们没有 provenance 记录 | 恒不发 |
+| `provenance` | `AgentEvent::Provenance`（#325）| 工具成功后发；一条来源一帧，不落 item |
 | `subagent_started` / `subagent_status` / `subagent_done` | `SubAgent*`（#306）| 任务卡片建卡/收口；tool/message 复用上面三行并盖 `agent` |
 
-**13 直接映射 · 1 瞬时帧 · 3 合成 · 2 不发（UI 自动降级）。**
+**provenance 已由 #325 补上（工具成功后由运行层发，一条来源一帧）；仍恒不发的
+只有 `task_steering_accepted`，`model_retry` 与我们 `retry` 语义不同（见下）。**
 
 `model_fallback` 是**回合内**的事实（issue #187 / ADR 0031）：帧形状与前端
 `ModelFallbackEvent`（`apps/web/src/types/sse.ts`）逐字对齐，字段为

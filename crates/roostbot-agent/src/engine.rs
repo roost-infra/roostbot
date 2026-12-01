@@ -965,7 +965,7 @@ impl Engine {
                     // 拒绝理由（作为失败结果）。守卫自己不做 IO，用现成的
                     // `ToolError` 形状收口，不另开一条"合成结果"的旁路。
                     Flow::Refuse { reason } => {
-                        let refused: Result<ToolOutput, ToolError> = Err(ToolError::coded(
+                        let refused: Result<ToolRun, ToolError> = Err(ToolError::coded(
                             crate::hygiene::REPEAT_CALL_REFUSED,
                             reason,
                         ));
@@ -1090,7 +1090,10 @@ impl Engine {
                 };
 
                 match result {
-                    Ok(mut output) => {
+                    Ok(ToolRun {
+                        mut output,
+                        provenance,
+                    }) => {
                         // 工具成功之后、结果进历史之前跑 `after_tool`：中间件可以
                         // 往 `output` 里追加一段回给模型的内容（例如 verify 的编译
                         // 检查结果），事件与 `tool_result` 用的都是追加后的版本。
@@ -1098,9 +1101,14 @@ impl Engine {
                             .middlewares
                             .after_tool(ctx, &call.id, &mut output)
                             .await;
-                        // 工具捎带的事件（计划更新等）先发，再发结果。
+                        // 工具捎带的事件（计划更新等）先发，再发来源，最后发结果。
                         for event in output.events.clone() {
                             ctx.emit(event);
+                        }
+                        if !provenance.is_empty() {
+                            ctx.emit(AgentEvent::Provenance {
+                                records: provenance,
+                            });
                         }
                         ctx.emit(AgentEvent::ToolCallFinished(ToolOutcome {
                             call_id: call.id.clone(),
@@ -1545,9 +1553,14 @@ impl Engine {
             };
 
             match result {
-                Ok(output) => {
+                Ok(ToolRun { output, provenance }) => {
                     for event in output.events.clone() {
                         ctx.emit(event);
+                    }
+                    if !provenance.is_empty() {
+                        ctx.emit(AgentEvent::Provenance {
+                            records: provenance,
+                        });
                     }
                     ctx.emit(AgentEvent::ToolCallFinished(ToolOutcome {
                         call_id: call.id.clone(),
@@ -1673,7 +1686,16 @@ struct StreamedResponse {
 /// 已经 spawn、等待按序收货的工具调用。
 struct DispatchedTool {
     call: ToolCall,
-    handle: JoinHandle<Result<ToolOutput, ToolError>>,
+    handle: JoinHandle<Result<ToolRun, ToolError>>,
+}
+
+/// 一次成功工具调用的结果 + 运行层收集到的来源（issue #325）。
+///
+/// 来源在**逐出大结果之前**从完整输出里算出来，所以 `result_sha256` / 摘要
+/// 描述的是工具真正返回的内容，而不是被替换后的占位文本。
+struct ToolRun {
+    output: ToolOutput,
+    provenance: Vec<crate::event::ProvenanceRecord>,
 }
 
 /// 中止还没收尾的工具 task（取消 / 提前收尾时用）。
@@ -1697,19 +1719,38 @@ async fn execute_tool(
     timeout: Duration,
     telemetry: &Telemetry,
     evictor: Option<Arc<dyn crate::hygiene::LargeResultEvictor>>,
-) -> Result<ToolOutput, ToolError> {
+) -> Result<ToolRun, ToolError> {
     // 真工具走注册名（低基数）；工具面外的调用记 `unknown`，不把模型给的
     // 任意字符串写进 span/metric label。
     let label = tool.as_ref().map_or("unknown", |_| name.as_str());
+    // MCP 直接工具要按原始 server 名归属来源；`mcp_server_name` 在工具被
+    // move 进 future 之前取，之后只剩线上名（已规范化）。
+    let mcp_server = tool
+        .as_ref()
+        .and_then(|tool| tool.mcp_server_name())
+        .map(str::to_owned);
+    // 来源收集需要参数；工具会消费 `args`，先留一份（web_search 只用于指纹 +
+    // 回显 query，MCP 只用于指纹）。
+    let provenance_args = args.clone();
     let span = tracing::info_span!("tool.call", tool = %label);
     let started = Instant::now();
     let result = execute_tool_inner(tool, &name, ctx, args, timeout)
         .instrument(span)
         .await;
-    // 大结果逐出（issue #189）：在**唯一**的工具出口动手，所以主循环与续跑
-    // 两条路径口径一致。只看成功结果——失败结果本身就是一句话，不会撑爆上下文。
+    // 来源在逐出之前从完整输出里算；大结果逐出（issue #189）在**唯一**的工具
+    // 出口动手，所以主循环与续跑两条路径口径一致。只看成功结果——失败结果本身
+    // 就是一句话，不会撑爆上下文。
     let result = result.map(|output| {
-        crate::hygiene::evict_large_result(evictor.as_deref(), &ctx.call_id, label, output)
+        let provenance = crate::provenance::collect(
+            &name,
+            mcp_server.as_deref(),
+            &ctx.call_id,
+            &provenance_args,
+            &output,
+        );
+        let output =
+            crate::hygiene::evict_large_result(evictor.as_deref(), &ctx.call_id, label, output);
+        ToolRun { output, provenance }
     });
     telemetry.tool_call(label, result.is_ok());
     telemetry.tool_duration(label, started.elapsed().as_secs_f64());

@@ -4,7 +4,8 @@
 > `docs/contracts/api-v1.md`（那份是全局约定，改动要走 ADR）。
 > 路由真相仍是 `crates/roostbot-api/src/routes/{users,user_center}.rs` 的 `ROUTES`。
 >
-> 迁移：`crates/roostbot-db/migrations/0022_user_center.sql`。
+> 迁移：`crates/roostbot-db/migrations/0022_user_center.sql` +
+> `0093_push_devices.sql`（推送设备，issue #325）。
 > 存储：`roostbot_store::UserCenterStore`（`Stores::user_center`）。
 
 ## 0. 通用
@@ -167,3 +168,24 @@ User 对象（与批次 2 的 `GET /users/me` 一致）：
 - 只返回本人的事件（`where user_id = $1`），越权不会漏数据。
 - 写入是**尽力而为**：feed 不是真相（真相是 items，ADR 0003），写失败只记日志，
   不影响回合。
+
+## 7. 推送设备（issue #325）
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| GET | `/api/v1/users/me/push-devices` | — | `{devices: [PushDevice]}` |
+| POST | `/api/v1/users/me/push-devices` | `{token, platform?, device_name?, app_version?}`（`device_token` 是别名） | `201` 新建 / **`200` 已存在** PushDevice + `Content-Location` |
+| DELETE | `/api/v1/users/me/push-devices/{device_id}` | — | `204`；越权 / 不存在 **404** `push_device_not_found` |
+
+```jsonc
+// PushDevice：只有指纹，明文 token 与密文都不回显
+{ "id": "...", "fingerprint": "sha256:0123456789abcdef",
+  "platform": "ios", "device_name": "Alice 的 iPhone", "app_version": "1.2.3",
+  "created_at": "...", "updated_at": "..." }
+```
+
+- `token` 去空白后 1–4096 字符、不能含空白，否则 **400**。
+- 落库前经 `SecretBox` 封装（AES-256-GCM）；`token_sha256`（完整 64 hex）
+  只用于幂等判重。`unique (user_id, token_sha256)` 保证同一用户同一 token
+  只有一行：重复注册走 `on conflict do update`，返回原 `id` 与 `200`。
+- 归属过滤在存储层（每个方法都带 `user_id`）；删除别人的 id 与不存在同形。
