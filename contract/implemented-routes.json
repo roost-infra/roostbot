@@ -1112,12 +1112,36 @@
     "path": "/api/v1/knowledge/notes/{*path}"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/knowledge/notes/rename"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/knowledge/notes/{*path}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/knowledge/notes/{*path}"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/knowledge/search"
   },
   {
     "method": "GET",
     "path": "/api/v1/knowledge/related"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/knowledge/backlinks"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/knowledge/graph"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/knowledge/reconcile"
   },
   {
     "method": "GET",
