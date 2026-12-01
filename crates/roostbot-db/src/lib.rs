@@ -61,8 +61,8 @@ pub use repo::threads::{
     ForkResult, ForkSourceRow, RewindResult, ThreadCursor, ThreadRepo, ThreadRow,
 };
 pub use repo::user_center::{
-    AvatarRepo, HoldingRepo, HoldingRow, ThreadEventRepo, ThreadEventRow, WatchlistItemRow,
-    WatchlistRepo, WatchlistRow,
+    AvatarRepo, HoldingRepo, HoldingRow, PushDeviceRepo, PushDeviceRow, PushDeviceUpsertRow,
+    ThreadEventRepo, ThreadEventRow, WatchlistItemRow, WatchlistRepo, WatchlistRow,
 };
 pub use repo::users::{
     ApiKeyRepo, ApiKeyRow, PreferencesRepo, TradingPermissionRepo, TradingPermissionRow, UserRepo,

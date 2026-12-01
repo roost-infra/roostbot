@@ -12,8 +12,8 @@ use chrono::{SecondsFormat, Utc};
 use uuid::Uuid;
 
 use super::{
-    HoldingPatch, HoldingRecord, NewHolding, NewThreadEvent, ThreadEventRecord, UserCenterError,
-    UserCenterStore, WatchlistItemRecord, WatchlistRecord,
+    HoldingPatch, HoldingRecord, NewHolding, NewPushDevice, NewThreadEvent, PushDeviceRecord,
+    ThreadEventRecord, UserCenterError, UserCenterStore, WatchlistItemRecord, WatchlistRecord,
 };
 
 #[derive(Debug, Default)]
@@ -29,6 +29,8 @@ struct Inner {
     events: Vec<(String, ThreadEventRecord)>,
     next_event_id: i64,
     avatars: HashMap<String, String>,
+    /// `(user_id, token_sha256, token_sealed, record)`：与 Postgres 的唯一索引同义。
+    push_devices: Vec<(String, String, Vec<u8>, PushDeviceRecord)>,
 }
 
 impl MemoryUserCenterStore {
@@ -403,6 +405,78 @@ impl UserCenterStore for MemoryUserCenterStore {
     async fn avatar_path(&self, user_id: &str) -> Result<Option<String>, UserCenterError> {
         let inner = self.inner.lock().expect("用户中心存储锁未被毒化");
         Ok(inner.avatars.get(user_id).cloned())
+    }
+
+    async fn list_push_devices(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<PushDeviceRecord>, UserCenterError> {
+        let inner = self.inner.lock().expect("用户中心存储锁未被毒化");
+        let mut devices: Vec<PushDeviceRecord> = inner
+            .push_devices
+            .iter()
+            .filter(|(owner, _, _, _)| owner == user_id)
+            .map(|(_, _, _, record)| record.clone())
+            .collect();
+        // 与 Postgres 的 `order by created_at desc, id` 一致（id 相同时升序）。
+        devices.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(devices)
+    }
+
+    async fn upsert_push_device(
+        &self,
+        user_id: &str,
+        device: NewPushDevice,
+    ) -> Result<(PushDeviceRecord, bool), UserCenterError> {
+        let mut inner = self.inner.lock().expect("用户中心存储锁未被毒化");
+        if let Some((_, _, sealed, record)) = inner
+            .push_devices
+            .iter_mut()
+            .find(|(owner, sha, _, _)| owner == user_id && *sha == device.token_sha256)
+        {
+            *sealed = device.token_sealed;
+            record.fingerprint = device.fingerprint;
+            record.platform = device.platform;
+            record.device_name = device.device_name;
+            record.app_version = device.app_version;
+            record.updated_at = now_rfc3339();
+            return Ok((record.clone(), false));
+        }
+        let now = now_rfc3339();
+        let record = PushDeviceRecord {
+            id: new_id(),
+            fingerprint: device.fingerprint,
+            platform: device.platform,
+            device_name: device.device_name,
+            app_version: device.app_version,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        inner.push_devices.push((
+            user_id.to_owned(),
+            device.token_sha256,
+            device.token_sealed,
+            record.clone(),
+        ));
+        Ok((record, true))
+    }
+
+    async fn delete_push_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<bool, UserCenterError> {
+        let mut inner = self.inner.lock().expect("用户中心存储锁未被毒化");
+        let before = inner.push_devices.len();
+        inner
+            .push_devices
+            .retain(|(owner, _, _, record)| !(owner == user_id && record.id == device_id));
+        Ok(inner.push_devices.len() != before)
     }
 }
 

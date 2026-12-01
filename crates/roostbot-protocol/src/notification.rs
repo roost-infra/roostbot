@@ -9,6 +9,47 @@ use serde::{Deserialize, Serialize};
 use crate::item::{Item, TurnStatus};
 use roostbot_core::ItemId;
 
+/// 一条来源记录（issue #325），随 `provenance` 帧平铺在线路上。
+///
+/// 字段与前端 `apps/web/src/types/sse.ts` 的 `ProvenanceEvent` 逐字对齐；
+/// `url` / `sha256` / `retrieved_at` 是 issue #325 列出的直白别名，与
+/// `identifier` / `result_sha256` / `timestamp` 同值（前端不读，也不会因此
+/// 破坏 dedup）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProvenanceRecord {
+    pub record_id: String,
+    /// 来源 agent：`main` / `task:{id}`；未知时缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub timestamp: String,
+    pub source_type: String,
+    pub identifier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_fingerprint: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieved_at: Option<String>,
+}
+
 /// 通知。序列化后是 `{"type": "...", ...}`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -128,6 +169,12 @@ pub enum Notification {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_provider: Option<String>,
     },
+    /// 工具成功调用命中的一个来源（issue #325）。
+    ///
+    /// **瞬时传输帧**：不落 item、不进模型上下文，但会进入 run 的帧回放缓冲
+    /// （SSE 重连 `Last-Event-ID` 能补到同一批记录）。前端按 `record_id` +
+    /// `(source_type, identifier)` 去重；`web_search` 一次调用会发多条。
+    Provenance(ProvenanceRecord),
     /// Workflow run 开始（issue #180）。
     ///
     /// 这些帧与回合帧共用同一条 SSE 传输与游标，但**不是** item：workflow
@@ -342,6 +389,7 @@ impl Notification {
             Self::InboxSpliced { .. } => "inbox_spliced",
             Self::Retry { .. } => "retry",
             Self::ModelFallback { .. } => "model_fallback",
+            Self::Provenance(_) => "provenance",
             Self::WorkflowStarted { .. } => "workflow_started",
             Self::WorkflowStepStarted { .. } => "workflow_step_started",
             Self::WorkflowStepDone { .. } => "workflow_step_done",

@@ -221,6 +221,18 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/users/me/push-devices"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/users/me/push-devices"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/users/me/push-devices/{device_id}"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/users/me/portfolio"
   },
   {

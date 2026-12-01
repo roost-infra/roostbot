@@ -384,3 +384,101 @@ impl AvatarRepo {
             .map(Option::flatten)
     }
 }
+
+// ---------------------------------------------------------------- 推送设备
+
+/// 一个推送设备行（**不含** token 明文 / 密文）。
+#[derive(Debug, Clone, FromRow)]
+pub struct PushDeviceRow {
+    pub id: Uuid,
+    pub fingerprint: String,
+    pub platform: String,
+    pub device_name: String,
+    pub app_version: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// upsert 的结果：行 + 这次是否真的插入了新行。
+#[derive(Debug, Clone, FromRow)]
+pub struct PushDeviceUpsertRow {
+    pub id: Uuid,
+    pub fingerprint: String,
+    pub platform: String,
+    pub device_name: String,
+    pub app_version: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// `true` = insert；`false` = 撞唯一索引后走了 update。
+    pub inserted: bool,
+}
+
+/// 推送设备（issue #325）。
+///
+/// 并发不变量：`unique (user_id, token_sha256)` 把"同一用户同一 token"折叠成一行；
+/// upsert 用数据库的 `on conflict do update` 完成，不在应用层先查后写。
+#[derive(Debug, Clone, Default)]
+pub struct PushDeviceRepo;
+
+impl PushDeviceRepo {
+    pub async fn list(pool: &PgPool, user_id: &str) -> Result<Vec<PushDeviceRow>, sqlx::Error> {
+        sqlx::query_as::<_, PushDeviceRow>(
+            "select id, fingerprint, platform, device_name, app_version, created_at, updated_at \
+             from push_devices where user_id = $1 order by created_at desc, id",
+        )
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 幂等注册。`xmax = 0` 是 PostgreSQL 的"这一行来自 insert 而不是 update"
+    /// 判据；它只影响返回状态码（201 / 200），不影响唯一性。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert(
+        pool: &PgPool,
+        id: Uuid,
+        user_id: &str,
+        token_sha256: &str,
+        token_sealed: &[u8],
+        fingerprint: &str,
+        platform: &str,
+        device_name: &str,
+        app_version: &str,
+    ) -> Result<PushDeviceUpsertRow, sqlx::Error> {
+        sqlx::query_as::<_, PushDeviceUpsertRow>(
+            "insert into push_devices \
+                 (id, user_id, token_sha256, token_sealed, fingerprint, platform, device_name, app_version) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8) \
+             on conflict (user_id, token_sha256) do update set \
+                 token_sealed = excluded.token_sealed, \
+                 fingerprint = excluded.fingerprint, \
+                 platform = excluded.platform, \
+                 device_name = excluded.device_name, \
+                 app_version = excluded.app_version, \
+                 updated_at = now() \
+             returning id, fingerprint, platform, device_name, app_version, created_at, updated_at, \
+                 (xmax = 0) as inserted",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(token_sha256)
+        .bind(token_sealed)
+        .bind(fingerprint)
+        .bind(platform)
+        .bind(device_name)
+        .bind(app_version)
+        .fetch_one(pool)
+        .await
+    }
+
+    /// `true` = 真删掉了一行。别人的 / 不存在的 id 都删不到。
+    pub async fn delete(pool: &PgPool, user_id: &str, id: Uuid) -> Result<bool, sqlx::Error> {
+        let affected = sqlx::query("delete from push_devices where id = $1 and user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+}

@@ -161,6 +161,33 @@ pub struct NewThreadEvent<'a> {
     pub payload: Value,
 }
 
+/// 一个已注册的推送设备。**只含指纹，不含 token 明文或密文。**
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushDeviceRecord {
+    pub id: String,
+    /// `sha256:<16 hex>`；token 的短指纹（对外的唯一身份）。
+    pub fingerprint: String,
+    pub platform: String,
+    pub device_name: String,
+    pub app_version: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 注册 / 更新一个推送设备。
+///
+/// `token_sealed` 是 `SecretBox` 的封装结果，只落库、
+/// 绝不回显；`token_sha256` 是完整 token 的 SHA-256（hex），用于同一用户内的幂等判重。
+#[derive(Debug, Clone)]
+pub struct NewPushDevice {
+    pub token_sha256: String,
+    pub token_sealed: Vec<u8>,
+    pub fingerprint: String,
+    pub platform: String,
+    pub device_name: String,
+    pub app_version: String,
+}
+
 /// 用户中心（进阶）存储接口。
 ///
 /// 写方法假定用户行已存在（API 层先 `UserStore::get_or_create`），
@@ -278,4 +305,27 @@ pub trait UserCenterStore: Send + Sync + std::fmt::Debug {
     ) -> Result<(), UserCenterError>;
 
     async fn avatar_path(&self, user_id: &str) -> Result<Option<String>, UserCenterError>;
+
+    // ------------------------------------------------------------ 推送设备
+
+    /// 本人的设备，按注册时间倒序。
+    async fn list_push_devices(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<PushDeviceRecord>, UserCenterError>;
+
+    /// **幂等注册**：同一用户同一 token 已存在时更新元数据并返回 `false`，
+    /// 新建返回 `true`。唯一性由 `(user_id, token_sha256)` 保证。
+    async fn upsert_push_device(
+        &self,
+        user_id: &str,
+        device: NewPushDevice,
+    ) -> Result<(PushDeviceRecord, bool), UserCenterError>;
+
+    /// `true` = 真删掉了一行（别人的 / 不存在的 id 都返回 `false`）。
+    async fn delete_push_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<bool, UserCenterError>;
 }

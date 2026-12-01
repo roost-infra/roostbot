@@ -27,6 +27,55 @@ pub enum AgentStatus {
     Interrupted,
 }
 
+/// 工具调用命中的一个**来源**（issue #325）。
+///
+/// 运行层在工具成功返回后收集，映射层逐条展开成前端 `provenance` 事件。
+/// **不是 item**：它不参与模型上下文，也不写 `items` 历史；只走 SSE 传输层。
+/// 字段与 `apps/web/src/types/sse.ts` 的 `ProvenanceEvent` 对齐，另带 issue #325
+/// 列的 `url` / `sha256` / `retrieved_at` 三个直白别名。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProvenanceRecord {
+    /// 对外稳定 id（UUID v7）。
+    pub record_id: String,
+    /// 采集时刻（RFC 3339，UTC）。
+    pub timestamp: String,
+    /// `web_search` / `web_fetch` / `mcp_tool` / …
+    pub source_type: String,
+    /// 来源唯一标识：URL / `server:tool` / 路径。
+    pub identifier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// 与 `identifier` 同值的 URL（web 来源）；非 URL 来源为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// 来源类型内的数据种类 slug（前端 Sources 面板的分组提示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// 参数指纹（`{"sha256": "..."}`）：前端 `mcp_tool` 的 dedup 判别。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_fingerprint: Option<serde_json::Value>,
+    /// 工具参数（只在确认安全时填；凭据类工具不填）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Value>,
+    /// 结果内容 SHA-256（与 `sha256` 同值，前端消费这个字段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_snippet: Option<String>,
+    /// issue #325 的直白字段名：与 `result_sha256` 同值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// issue #325 的直白字段名：与 `timestamp` 同值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieved_at: Option<String>,
+}
+
 /// 一次工具调用的结果摘要（完整结果在 transcript 里）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutcome {
@@ -64,6 +113,13 @@ pub enum AgentEvent {
         args: serde_json::Value,
     },
     ToolCallFinished(ToolOutcome),
+    /// 工具成功后由运行层收集到的来源（issue #325）。
+    ///
+    /// 一条内部事件可以带多条记录（`web_search` 一次返回多个 URL），映射层按
+    /// 记录逐条发 `provenance` 帧。**不落 item**，只走传输层。
+    Provenance {
+        records: Vec<ProvenanceRecord>,
+    },
     /// 计划更新（整表替换）。
     PlanUpdated {
         steps: Vec<crate::plan::PlanStep>,
