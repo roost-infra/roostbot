@@ -26,8 +26,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use roostbot_exec::{
     EnvProvider, EnvUpdate, ExecError, ExecRequest, ExecResult, ExecServer, FileInfo,
     FileTransferProvider, MetricsProvider, RecoveryProvider, SandboxFailureKind, SandboxHandle,
-    SandboxMetrics, SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, SessionCommand,
-    SessionLogs, SessionProvider, classify_exec_error, map_workspace_path, sandbox_join,
+    SandboxMetrics, SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState,
+    SessionCommand, SessionLogs, SessionProvider, classify_exec_error, map_workspace_path,
+    sandbox_join,
 };
 use roostbot_policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
@@ -744,11 +745,8 @@ fn metric_u64(value: &Value, keys: &[&str]) -> Option<u64> {
 /// `diskUsed`）与 snake_case；缺项保持 `None`，不填 0。
 #[must_use]
 pub fn parse_metrics(value: &Value) -> SandboxMetrics {
-    let cpu_count = metric_u64(
-        value,
-        &["cpuCount", "cpu_count", "cpus", "nproc"],
-    )
-    .and_then(|count| u32::try_from(count).ok());
+    let cpu_count = metric_u64(value, &["cpuCount", "cpu_count", "cpus", "nproc"])
+        .and_then(|count| u32::try_from(count).ok());
     SandboxMetrics {
         cpu_count,
         cpu_used_percent: metric_number(value, &["cpuUsedPct", "cpu_used_pct", "cpu_percent"]),
@@ -789,7 +787,12 @@ pub fn host_from_url(raw: &str) -> Option<String> {
 /// 控制面 base URL（`app.daytona.io` 之类）。**不额外发请求**。
 #[must_use]
 pub fn proxy_domain_from_value(value: &Value, base_url: &str) -> Option<String> {
-    for key in ["toolboxProxyUrl", "toolbox_proxy_url", "proxyDomain", "proxy_domain"] {
+    for key in [
+        "toolboxProxyUrl",
+        "toolbox_proxy_url",
+        "proxyDomain",
+        "proxy_domain",
+    ] {
         let Some(raw) = value.get(key).and_then(Value::as_str) else {
             continue;
         };
@@ -1126,10 +1129,7 @@ impl DaytonaClient {
     }
 
     async fn delete_session(&self, id: &str, session_id: &str) -> Result<(), ExecError> {
-        let path = format!(
-            "/process/session/{}",
-            path_segment(session_id.trim())
-        );
+        let path = format!("/process/session/{}", path_segment(session_id.trim()));
         let url = self.toolbox_api(id, &path).await?;
         // 会话已经不在了也算删好（幂等）。
         tolerate_gone(
@@ -1147,10 +1147,7 @@ impl DaytonaClient {
         run_async: bool,
     ) -> Result<SessionCommand, ExecError> {
         let command = shell_join(argv)?;
-        let path = format!(
-            "/process/session/{}/exec",
-            path_segment(session_id.trim())
-        );
+        let path = format!("/process/session/{}/exec", path_segment(session_id.trim()));
         let url = self.toolbox_api(id, &path).await?;
         let value = self
             .send_json(
@@ -1748,7 +1745,10 @@ impl FileTransferProvider for DaytonaFileTransfer {
         if path.is_empty() {
             return Err(fatal("路径为空"));
         }
-        let url = self.client.toolbox_api(&handle.id, "/files/download").await?;
+        let url = self
+            .client
+            .toolbox_api(&handle.id, "/files/download")
+            .await?;
         let response = self
             .client
             .send(
@@ -1758,7 +1758,10 @@ impl FileTransferProvider for DaytonaFileTransfer {
             )
             .await?;
         // `.bytes()` 不经过 UTF-8：截图 / zip / 二进制制品按原字节返回。
-        let bytes = response.bytes().await.map_err(|err| transport_error(&err))?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| transport_error(&err))?;
         Ok(bytes.to_vec())
     }
 
@@ -1775,7 +1778,10 @@ impl FileTransferProvider for DaytonaFileTransfer {
         if !policy.allows_write(path) {
             return Err(ExecError::Denied(format!("当前沙箱策略不允许写 {path}")));
         }
-        let url = self.client.toolbox_api(&handle.id, "/files/upload-v2").await?;
+        let url = self
+            .client
+            .toolbox_api(&handle.id, "/files/upload-v2")
+            .await?;
         let form = reqwest::multipart::Form::new().part(
             "file",
             reqwest::multipart::Part::bytes(bytes.to_vec()).file_name("contents"),
@@ -4591,41 +4597,40 @@ mod tests {
     /// 会话能力：五个动作都落到 toolbox 的文档端点，argv 仍是 argv 语义。
     #[tokio::test]
     async fn session_capability_hits_the_documented_toolbox_endpoints() {
-        let server = FakeHttpServer::start(
-            |request| match (request.method.as_str(), request.path_only()) {
-                ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
-                    FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
-                }
-                ("POST", "/toolbox/sb-1/process/session") => FakeResponse::empty(201),
-                ("GET", "/toolbox/sb-1/process/session") => FakeResponse::json(
-                    200,
-                    r#"[{"sessionId":"sess/1"},{"id":"s2"}]"#,
-                ),
-                ("POST", "/toolbox/sb-1/process/session/sess%2F1/exec") => {
-                    FakeResponse::json(200, r#"{"cmdId":"cmd-1","exitCode":0}"#)
-                }
-                ("GET", "/toolbox/sb-1/process/session/sess%2F1/command/cmd-1/logs") => {
-                    FakeResponse::json(
-                        200,
-                        r#"{"output":"done","stdout":"out","stderr":"err"}"#,
-                    )
-                }
-                ("GET", "/toolbox/sb-1/process/session/sess%2F1/command/cmd-1") => {
-                    FakeResponse::json(200, r#"{"cmdId":"cmd-1","exitCode":3}"#)
-                }
-                ("DELETE", "/toolbox/sb-1/process/session/sess%2F1") => FakeResponse::empty(204),
-                _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
-            },
-        )
-        .await
-        .unwrap();
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("POST", "/toolbox/sb-1/process/session") => FakeResponse::empty(201),
+                    ("GET", "/toolbox/sb-1/process/session") => {
+                        FakeResponse::json(200, r#"[{"sessionId":"sess/1"},{"id":"s2"}]"#)
+                    }
+                    ("POST", "/toolbox/sb-1/process/session/sess%2F1/exec") => {
+                        FakeResponse::json(200, r#"{"cmdId":"cmd-1","exitCode":0}"#)
+                    }
+                    ("GET", "/toolbox/sb-1/process/session/sess%2F1/command/cmd-1/logs") => {
+                        FakeResponse::json(
+                            200,
+                            r#"{"output":"done","stdout":"out","stderr":"err"}"#,
+                        )
+                    }
+                    ("GET", "/toolbox/sb-1/process/session/sess%2F1/command/cmd-1") => {
+                        FakeResponse::json(200, r#"{"cmdId":"cmd-1","exitCode":3}"#)
+                    }
+                    ("DELETE", "/toolbox/sb-1/process/session/sess%2F1") => {
+                        FakeResponse::empty(204)
+                    }
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
 
         let target = handle("sb-1");
         let sessions = provider(&server).sessions().unwrap();
-        sessions
-            .create_session(&target, "sess/1")
-            .await
-            .unwrap();
+        sessions.create_session(&target, "sess/1").await.unwrap();
         assert_eq!(
             sessions.list_sessions(&target).await.unwrap(),
             vec!["sess/1".to_owned(), "s2".to_owned()]
@@ -4659,10 +4664,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status.exit_code, Some(3));
-        sessions
-            .delete_session(&target, "sess/1")
-            .await
-            .unwrap();
+        sessions.delete_session(&target, "sess/1").await.unwrap();
 
         let requests = server.requests();
         let create = requests
@@ -4683,10 +4685,7 @@ mod tests {
             .find(|request| request.method == "DELETE")
             .unwrap();
         // session id 里的 `/` 必须编码，不能拼出额外的路径段。
-        assert_eq!(
-            delete.path_only(),
-            "/toolbox/sb-1/process/session/sess%2F1"
-        );
+        assert_eq!(delete.path_only(), "/toolbox/sb-1/process/session/sess%2F1");
     }
 
     /// 二进制传输：非 UTF-8 字节原样进出；写仍然过沙箱策略。
@@ -4694,8 +4693,8 @@ mod tests {
     async fn binary_file_transfer_keeps_raw_bytes_and_checks_policy() {
         let payload = vec![0x89, b'P', b'N', b'G', 0x00, 0xff, 0xfe];
         let read_payload = payload.clone();
-        let server = FakeHttpServer::start(
-            move |request| match (request.method.as_str(), request.path_only()) {
+        let server = FakeHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path_only()) {
                 ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
                     FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
                 }
@@ -4704,8 +4703,8 @@ mod tests {
                 }
                 ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(204),
                 _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
-            },
-        )
+            }
+        })
         .await
         .unwrap();
 
@@ -4738,10 +4737,7 @@ mod tests {
                 .any(|window| window == payload.as_slice()),
             "multipart 里必须包含原始字节"
         );
-        assert_eq!(
-            upload.query(),
-            Some("path=%2Fhome%2Fworkspace%2Fb.bin")
-        );
+        assert_eq!(upload.query(), Some("path=%2Fhome%2Fworkspace%2Fb.bin"));
 
         let denied = transfer
             .write_file_bytes(
@@ -4760,19 +4756,20 @@ mod tests {
     /// 运行时 env：toolbox `POST /env` 的 `{set, unset}`；secrets 明确拒绝。
     #[tokio::test]
     async fn env_update_uses_set_and_unset_and_refuses_platform_secrets() {
-        let server = FakeHttpServer::start(
-            |request| match (request.method.as_str(), request.path_only()) {
-                ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
-                    FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
-                }
-                ("POST", "/toolbox/sb-1/env") => {
-                    FakeResponse::json(200, r#"{"FOO":"bar","KEPT":"1"}"#)
-                }
-                _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
-            },
-        )
-        .await
-        .unwrap();
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("POST", "/toolbox/sb-1/env") => {
+                        FakeResponse::json(200, r#"{"FOO":"bar","KEPT":"1"}"#)
+                    }
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
 
         let target = handle("sb-1");
         let env = provider(&server).env_update().unwrap();
@@ -4842,33 +4839,31 @@ mod tests {
         assert_eq!(metrics.memory_cache_bytes, Some(256));
         assert_eq!(metrics.disk_used_bytes, Some(4000));
         assert_eq!(metrics.disk_free_bytes(), Some(6000));
-        assert_eq!(
-            metrics.sampled_at.as_deref(),
-            Some("2026-12-01T00:00:00Z")
-        );
+        assert_eq!(metrics.sampled_at.as_deref(), Some("2026-12-01T00:00:00Z"));
     }
 
     /// 错误恢复：`Gone` → 销毁旧机器 + 重建；瞬时失败不换机器。
     #[tokio::test]
     async fn recovery_rebuilds_a_gone_sandbox_and_respects_the_threshold() {
-        let server = FakeHttpServer::start(
-            |request| match (request.method.as_str(), request.path_only()) {
-                ("GET", "/sandbox/sb-old") => {
-                    FakeResponse::json(404, r#"{"message":"sandbox not found"}"#)
-                }
-                ("DELETE", "/sandbox/sb-old") => FakeResponse::empty(204),
-                // `create` 先按名字查：没有同名沙箱才新建。
-                ("GET", "/sandbox/roostbot-ws-ws-recover") => {
-                    FakeResponse::json(404, r#"{"message":"not found"}"#)
-                }
-                ("POST", "/sandbox") => {
-                    FakeResponse::json(201, r#"{"id":"sb-new","state":"started"}"#)
-                }
-                _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
-            },
-        )
-        .await
-        .unwrap();
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/sb-old") => {
+                        FakeResponse::json(404, r#"{"message":"sandbox not found"}"#)
+                    }
+                    ("DELETE", "/sandbox/sb-old") => FakeResponse::empty(204),
+                    // `create` 先按名字查：没有同名沙箱才新建。
+                    ("GET", "/sandbox/roostbot-ws-ws-recover") => {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                    ("POST", "/sandbox") => {
+                        FakeResponse::json(201, r#"{"id":"sb-new","state":"started"}"#)
+                    }
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
 
         let mut spec = SandboxSpec::new("ws-recover");
         spec.ready_timeout_ms = 500;
@@ -4880,7 +4875,8 @@ mod tests {
         assert!(
             requests
                 .iter()
-                .any(|request| request.method == "DELETE" && request.path_only() == "/sandbox/sb-old"),
+                .any(|request| request.method == "DELETE"
+                    && request.path_only() == "/sandbox/sb-old"),
             "重建前必须销毁旧沙箱: {requests:?}"
         );
         assert!(
