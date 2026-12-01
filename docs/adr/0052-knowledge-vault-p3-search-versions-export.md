@@ -25,7 +25,9 @@
      单篇 markdown（`text/markdown; charset=utf-8` + attachment）。
    版本接口用 query 传 `path`、恢复用固定子路径，都是因为 axum/matchit 的
    wildcard 必须是最后一段（同 ADR 0051 的 rename）。
-4. 整库 tar 由本模块手写 ustar 头生成，**不新增依赖**；导出只读文件，不碰索引。
+4. 整库 tar 用已声明的 `tar` 依赖生成（ustar 头，超长路径走 GNU long name
+   扩展），**不新增依赖**；无法编码的路径明确报错，不生成有损归档。导出只读
+   文件，不碰索引。
 
 ## 为什么
 

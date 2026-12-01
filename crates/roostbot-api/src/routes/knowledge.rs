@@ -1663,7 +1663,7 @@ pub async fn export(
         Err(err) => return Err(map_file_error(err)),
     };
 
-    let mut archive = Vec::new();
+    let mut archive = tar::Builder::new(Vec::new());
     let mut files = 0usize;
     for entry in listing
         .entries
@@ -1687,11 +1687,14 @@ pub async fn export(
             &format!("{KNOWLEDGE_DIR}/{}", entry.path),
             &bytes,
             mtime,
-        );
+        )
+        .map_err(|_| ApiError::Internal("生成归档失败".to_owned()))?;
         files += 1;
     }
-    // 两个 512 字节的零块是 tar 的结束标记。
-    archive.extend_from_slice(&[0u8; 1024]);
+    // `into_inner` 会补上 tar 结束标记的两个 512 字节零块。
+    let archive = archive
+        .into_inner()
+        .map_err(|_| ApiError::Internal("生成归档失败".to_owned()))?;
 
     let length = archive.len();
     let mut response = Response::new(Body::from(archive));
@@ -1748,67 +1751,23 @@ fn attachment_response(bytes: Vec<u8>, filename: &str, content_type: &'static st
     response
 }
 
-/// 往 ustar 归档里追加一个文件（512 字节头 + 数据 + 512 对齐）。
+/// 往 tar 归档里追加一个文件。
 ///
-/// 手写 ustar 而不是引入 tar/zip 依赖：归档只是导出功能的一层封装，
-/// 头字段固定、无需压缩（AGENTS.md：不引入新依赖）。
-fn append_tar_entry(out: &mut Vec<u8>, name: &str, data: &[u8], mtime: u64) {
-    let mut header = [0u8; 512];
-    let (prefix, name) = split_tar_name(name);
-    header[..name.len()].copy_from_slice(name);
-    header[345..345 + prefix.len()].copy_from_slice(prefix);
-    write_tar_octal(&mut header[100..108], 0o644);
-    write_tar_octal(&mut header[108..116], 0);
-    write_tar_octal(&mut header[116..124], 0);
-    write_tar_octal(&mut header[124..136], data.len() as u64);
-    write_tar_octal(&mut header[136..148], mtime);
-    // 校验和字段先填空格，算完再写成 `6 位八进制 + NUL + 空格`。
-    header[148..156].fill(b' ');
-    header[156] = b'0';
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-    let checksum: u64 = header.iter().map(|byte| u64::from(*byte)).sum();
-    let checksum_text = format!("{checksum:06o}");
-    header[148..154].copy_from_slice(checksum_text.as_bytes());
-    header[154] = 0;
-    header[155] = b' ';
-
-    out.extend_from_slice(&header);
-    out.extend_from_slice(data);
-    let padding = (512 - data.len() % 512) % 512;
-    out.resize(out.len() + padding, 0);
-}
-
-/// tar 的 name 限 100 字节；更长时拆到 prefix（≤155 字节）字段。
-fn split_tar_name(name: &str) -> (&[u8], &[u8]) {
-    let bytes = name.as_bytes();
-    if bytes.len() <= 100 {
-        return (&[], bytes);
-    }
-    let mut split = None;
-    for index in (0..bytes.len().min(156)).rev() {
-        if bytes[index] == b'/' && bytes.len() - index - 1 <= 100 {
-            split = Some(index);
-            break;
-        }
-    }
-    match split {
-        Some(index) => (&bytes[..index], &bytes[index + 1..]),
-        // 极长且没有可拆的 `/`：截断到 100 字节（文件名仍能看出前缀）。
-        None => (&[], &bytes[..100]),
-    }
-}
-
-fn write_tar_octal(field: &mut [u8], value: u64) {
-    let width = field.len() - 1;
-    let text = format!("{value:0width$o}");
-    let text = if text.len() > width {
-        &text[text.len() - width..]
-    } else {
-        &text
-    };
-    field[..text.len()].copy_from_slice(text.as_bytes());
-    field[text.len()..].fill(0);
+/// 用已声明的 `tar` 依赖写头（`plugins_package.rs` 也在用），不新增依赖。
+/// ustar 的 name 字段限 100 字节：超长路径由 `tar` 的 GNU long name 扩展
+/// 完整保留，不做截断。无法编码的路径返回错误，不生成有损归档。
+fn append_tar_entry(
+    archive: &mut tar::Builder<Vec<u8>>,
+    name: &str,
+    data: &[u8],
+    mtime: u64,
+) -> std::io::Result<()> {
+    let mut header = tar::Header::new_ustar();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(0o644);
+    header.set_size(data.len() as u64);
+    header.set_mtime(mtime);
+    archive.append_data(&mut header, name, data)
 }
 
 /// `GET /api/v1/knowledge/backlinks?path=`：谁指向这篇 note。
@@ -2680,5 +2639,52 @@ type: note\n\
                 "{path} 的引用应被改写: {content}"
             );
         }
+    }
+
+    /// 读回 tar 里每个 entry 的路径，用来断言编码结果。
+    fn archive_names(archive: &[u8]) -> Vec<String> {
+        let mut reader = tar::Archive::new(archive);
+        reader
+            .entries()
+            .expect("读 tar")
+            .map(|entry| {
+                entry
+                    .expect("读 tar entry")
+                    .path()
+                    .expect("tar 路径")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    /// 两个只有末尾不同的超长文件名（100 个 `a` + `-1.md` / `-2.md`）不能被
+    /// 折叠成同一条路径：原来的手写 ustar 写法会截断到 100 字节导致同名碰撞。
+    #[test]
+    fn tar_archive_preserves_long_paths_without_collision() {
+        let prefix = "a".repeat(100);
+        let first = format!("knowledge/{prefix}-1.md");
+        let second = format!("knowledge/{prefix}-2.md");
+        let mut archive = tar::Builder::new(Vec::new());
+        append_tar_entry(&mut archive, &first, b"first", 1).expect("写第一个 entry");
+        append_tar_entry(&mut archive, &second, b"second", 1).expect("写第二个 entry");
+        let archive = archive.into_inner().expect("收尾");
+        assert_eq!(
+            archive_names(&archive),
+            vec![first, second],
+            "超长文件名必须完整保留且互不覆盖"
+        );
+    }
+
+    /// 短路径沿用原路径导出，不受长路径扩展影响。
+    #[test]
+    fn tar_archive_keeps_short_paths_as_is() {
+        let mut archive = tar::Builder::new(Vec::new());
+        append_tar_entry(&mut archive, "knowledge/entities/a.md", b"short", 1).expect("写 entry");
+        let archive = archive.into_inner().expect("收尾");
+        assert_eq!(
+            archive_names(&archive),
+            vec!["knowledge/entities/a.md".to_owned()]
+        );
     }
 }
