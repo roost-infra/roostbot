@@ -1298,61 +1298,83 @@ async fn automations_response_matches_fixture() {
     assert_fixture("automations", &body);
 }
 
-/// `GET /subagents` 的**空数据路径**：新库没有子代理，数组为空但外壳键都在。
+/// `GET /subagents` 是模版目录：新库也有 builtin 行（不是空数组）。
 #[tokio::test]
-async fn subagents_empty_list_matches_fixture() {
+async fn subagents_builtin_list_matches_fixture() {
     let harness = Harness::new();
     let (status, body) = harness.send("GET", "/api/v1/subagents", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["subagents"].as_array().expect("subagents 是数组");
     assert_eq!(
-        body["subagents"].as_array().map(Vec::len),
-        Some(0),
-        "新库里没有子代理: {body}"
+        rows.len(),
+        roostbot_api::subagent_roles::all().len(),
+        "builtin 目录里的每个角色都应出现: {body}"
     );
+    for row in rows {
+        assert_eq!(row["kind"], json!("base"));
+        assert_eq!(row["source"], json!("builtin"));
+        assert_eq!(row["edited"], json!(false));
+        assert!(row["base"].is_object(), "base 自己的值用于重置");
+    }
     assert_fixture("subagents", &body);
 }
 
-/// `GET /subagents` 的**非空行**：前端 `SubagentView` 的字段逐项断言。
+/// `GET /subagents` 的**用户行**：custom 与 child thread 的关系。
 ///
-/// 空数组会让 fixture 的行断言空转，所以必须真种一行；`role` / `status` /
-/// `created_at` / `summary` 来自登记表，`instructions` 来自 `persona`。
+/// child thread 只是执行实例，不能出现在模版目录里；用户新建的 custom 行
+/// 必须出现，且 `description` / `instructions` 是字符串。
 #[tokio::test]
 async fn subagents_response_matches_fixture() {
     let harness = Harness::new();
     let owner = harness.user_id().await;
-    let (parent, child, name) = harness.seed_subagent(&owner).await;
+    let (_parent, child, _name) = harness.seed_subagent(&owner).await;
+
+    let (status, created) = harness
+        .send(
+            "PUT",
+            "/api/v1/subagents/shape-custom",
+            Some(json!({
+                "version": null,
+                "fields": {
+                    "description": "形状测试",
+                    "instructions": "只做只读研究",
+                    "tools": ["web"],
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
 
     let (status, body) = harness.send("GET", "/api/v1/subagents", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["subagents"].as_array().expect("subagents 是数组");
     assert_eq!(
-        body["subagents"].as_array().map(Vec::len),
-        Some(1),
-        "种了一个子代理就必须列出一个: {body}"
+        rows.len(),
+        roostbot_api::subagent_roles::all().len() + 1,
+        "builtin + 一个 custom: {body}"
     );
-    let row = &body["subagents"][0];
-    assert_eq!(row["name"], json!(child.to_string()));
-    assert_eq!(row["thread_id"], json!(child.to_string()));
-    assert_eq!(row["parent_thread_id"], json!(parent.to_string()));
-    // 登记表事实：终态 / 角色 / 摘要 / 深度（线程列里没有这几项）。
-    assert_eq!(row["status"], json!("completed"));
-    assert_eq!(row["role"], json!("research"));
-    assert_eq!(row["depth"], json!(1));
-    assert_eq!(row["summary"], json!("结论"));
-    // dsalpha 的行字段：没有数据来源的按空值返回，不是 undefined。
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row["name"] == json!(child.to_string())),
+        "child thread 不能出现在模版目录: {body}"
+    );
+    let row = rows
+        .iter()
+        .find(|row| row["name"] == json!("shape-custom"))
+        .unwrap_or_else(|| panic!("缺少 custom 行: {body}"));
     assert_eq!(row["kind"], json!("custom"));
-    assert_eq!(row["edited"], json!(false));
-    assert_eq!(row["enabled"], json!(true));
-    assert_eq!(row["brokerages"], json!("off"));
+    assert_eq!(row["source"], json!("custom"));
+    assert_eq!(row["description"], json!("形状测试"));
+    assert_eq!(row["instructions"], json!("只做只读研究"));
     assert_eq!(row["base"], Value::Null);
-    assert_eq!(row["tools"], json!([]));
-    assert_eq!(row["available_to"], json!([]));
     assert_eq!(row["problems"], json!([]));
     assert_eq!(row["file"], Value::Null);
-    // 服务端仍然能用线程 id 或短名字定位这一行。
+    // builtin base 仍然可以按名字取到。
     let (status, _) = harness
-        .send("GET", &format!("/api/v1/subagents/{name}"), None)
+        .send("GET", "/api/v1/subagents/research", None)
         .await;
-    assert_eq!(status, StatusCode::OK, "短名字仍可寻址");
+    assert_eq!(status, StatusCode::OK, "builtin 模版可寻址");
     assert_fixture("subagents", &body);
 }
 
