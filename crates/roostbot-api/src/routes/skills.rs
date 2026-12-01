@@ -1818,7 +1818,7 @@ mod platform_tests {
             with_disabled.len(),
             crate::platform_skills::PLATFORM_SKILLS.len()
         );
-        // 其余 44 个内置仍然按 platform 出现。
+        // 其余 47 个内置仍然按 platform 出现。
         assert_eq!(
             with_disabled
                 .iter()
@@ -1943,7 +1943,7 @@ mod platform_tests {
                 .iter()
                 .filter(|item| item["origin"] == "platform")
                 .count(),
-            44,
+            47,
             "被工作区行遮住的那一个内置项不再出现（内置数 - 1）"
         );
     }
