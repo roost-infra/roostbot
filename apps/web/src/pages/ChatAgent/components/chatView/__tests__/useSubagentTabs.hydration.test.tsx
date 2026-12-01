@@ -95,7 +95,12 @@ function harness() {
         activeAgentIdRef,
         resolvedThreadIdRef: { current: 'thread-1' },
       });
-      return { ...tabs, cards: cardState.cards, runs };
+      return {
+        ...tabs,
+        cards: cardState.cards,
+        runs,
+        updateSubagentCard: cardState.updateSubagentCard,
+      };
     },
     { wrapper, initialProps: {} as { initialTaskId?: string } },
   );
@@ -124,6 +129,39 @@ describe('useSubagentTabs — workflow-child transcript hydration', () => {
 
     await waitFor(() => {
       const sd = rendered.result.current.cards[`subagent-${CHILD}`]?.subagentData;
+      expect(sd?.messages).toHaveLength(HYDRATED_MESSAGES.length);
+    });
+  });
+
+  it('hydrates a history-only task when it is opened from the sidebar', async () => {
+    const { rendered, flushHydrate } = harness();
+
+    // A card created from a history projection has status but no messages;
+    // clicking its sidebar row must fetch the transcript, not open an empty pane.
+    act(() => {
+      rendered.result.current.updateSubagentCard('task:hist1', {
+        taskId: 'hist1',
+        description: 'history-only child',
+        type: 'research',
+        status: 'completed',
+        messages: [],
+      } as never);
+    });
+    await waitFor(() =>
+      expect(rendered.result.current.cards['subagent-task:hist1']).toBeDefined(),
+    );
+
+    act(() => {
+      rendered.result.current.handleSelectAgent('task:hist1');
+    });
+
+    await act(async () => {
+      flushHydrate();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      const sd = rendered.result.current.cards['subagent-task:hist1']?.subagentData;
       expect(sd?.messages).toHaveLength(HYDRATED_MESSAGES.length);
     });
   });
