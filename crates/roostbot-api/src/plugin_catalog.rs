@@ -636,8 +636,7 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{} 安装校验失败: {err:?}", entry.name));
             assert_eq!(package.name(), entry.name);
             let expected = crate::mcp_presets::bundled_pack(&entry.name)
-                .map(|preset| preset.servers.len())
-                .unwrap_or(0);
+                .map_or(0, |preset| preset.servers.len());
             assert_eq!(
                 package.mcp.len(),
                 expected,

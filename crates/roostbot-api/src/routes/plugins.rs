@@ -468,7 +468,7 @@ pub async fn create_plugin(
     let name = installed.plugin.name.clone();
     let body = install_response(&state, &principal, installed).await?;
     let location = format!("/api/v1/plugins/{name}");
-    Ok(created_response(&location, body)?)
+    created_response(&location, body)
 }
 
 /// `POST /api/v1/plugins/bundled/{pack}/install` 的可选请求体。
