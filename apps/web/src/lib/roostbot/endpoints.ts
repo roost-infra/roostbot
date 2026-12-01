@@ -39,6 +39,16 @@ export const paths = {
       ? `/api/v1/subagents?parent_thread_id=${encodeURIComponent(parentThreadId)}`
       : '/api/v1/subagents',
 
+  /** GET：工作区里发现的 git 仓库（多仓库容器）。 */
+  workspaceRepos: (workspaceId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/repos`,
+  /** GET：某个仓库的 worktree 状态与改动文件（`?repo=` 相对 workspace 根）。 */
+  workspaceGitStatus: (workspaceId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/git/status`,
+  /** GET：某个仓库内单个文件的 worktree diff（`?repo=&path=`）。 */
+  workspaceGitDiff: (workspaceId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/git/diff`,
+
   /** GET list / POST create: Git review，workspace 是授权边界。 */
   codeReviews: (workspaceId: string) =>
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/code-reviews`,

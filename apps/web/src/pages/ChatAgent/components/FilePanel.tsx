@@ -767,7 +767,7 @@ function FilePanel({
     },
     ...(browserView && workspaceId && browserHere ? [{ key: 'browser', label: t('filePanel.browserTab'), icon: Globe, open: () => { cancelPending(); tabs.openBrowser(); } }] : []),
     ...(computerOffered ? [{ key: 'computer', label: t('filePanel.computerTab'), icon: Monitor, open: () => { cancelPending(); tabs.openComputer(); } }] : []),
-    ...(threadId ? [{ key: 'review', label: 'Code review', icon: GitPullRequest, open: () => { cancelPending(); tabs.openReview(null); } }] : []),
+    { key: 'review', label: 'Code review', icon: GitPullRequest, open: () => { cancelPending(); tabs.openReview(null); } },
   ];
 
   // Pinned above the tree's listing: the reader's stores, then the live views.

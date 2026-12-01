@@ -41,6 +41,52 @@ export interface ReviewDiff {
   truncated: boolean;
 }
 
+/** A git repository discovered under the workspace root. Paths are relative to that root. */
+export interface WorkspaceRepo {
+  path: string;
+  name: string;
+  branch: string | null;
+  head_sha: string | null;
+  dirty: boolean;
+  changed_files: number;
+  /** True when this repo sits inside another repo rather than directly under the root. */
+  nested?: boolean;
+}
+
+/** One worktree change, as `git status` reports it. */
+export interface GitChange {
+  path: string;
+  old_path?: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export interface GitStatus {
+  repo_path: string;
+  branch: string | null;
+  head_sha: string | null;
+  dirty: boolean;
+  files: GitChange[];
+  truncated?: boolean;
+}
+
+/** The uncommitted diff of one file in one repo. */
+export interface WorktreeDiff {
+  repo_path: string;
+  path: string;
+  old_path?: string | null;
+  status?: string;
+  patch: string;
+  binary: boolean;
+  truncated?: boolean;
+  additions?: number;
+  deletions?: number;
+  old_blob_sha?: string | null;
+  new_blob_sha?: string | null;
+}
+
 export interface ReviewMessage {
   id: string;
   seq: number;
@@ -65,6 +111,29 @@ export interface ReviewComment {
   messages: ReviewMessage[];
 }
 
+/**
+ * The repo list is a bare array, but older server builds wrapped it; accept
+ * both so a mixed deploy does not blank the Changes view.
+ */
+export async function listWorkspaceRepos(workspaceId: string): Promise<WorkspaceRepo[]> {
+  const { data } = await api.get<WorkspaceRepo[] | { repos: WorkspaceRepo[] }>(paths.workspaceRepos(workspaceId));
+  return Array.isArray(data) ? data : data.repos ?? [];
+}
+
+export async function getWorkspaceGitStatus(workspaceId: string, repoPath: string): Promise<GitStatus> {
+  const { data } = await api.get<GitStatus>(paths.workspaceGitStatus(workspaceId), { params: { repo: repoPath } });
+  return data;
+}
+
+export async function getWorkspaceGitDiff(
+  workspaceId: string,
+  repoPath: string,
+  path: string,
+): Promise<WorktreeDiff> {
+  const { data } = await api.get<WorktreeDiff>(paths.workspaceGitDiff(workspaceId), { params: { repo: repoPath, path } });
+  return data;
+}
+
 export async function listReviews(workspaceId: string, threadId: string): Promise<ReviewView[]> {
   const { data } = await api.get<ReviewView[]>(paths.codeReviews(workspaceId), { params: { thread_id: threadId } });
   return data;
@@ -72,7 +141,7 @@ export async function listReviews(workspaceId: string, threadId: string): Promis
 
 export async function createReview(
   workspaceId: string,
-  body: { thread_id: string; base_ref: string; head_sha?: string; repo_path?: string },
+  body: { thread_id: string; base_ref: string; head_sha?: string; repo_path: string },
 ): Promise<ReviewView> {
   const { data } = await api.post<ReviewView>(paths.codeReviews(workspaceId), body);
   return data;
