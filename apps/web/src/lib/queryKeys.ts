@@ -438,6 +438,11 @@ export const queryKeys = {
     search: (q: string) => [...queryKeys.knowledge.all, 'search', q],
     /** Notes the vault relates to one symbol (the related-stock widget). */
     related: (symbol: string) => [...queryKeys.knowledge.all, 'related', symbol],
+    /** One note's backlinks/outlinks/tags (the P1 context pane). */
+    backlinks: (path: string) => [...queryKeys.knowledge.all, 'backlinks', path],
+    /** The derived note↔symbol↔sector graph, one key per filter set. */
+    graph: (filters: { symbol?: string; sector?: string; depth?: number }) =>
+      [...queryKeys.knowledge.all, 'graph', filters.symbol ?? '', filters.sector ?? '', filters.depth ?? 0],
   },
 
 };

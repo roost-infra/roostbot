@@ -5,19 +5,24 @@
  * opens at an address (so a wiki link is an ordinary in-app link).
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 
 import '@/test/domEnv';
 import i18n, { initI18n } from '@/i18n';
 import enUS from '@/locales/en-US.json';
 import zhCN from '@/locales/zh-CN.json';
 import { renderWithProviders } from '@/test/utils';
-import type { VaultListing, VaultNoteDetail } from '../utils/api';
+import type { VaultBacklinks, VaultGraph, VaultListing, VaultNoteDetail } from '../utils/api';
 
 const api = vi.hoisted(() => ({
   listVaultNotes: vi.fn<() => Promise<VaultListing>>(),
   readVaultNote: vi.fn<(path: string) => Promise<VaultNoteDetail>>(),
   searchVault: vi.fn(),
+  readVaultBacklinks: vi.fn<(path: string) => Promise<VaultBacklinks>>(),
+  writeVaultNote: vi.fn<(path: string, text: string) => Promise<VaultNoteDetail>>(),
+  deleteVaultNote: vi.fn<(path: string) => Promise<void>>(),
+  renameVaultNote: vi.fn<(path: string, next: string) => Promise<VaultNoteDetail>>(),
+  readVaultGraph: vi.fn<() => Promise<VaultGraph>>(),
 }));
 
 vi.mock('../utils/api', async (importOriginal) => {
@@ -27,6 +32,11 @@ vi.mock('../utils/api', async (importOriginal) => {
     listVaultNotes: api.listVaultNotes,
     readVaultNote: api.readVaultNote,
     searchVault: api.searchVault,
+    readVaultBacklinks: api.readVaultBacklinks,
+    writeVaultNote: api.writeVaultNote,
+    deleteVaultNote: api.deleteVaultNote,
+    renameVaultNote: api.renameVaultNote,
+    readVaultGraph: api.readVaultGraph,
   };
 });
 
@@ -52,7 +62,14 @@ beforeEach(() => {
   api.listVaultNotes.mockReset();
   api.readVaultNote.mockReset();
   api.searchVault.mockReset();
+  api.readVaultBacklinks.mockReset();
+  api.writeVaultNote.mockReset();
+  api.deleteVaultNote.mockReset();
+  api.renameVaultNote.mockReset();
+  api.readVaultGraph.mockReset();
   api.searchVault.mockResolvedValue({ items: [] });
+  api.readVaultBacklinks.mockResolvedValue({ path: '', backlinks: [], outlinks: [], tags: [] });
+  api.readVaultGraph.mockResolvedValue({ nodes: [], edges: [] });
 });
 
 describe('/knowledge', () => {
@@ -169,5 +186,72 @@ describe('/knowledge', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
     await waitFor(() => expect(screen.queryByPlaceholderText(/search the vault/i)).not.toBeInTheDocument());
     expect(trigger).toHaveFocus();
+  });
+
+  it('renders the note backlinks and can open one', async () => {
+    api.listVaultNotes.mockResolvedValue(
+      listing([
+        { path: 'entities/茅台.md', kind: 'file', title: '茅台' },
+        { path: 'daily/2026-11-28.md', kind: 'file', title: '复盘' },
+      ]),
+    );
+    api.readVaultNote.mockImplementation(async (path) => ({
+      path,
+      title: path.startsWith('daily/') ? '复盘' : '茅台',
+      text: '---\ntype: entity\nsymbols: [600519.SH]\ntags: [消费]\n---\n\n正文',
+      tags: ['消费'],
+    }));
+    api.readVaultBacklinks.mockResolvedValue({
+      path: 'entities/茅台.md',
+      backlinks: [{ path: 'daily/2026-11-28.md', title: '复盘', kind: 'wikilink' }],
+      outlinks: [{ path: 'sectors/白酒.md', title: '白酒', kind: 'sector' }],
+      tags: ['消费'],
+    });
+    renderWithProviders(<Knowledge />, { route: '/knowledge?note=entities%2F%E8%8C%85%E5%8F%B0.md' });
+
+    const context = await screen.findByRole('complementary', { name: /links/i });
+    expect(await within(context).findByText('复盘')).toBeInTheDocument();
+    expect(within(context).getByText('白酒')).toBeInTheDocument();
+    expect(api.readVaultBacklinks).toHaveBeenCalledWith('entities/茅台.md');
+
+    fireEvent.click(within(context).getByRole('button', { name: /复盘/ }));
+    await waitFor(() => expect(api.readVaultNote).toHaveBeenCalledWith('daily/2026-11-28.md'));
+    expect(await screen.findByRole('heading', { name: '复盘' })).toBeInTheDocument();
+  });
+
+  it('edits and saves a note, showing frontmatter checks while typing', async () => {
+    api.listVaultNotes.mockResolvedValue(
+      listing([{ path: 'a.md', kind: 'file', title: '甲', frontmatter: { type: 'entity' } }]),
+    );
+    api.readVaultNote.mockResolvedValue({
+      path: 'a.md',
+      title: '甲',
+      text: '---\ntype: entity\nsymbols: [600519.SH]\n---\n\n旧正文',
+      tags: [],
+    });
+    api.writeVaultNote.mockImplementation(async (_path, text) => ({
+      path: 'a.md',
+      title: '甲',
+      text,
+      tags: [],
+    }));
+    renderWithProviders(<Knowledge />, { route: '/knowledge' });
+
+    fireEvent.click(await screen.findByTitle('a.md'));
+    // The Edit button exists while the note is still loading but is disabled;
+    // wait for the prose, which only renders once the read has answered.
+    expect(await screen.findByText('旧正文')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+
+    const editor = await screen.findByRole('textbox', { name: /note markdown/i });
+    const next = '---\ntype: entity\n---\n\n新正文';
+    fireEvent.change(editor, { target: { value: next } });
+
+    // The entity check fires while the symbols list is empty.
+    expect(await screen.findByText(/symbols.*is empty/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.writeVaultNote).toHaveBeenCalledWith('a.md', next));
+    expect(await screen.findByText(/已保存|Saved/)).toBeInTheDocument();
   });
 });
