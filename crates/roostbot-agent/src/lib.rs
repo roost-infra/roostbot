@@ -19,6 +19,7 @@ pub mod middleware;
 pub mod model;
 pub mod plan;
 pub mod prefix_diag;
+pub mod provenance;
 pub mod sink;
 pub mod skills_read;
 pub mod subagent;
@@ -31,7 +32,9 @@ pub use approval::{
 pub use cancel::{CancelFlag, CancelReason, Cancellation, NeverCancel};
 pub use compression::{CompactionStrategy, CompressionReport, ContextCompression, NoCompression};
 pub use engine::{CompletedCall, Engine, EngineError, EngineOutcome, ResumeCall};
-pub use event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ToolOutcome};
+pub use event::{
+    AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ProvenanceRecord, ToolOutcome,
+};
 pub use hygiene::{
     LARGE_RESULT_BYTES, LargeResultEvictor, REPEAT_CALL_REFUSED, REPEAT_LIMIT, RepeatCallGuard,
     SpilledResult,

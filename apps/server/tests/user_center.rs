@@ -923,3 +923,119 @@ async fn thread_events_capture_thread_created_and_turn_finished() {
         .await;
     assert_eq!(bob["events"], json!([]));
 }
+
+// ---------------------------------------------------------------- 推送设备（#325）
+
+#[tokio::test]
+async fn push_devices_register_list_and_delete_without_echoing_the_token() {
+    let harness = Harness::new();
+    let token = "fcm-token-abc-123";
+
+    let response = harness
+        .post(
+            "/api/v1/users/me/push-devices",
+            ALICE,
+            &json!({
+                "token": token,
+                "platform": "ios",
+                "device_name": "Alice 的 iPhone",
+                "app_version": "1.2.3",
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let location = location(response.headers()).to_owned();
+    let created = body_json(response).await;
+    let device_id = created["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        location,
+        format!("/api/v1/users/me/push-devices/{device_id}")
+    );
+    assert_eq!(created["platform"], "ios");
+    assert_eq!(created["device_name"], "Alice 的 iPhone");
+    let fingerprint = created["fingerprint"].as_str().expect("fingerprint");
+    assert!(!fingerprint.is_empty());
+    // 明文 token 与密文都不在响应体里。
+    let serialized = created.to_string();
+    assert!(!serialized.contains(token), "响应不能回显明文 token");
+    assert!(!serialized.contains("token_sealed"));
+
+    // 同一用户同一 token 幂等：只有一行，状态 200，id 不变。
+    let response = harness
+        .post(
+            "/api/v1/users/me/push-devices",
+            ALICE,
+            &json!({"token": token, "platform": "ios", "device_name": "renamed"}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let repeated = body_json(response).await;
+    assert_eq!(repeated["id"], device_id);
+    assert_eq!(repeated["device_name"], "renamed", "重复注册更新元数据");
+
+    let listed = harness
+        .get_json("/api/v1/users/me/push-devices", ALICE)
+        .await;
+    let devices = listed["devices"].as_array().expect("devices 数组");
+    assert_eq!(devices.len(), 1, "同 token 不产生第二行");
+    assert_eq!(devices[0]["id"], device_id);
+    assert_eq!(devices[0]["fingerprint"], fingerprint);
+    assert!(!listed.to_string().contains(token));
+
+    let response = harness
+        .delete(&format!("/api/v1/users/me/push-devices/{device_id}"), ALICE)
+        .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let listed = harness
+        .get_json("/api/v1/users/me/push-devices", ALICE)
+        .await;
+    assert_eq!(listed["devices"], json!([]));
+}
+
+#[tokio::test]
+async fn push_devices_are_isolated_by_user() {
+    let harness = Harness::new();
+    let response = harness
+        .post(
+            "/api/v1/users/me/push-devices",
+            ALICE,
+            &json!({"token": "alice-device-token", "platform": "android"}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let device_id = body_json(response).await["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // Bob 看不到 Alice 的设备。
+    let bob = harness.get_json("/api/v1/users/me/push-devices", BOB).await;
+    assert_eq!(bob["devices"], json!([]));
+
+    // Bob 也不能注销 Alice 的设备（越权与不存在同形 404）。
+    let response = harness
+        .delete(&format!("/api/v1/users/me/push-devices/{device_id}"), BOB)
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = body_json(response).await;
+    assert_eq!(body["detail"]["code"], "push_device_not_found");
+
+    // Alice 的行仍在。
+    let alice = harness
+        .get_json("/api/v1/users/me/push-devices", ALICE)
+        .await;
+    assert_eq!(alice["devices"].as_array().expect("数组").len(), 1);
+}
+
+#[tokio::test]
+async fn push_device_token_is_validated() {
+    let harness = Harness::new();
+    let response = harness
+        .post(
+            "/api/v1/users/me/push-devices",
+            ALICE,
+            &json!({"token": "   "}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

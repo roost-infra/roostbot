@@ -33,8 +33,8 @@ use axum::routing::{delete, get, post, put};
 use base64::Engine as _;
 use roostbot_core::hash::sha256_hex;
 use roostbot_store::{
-    HoldingPatch, HoldingRecord, NewHolding, ThreadEventRecord, UserCenterError,
-    WatchlistItemRecord, WatchlistRecord,
+    HoldingPatch, HoldingRecord, NewHolding, NewPushDevice, PushDeviceRecord, ThreadEventRecord,
+    UserCenterError, WatchlistItemRecord, WatchlistRecord,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -57,6 +57,18 @@ pub const ROUTES: &[Route] = &[
     route(Method::DELETE, "/api/v1/users/me/preferences", || {
         delete(reset_preferences)
     }),
+    // 推送设备（issue #325）：移动端 / 浏览器注册 token。响应只回指纹。
+    route(Method::GET, "/api/v1/users/me/push-devices", || {
+        get(list_push_devices)
+    }),
+    route(Method::POST, "/api/v1/users/me/push-devices", || {
+        post(register_push_device)
+    }),
+    route(
+        Method::DELETE,
+        "/api/v1/users/me/push-devices/{device_id}",
+        || delete(delete_push_device),
+    ),
     route(Method::GET, "/api/v1/users/me/portfolio", || {
         get(list_portfolio)
     }),
@@ -147,6 +159,13 @@ const DEFAULT_WATCHLIST_ID: &str = "default";
 
 /// 懒创建出来的默认自选的名字。只在用户第一次往 `default` 里加条目时出现。
 const DEFAULT_WATCHLIST_NAME: &str = "Default";
+
+/// 推送 token 的字符上限。FCM / APNs / Web Push 的 token 都远小于这个长度；
+/// 上限只防"把一整个文件当 token 发进来"。
+const MAX_PUSH_TOKEN_CHARS: usize = 4096;
+const MAX_PUSH_PLATFORM_CHARS: usize = 32;
+const MAX_PUSH_DEVICE_NAME_CHARS: usize = 128;
+const MAX_PUSH_APP_VERSION_CHARS: usize = 64;
 
 // ---------------------------------------------------------------- 错误映射
 
@@ -1042,6 +1061,139 @@ pub async fn list_thread_events(
         "events": events,
         "next_after": next_after,
     })))
+}
+
+// ---------------------------------------------------------------- 推送设备
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterPushDeviceBody {
+    /// 设备推送 token（FCM / APNs / Web Push）。只在这里出现一次，落库前封装。
+    #[serde(alias = "device_token")]
+    pub token: String,
+    /// `ios` / `android` / `web` …；未知平台原样保留（不做白名单，避免挡新端）。
+    #[serde(default)]
+    pub platform: String,
+    /// 用户可读的设备名（"Alice 的 iPhone"）。
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub app_version: String,
+}
+
+/// `GET /api/v1/users/me/push-devices` —— 只返回本人的设备，不含 token。
+pub async fn list_push_devices(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> Result<Json<Value>, ApiError> {
+    let devices = state
+        .stores
+        .user_center
+        .list_push_devices(&principal.user_id)
+        .await
+        .map_err(map_store_error)?;
+    let devices: Vec<Value> = devices.iter().map(push_device_json).collect();
+    Ok(Json(json!({ "devices": devices })))
+}
+
+/// `POST /api/v1/users/me/push-devices` —— 幂等注册（同用户同 token 只有一行）。
+///
+/// 状态码与自选股一致：新建 `201` + `Content-Location`，重复注册 `200`。
+/// 响应只有短指纹，明文与密文都不回显。
+pub async fn register_push_device(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<RegisterPushDeviceBody>,
+) -> Result<Response, ApiError> {
+    let token = normalize_push_token(&body.token)?;
+    // 外键：设备行挂在 users 上；用户可能只是第一次调设备接口。
+    state.stores.user.get_or_create(&principal.user_id).await?;
+    let token_sealed = state.secrets.seal(&token).map_err(|err| {
+        tracing::error!(error = %err, "推送 token 封装失败");
+        ApiError::Internal("推送 token 存储失败".to_owned())
+    })?;
+    let fingerprint = state.secrets.fingerprint(&token);
+    let token_sha256 = sha256_hex(token.as_bytes());
+    let (device, was_created) = state
+        .stores
+        .user_center
+        .upsert_push_device(
+            &principal.user_id,
+            NewPushDevice {
+                token_sha256,
+                token_sealed,
+                fingerprint,
+                platform: normalize_push_meta(&body.platform, MAX_PUSH_PLATFORM_CHARS)
+                    .to_ascii_lowercase(),
+                device_name: normalize_push_meta(&body.device_name, MAX_PUSH_DEVICE_NAME_CHARS),
+                app_version: normalize_push_meta(&body.app_version, MAX_PUSH_APP_VERSION_CHARS),
+            },
+        )
+        .await
+        .map_err(map_store_error)?;
+    let body = push_device_json(&device);
+    if was_created {
+        Ok(created(
+            &format!("/api/v1/users/me/push-devices/{}", device.id),
+            body,
+        ))
+    } else {
+        Ok((StatusCode::OK, Json(body)).into_response())
+    }
+}
+
+/// `DELETE /api/v1/users/me/push-devices/{device_id}` —— 204；越权 / 不存在 404。
+pub async fn delete_push_device(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(device_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let deleted = state
+        .stores
+        .user_center
+        .delete_push_device(&principal.user_id, &device_id)
+        .await
+        .map_err(map_store_error)?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found_with(
+            json!({ "code": "push_device_not_found" }),
+        ))
+    }
+}
+
+fn normalize_push_token(raw: &str) -> Result<String, ApiError> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err(ApiError::BadRequest("token 不能为空".to_owned()));
+    }
+    if token.chars().count() > MAX_PUSH_TOKEN_CHARS {
+        return Err(ApiError::BadRequest(format!(
+            "token 不能超过 {MAX_PUSH_TOKEN_CHARS} 字符"
+        )));
+    }
+    if token.chars().any(char::is_whitespace) {
+        return Err(ApiError::BadRequest("token 不能包含空白字符".to_owned()));
+    }
+    Ok(token.to_owned())
+}
+
+/// 元数据只做长度截断（按字符），空值保持空串；不把端侧自由文本当结构解析。
+fn normalize_push_meta(raw: &str, max: usize) -> String {
+    raw.trim().chars().take(max).collect()
+}
+
+fn push_device_json(device: &PushDeviceRecord) -> Value {
+    json!({
+        "id": device.id,
+        // token 的唯一可回显身份：短指纹。明文 / 密文都不在这里。
+        "fingerprint": device.fingerprint,
+        "platform": device.platform,
+        "device_name": device.device_name,
+        "app_version": device.app_version,
+        "created_at": device.created_at,
+        "updated_at": device.updated_at,
+    })
 }
 
 // ---------------------------------------------------------------- 小工具

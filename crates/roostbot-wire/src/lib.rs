@@ -11,10 +11,12 @@
 
 pub mod history;
 
-use roostbot_agent::event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus};
+use roostbot_agent::event::{
+    AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ProvenanceRecord,
+};
 use roostbot_core::TurnId;
 use roostbot_protocol::item::{ActionKind, Item, ItemId, ItemKind, ItemStatus, TurnStatus};
-use roostbot_protocol::notification::{Frame, Notification};
+use roostbot_protocol::notification::{Frame, Notification, ProvenanceRecord as WireProvenance};
 
 /// 流式正文 item 的线上类型名（`item_delta.kind`）。
 ///
@@ -191,6 +193,13 @@ impl WireMapper {
                         },
                     ),
                 }));
+            }
+            // issue #325：来源是传输层事实，一条内部事件可展开成多条前端事件；
+            // 不生成 item（不污染历史，也不进模型上下文）。
+            AgentEvent::Provenance { records } => {
+                for record in records {
+                    out.push(self.frame(Notification::Provenance(self.provenance_record(record))));
+                }
             }
             AgentEvent::PlanUpdated { steps } => {
                 let steps: Vec<roostbot_protocol::PlanStep> = steps
@@ -540,6 +549,36 @@ impl WireMapper {
             turn_id: self.turn_id,
             status,
             kind,
+        }
+    }
+
+    /// 内部来源记录 → 线上形状。
+    ///
+    /// `agent` 由 mapper 的 scope 补：根回合是 `main`；子代理的 `task:{id}` 由
+    /// 子线程自己的 sink 决定，这里不猜（`None` 时前端按缺省处理）。
+    fn provenance_record(&self, record: &ProvenanceRecord) -> WireProvenance {
+        WireProvenance {
+            record_id: record.record_id.clone(),
+            agent: self
+                .scope
+                .parent_thread_id
+                .is_none()
+                .then(|| "main".to_owned()),
+            timestamp: record.timestamp.clone(),
+            source_type: record.source_type.clone(),
+            identifier: record.identifier.clone(),
+            title: record.title.clone(),
+            url: record.url.clone(),
+            detail: record.detail.clone(),
+            provider: record.provider.clone(),
+            tool_call_id: record.tool_call_id.clone(),
+            args_fingerprint: record.args_fingerprint.clone(),
+            args: record.args.clone(),
+            result_sha256: record.result_sha256.clone(),
+            result_size: record.result_size,
+            result_snippet: record.result_snippet.clone(),
+            sha256: record.sha256.clone(),
+            retrieved_at: record.retrieved_at.clone(),
         }
     }
 
@@ -1224,11 +1263,15 @@ mod tests {
 #[cfg(test)]
 mod compaction_tests {
     use roostbot_agent::compression::CompactionStrategy;
-    use roostbot_agent::event::{AgentEvent, AgentEventRecord, AgentStatus};
+    use roostbot_agent::event::{
+        AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ProvenanceRecord,
+    };
     use roostbot_agent::model::Usage;
+    use roostbot_core::{RunId, ThreadId, TurnId};
     use roostbot_protocol::item::{ActionKind, ItemId, ItemKind};
-    use roostbot_protocol::notification::Notification;
+    use roostbot_protocol::notification::{Frame, Notification};
 
+    use crate::WireMapper;
     use crate::tests::mapper;
 
     #[test]
@@ -1612,5 +1655,53 @@ mod compaction_tests {
         let summary: ItemKind =
             serde_json::from_value(serde_json::json!({"type": "summary"})).expect("部分帧可读");
         assert!(matches!(summary, ItemKind::Summary { ref text } if text.is_empty()));
+    }
+
+    #[test]
+    fn provenance_expands_to_flat_frames_without_items() {
+        let thread = ThreadId::now();
+        let run = RunId::now();
+        let mut mapper = WireMapper::new(AgentScope::root(thread, run), TurnId::now());
+        let record = ProvenanceRecord {
+            record_id: "rec-1".into(),
+            timestamp: "2026-12-01T00:00:00.000Z".into(),
+            source_type: "web_search".into(),
+            identifier: "https://example.com/a".into(),
+            title: Some("Example".into()),
+            url: Some("https://example.com/a".into()),
+            detail: None,
+            provider: Some("tavily".into()),
+            tool_call_id: Some("call-1".into()),
+            args_fingerprint: Some(serde_json::json!({"sha256": "fp"})),
+            args: None,
+            result_sha256: Some("abc123".into()),
+            result_size: Some(42),
+            result_snippet: Some("snippet".into()),
+            sha256: Some("abc123".into()),
+            retrieved_at: Some("2026-12-01T00:00:00.000Z".into()),
+        };
+        let frames = mapper.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::Provenance {
+                records: vec![record],
+            },
+        ));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].notification.type_name(), "provenance");
+
+        let json = serde_json::to_value(&frames[0]).unwrap();
+        // 前端事件是平铺的：字段与 `type` 同层，不是包在 `record` 里。
+        assert_eq!(json["type"], "provenance");
+        assert_eq!(json["record_id"], "rec-1");
+        assert_eq!(json["agent"], "main");
+        assert_eq!(json["source_type"], "web_search");
+        assert_eq!(json["identifier"], "https://example.com/a");
+        assert_eq!(json["url"], "https://example.com/a");
+        assert_eq!(json["result_sha256"], "abc123");
+        assert_eq!(json["sha256"], "abc123");
+        assert_eq!(json["retrieved_at"], "2026-12-01T00:00:00.000Z");
+        // 帧必须可反序列化（SSE 回放 / 测试替身会读回它）。
+        let back: Frame = serde_json::from_value(json).expect("provenance 帧可读回");
+        assert_eq!(back, frames[0]);
     }
 }

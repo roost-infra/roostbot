@@ -102,6 +102,8 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
         | Notification::Heartbeat { .. }
         // issue #187：降级是回合内的事件，不是历史 item（与 `retry` 同口径）。
         | Notification::ModelFallback { .. }
+        // issue #325：来源只走 SSE 传输层；不写 items 历史，也不进模型上下文。
+        | Notification::Provenance(_)
         // issue #180：workflow 进度帧只走 SSE，不是线程 item。
         | Notification::WorkflowStarted { .. }
         | Notification::WorkflowStepStarted { .. }

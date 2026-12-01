@@ -152,9 +152,9 @@ pub use user::{
     UserStore,
 };
 pub use user_center::{
-    HoldingPatch, HoldingRecord, MemoryUserCenterStore, NewHolding, NewThreadEvent,
-    PgUserCenterStore, ThreadEventKind, ThreadEventRecord, UserCenterError, UserCenterStore,
-    WatchlistItemRecord, WatchlistRecord,
+    HoldingPatch, HoldingRecord, MemoryUserCenterStore, NewHolding, NewPushDevice, NewThreadEvent,
+    PgUserCenterStore, PushDeviceRecord, ThreadEventKind, ThreadEventRecord, UserCenterError,
+    UserCenterStore, WatchlistItemRecord, WatchlistRecord,
 };
 pub use user_subagent::{
     MemoryUserSubAgentStore, PgUserSubAgentStore, UserSubAgent, UserSubAgentKind,
