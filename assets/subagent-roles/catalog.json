@@ -21,6 +21,7 @@
         "news",
         "workspace_history",
         "knowledge_search",
+        "a-share__*",
         "report_to"
       ],
       "deny_tools": ["write_file", "edit_file", "run_command", "execute_code", "publish_artifact"],

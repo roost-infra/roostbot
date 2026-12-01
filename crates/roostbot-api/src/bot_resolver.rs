@@ -47,7 +47,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use roostbot_agent::builtin::ApprovalGate;
-use roostbot_agent::tool::ToolRegistry;
+use roostbot_agent::message::ToolCall;
+use roostbot_agent::middleware::{Flow, Middleware, TurnCtx};
+use roostbot_agent::tool::{ToolEffects, ToolRegistry, ToolSurface};
 use roostbot_core::{ActionKind, ThreadId};
 use roostbot_grant::ToolPermissions;
 use roostbot_protocol::Workspace;
@@ -376,7 +378,7 @@ impl TurnTools {
             && !specs.iter().any(|spec| {
                 self.allow
                     .iter()
-                    .any(|allowed| !allowed.is_empty() && allowed == &spec.name)
+                    .any(|allowed| matches_tool_pattern(allowed, &spec.name))
             })
         {
             // 白名单与注册表零交集 = 配置写错了（工具名拼错 / 这个部署没装那一族）。
@@ -392,7 +394,7 @@ impl TurnTools {
                 if self
                     .deny
                     .iter()
-                    .any(|denied| !denied.is_empty() && denied == &spec.name)
+                    .any(|denied| matches_tool_pattern(denied, &spec.name))
                 {
                     registry.unregister(&spec.name);
                 }
@@ -412,7 +414,8 @@ impl TurnTools {
     /// 三条规则，都是为了"角色只会让工具面更窄，永远不会凭空放权"：
     /// - 角色的 `tools`（白名单）与当前 allow **相交**；当前 allow 为空（= 全集）
     ///   时角色的白名单就是全集。交集为空说明角色与身份对不上（角色写了别的工作
-    ///   区的工具名），此时按角色来并记一条 WARN——把白名单丢回全量会直接放权；
+    ///   区的工具名），此时按角色来并记一条 WARN——把白名单丢回全量会直接放权。
+    ///   条目支持尾部 `*`（`a-share__*`），用来覆盖**运行时才存在**的 MCP 工具名；
     /// - 角色的 `deny_tools` **并入** deny（deny 永远压过 allow，与 `allows` 一致）；
     /// - `guarded` / `approval` 不动：它们回答的是"要不要问人"，角色不该改这一层。
     ///
@@ -434,7 +437,12 @@ impl TurnTools {
             } else {
                 current
                     .iter()
-                    .filter(|name| role.tools.iter().any(|allowed| allowed == *name))
+                    .filter(|name| {
+                        role.tools.iter().any(|allowed| {
+                            matches_tool_pattern(allowed, name)
+                                || matches_tool_pattern(name, allowed)
+                        })
+                    })
                     .cloned()
                     .collect()
             };
@@ -477,16 +485,29 @@ pub fn is_tool_allowed(bot: Option<&Bot>, name: &str) -> bool {
     allowed_by(&bot.tools_allow, &bot.tools_deny, name)
 }
 
+/// 工具名是否命中一条 allow / deny 条目。
+///
+/// 精确名字是默认语义；条目以 `*` 结尾时按前缀匹配（`a-share__*`）。后者是
+/// 给动态工具面用的：MCP 工具名（`<server>__<tool>`）在定义角色时还不存在，
+/// 角色目录不可能逐个列全（issue #309）。只支持尾部通配，不做完整 glob。
+fn matches_tool_pattern(pattern: &str, name: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => pattern == name,
+    }
+}
+
 /// [`TurnTools::allows`] / [`is_tool_allowed`] 的共同实现（唯一的 allow/deny 判定）。
 fn allowed_by(allow: &[String], deny: &[String], name: &str) -> bool {
     let allow_empty = allow.iter().all(String::is_empty);
     let allowed = allow_empty
         || allow
             .iter()
-            .any(|allowed| !allowed.is_empty() && allowed == name);
-    let denied = deny
-        .iter()
-        .any(|denied| !denied.is_empty() && denied == name);
+            .any(|allowed| matches_tool_pattern(allowed, name));
+    let denied = deny.iter().any(|denied| matches_tool_pattern(denied, name));
     allowed && !denied
 }
 
@@ -612,6 +633,88 @@ pub fn approval_gate(
     gate
 }
 
+/// 后台子代理的工具门（issue #309）。
+///
+/// 子代理是**后台** run：没有人盯着审批卡，也没有人能回答 `ask_user`。dsalpha
+/// 的语义是"后台 Task 默认无审批"——这里把它落成一条确定性规则：
+///
+/// - 只读 / 不需要审批的工具照常执行（auto）；
+/// - 需要审批的工具（`requires_approval` 或者命中守卫前缀）、写宿主 / 不可逆 /
+///   交互型动作**直接拒绝**，把明确错误作为 tool result 回给模型，回合继续跑；
+/// - `ask_user` 永远拒绝（工具面装配时还会把它摘掉，这里是第二道闸）。
+///
+/// 为什么不是"把审批 broker 换成立即拒绝"：`ApprovalGate` 的拒绝路径是
+/// `Flow::Interrupt`，会把整个回合停在"等人"，而这里要的是**调用级失败**。
+#[derive(Debug)]
+pub struct BackgroundToolGate {
+    guarded: Vec<String>,
+}
+
+impl BackgroundToolGate {
+    /// `guarded` 来自本回合的权限快照（与 `ApprovalGate` 同一份守卫名单）。
+    #[must_use]
+    pub fn new(guarded: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            guarded: guarded.into_iter().collect(),
+        }
+    }
+
+    fn needs_human(&self, call: &ToolCall, surface: &ToolSurface) -> bool {
+        if call.name == roostbot_agent::hygiene::ASK_USER_TOOL {
+            return true;
+        }
+        if self
+            .guarded
+            .iter()
+            .any(|prefix| !prefix.trim().is_empty() && call.name.starts_with(prefix.as_str()))
+        {
+            return true;
+        }
+        surface.requires_approval(&call.name) || {
+            let effects = surface.effects(&call.name);
+            // 未知工具按最保守处理（`effects.bits() == 0` 是"未声明"，同样拒绝）。
+            effects.bits() == 0
+                || effects.intersects(ToolEffects::WRITES_HOST)
+                || effects.intersects(ToolEffects::IRREVERSIBLE)
+                || effects.intersects(ToolEffects::INTERACTIVE)
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Middleware for BackgroundToolGate {
+    fn name(&self) -> &'static str {
+        "background_subagent_gate"
+    }
+
+    async fn before_tool(
+        &self,
+        _ctx: &mut TurnCtx<'_>,
+        call: &ToolCall,
+        surface: &ToolSurface,
+    ) -> Flow {
+        if !self.needs_human(call, surface) {
+            return Flow::Continue;
+        }
+        let reason = if call.name == roostbot_agent::hygiene::ASK_USER_TOOL {
+            "后台子代理无人可问：ask_user 不可用。请基于已有信息继续，或在结论里说明无法确认的部分。"
+                .to_owned()
+        } else {
+            format!(
+                "后台子代理无人审批：工具 {} 需要人工确认，已直接拒绝。请改用只读工具，或在结论里说明这一项无法完成。",
+                call.name
+            )
+        };
+        Flow::Refuse { reason }
+    }
+}
+
+/// 后台子代理的审批中间件：只读 auto，需要人的动作拒绝（issue #309）。
+#[must_use]
+pub fn background_tool_gate(tools: &TurnTools) -> BackgroundToolGate {
+    BackgroundToolGate::new(tools.guarded().to_vec())
+}
+
 // ------------------------------------------------------------------ 记忆
 
 /// 本回合的记忆范围（`memory_scopes`）。
@@ -664,7 +767,7 @@ mod tests {
         Bot, BotStatus, DEFAULT_MEMORY_SCOPES, MemoryThreadStore, NewBot, ROLE_ANALYST,
         ROLE_CHIEF_OF_STAFF,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
     use uuid::Uuid;
 
     use super::*;
@@ -722,6 +825,104 @@ mod tests {
         let untouched = identity.clone().with_role(&neutral);
         assert!(untouched.allows("run_command"));
         assert!(untouched.allows("read_file"));
+    }
+
+    /// issue #309：角色的工具白名单支持尾部 `*`，用来覆盖运行时才出现的 MCP
+    /// 工具名（`<server>__<tool>`）；deny 同样按前缀生效。
+    #[test]
+    fn role_tool_patterns_cover_dynamic_mcp_names() {
+        let role = crate::subagent_roles::RolePreset {
+            name: "research".to_owned(),
+            description: String::new(),
+            role_prompt: String::new(),
+            tools: vec!["read_file".to_owned(), "a-share__*".to_owned()],
+            deny_tools: vec!["a-share__dangerous".to_owned()],
+            skills: Vec::new(),
+        };
+        let tools = TurnTools::default().with_role(&role);
+        assert!(tools.allows("read_file"));
+        assert!(
+            tools.allows("a-share__get_a_realtime"),
+            "通配条目必须放行动态 MCP 工具"
+        );
+        assert!(!tools.allows("a-share__dangerous"), "deny 压过 allow");
+        assert!(!tools.allows("run_command"), "白名单之外的必须消失");
+        assert!(!tools.allows("other-server__tool"));
+    }
+
+    /// issue #309：后台子代理门只放行只读动作；需要人的动作返回调用级拒绝
+    /// （不是 interrupt / 等审批）。
+    #[tokio::test]
+    async fn background_gate_refuses_actions_that_need_a_human() {
+        use roostbot_agent::message::ToolCall;
+        use roostbot_agent::sink::MemorySink;
+        use roostbot_agent::tool::{Tool, ToolError, ToolOutput, ToolSpec};
+
+        #[derive(Debug)]
+        struct Stub(&'static str, ToolEffects);
+        #[async_trait]
+        impl Tool for Stub {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: self.0.to_owned(),
+                    description: String::new(),
+                    parameters: json!({}),
+                }
+            }
+            fn effects(&self) -> ToolEffects {
+                self.1
+            }
+            async fn call(
+                &self,
+                _ctx: &roostbot_agent::tool::ToolCtx,
+                _args: Value,
+            ) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput {
+                    content: String::new(),
+                    preview: String::new(),
+                    events: Vec::new(),
+                    artifact: None,
+                })
+            }
+        }
+
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(Stub("read_file", ToolEffects::READ_ONLY)));
+        registry.register(Arc::new(Stub("write_host", ToolEffects::WRITES_HOST)));
+        registry.register(Arc::new(Stub("ask_user", ToolEffects::READ_ONLY)));
+        let surface = surface_of(&registry);
+
+        let gate = BackgroundToolGate::new(Vec::new());
+        let sink = MemorySink::default();
+        let mut ctx = TurnCtx::new(
+            roostbot_agent::event::AgentScope::root(ThreadId::now(), RunId::now()),
+            Vec::new(),
+            &sink,
+        );
+        let call = |name: &str| ToolCall {
+            id: format!("call-{name}"),
+            name: name.to_owned(),
+            args: json!({}),
+        };
+        assert_eq!(
+            gate.before_tool(&mut ctx, &call("read_file"), &surface)
+                .await,
+            Flow::Continue
+        );
+        assert!(matches!(
+            gate.before_tool(&mut ctx, &call("write_host"), &surface)
+                .await,
+            Flow::Refuse { .. }
+        ));
+        assert!(matches!(
+            gate.before_tool(&mut ctx, &call("ask_user"), &surface)
+                .await,
+            Flow::Refuse { .. }
+        ));
+    }
+
+    fn surface_of(registry: &ToolRegistry) -> ToolSurface {
+        ToolSurface::capture(registry)
     }
 
     const USER: &str = "user-6b";

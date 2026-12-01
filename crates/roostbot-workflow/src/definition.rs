@@ -205,6 +205,14 @@ pub struct AgentStep {
     /// 输出解释方式：`text`（默认）或 `json`。
     #[serde(default)]
     pub output: OutputFormat,
+    /// 这一步是**必需**的：失败或输出 `null` 时整次 run 失败，即使
+    /// `fail_fast = false` 也不把失败步骤静默置 null（issue #309）。
+    #[serde(default)]
+    pub required: bool,
+    /// 输出 JSON Schema（可选）。校验失败按步骤失败处理（issue #309）；
+    /// 与 `output = "json"` 配合时先解析、再校验。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Value>,
 }
 
 /// agent 输出格式。

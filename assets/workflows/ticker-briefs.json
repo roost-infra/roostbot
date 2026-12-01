@@ -13,7 +13,7 @@
       }
     }
   },
-  "fail_fast": false,
+  "fail_fast": true,
   "max_concurrency": 4,
   "steps": [
     {
@@ -25,7 +25,17 @@
         "type": "agent",
         "subagent": "research",
         "prompt": "研究 {{item}} 的最新行情与新闻，输出 JSON：{\"ticker\":\"{{item}}\",\"summary\":\"...\",\"sources\":[...]}",
-        "output": "json"
+        "output": "json",
+        "required": true,
+        "schema": {
+          "type": "object",
+          "required": ["ticker", "summary"],
+          "properties": {
+            "ticker": { "type": "string" },
+            "summary": { "type": "string" },
+            "sources": { "type": "array", "items": { "type": "string" } }
+          }
+        }
       }
     },
     {
@@ -33,6 +43,7 @@
       "type": "agent",
       "subagent": "general-purpose",
       "prompt": "根据以下研究结果写一份中文简报：{{steps.research}}",
+      "required": true,
       "depends_on": ["research"]
     }
   ]
