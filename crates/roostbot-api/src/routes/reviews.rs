@@ -1,6 +1,5 @@
 //! Git review HTTP 面（ADR 0018）。所有路径挂在 workspace 下，workspace 是授权边界。
 use std::path::{Path as StdPath, PathBuf};
-use std::process::Stdio;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -16,11 +15,11 @@ use roostbot_store::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::auth::Principal;
 use crate::error::ApiError;
+use crate::routes::git::{DiffFile, GitRepo, checked_repo, resolve_repo, truncate};
 use crate::routes::workspaces::workspace_for;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
@@ -84,9 +83,6 @@ pub fn module() -> Module {
     Module::new(ROUTES)
 }
 
-const MAX_PATCH_BYTES: usize = 1_048_576;
-const MAX_FILES: usize = 200;
-
 fn uuid(raw: &str, field: &str) -> Result<Uuid, ApiError> {
     raw.parse()
         .map_err(|_| ApiError::BadRequest(format!("{field} 不是合法 UUID")))
@@ -117,37 +113,6 @@ async fn load(
         .filter(|r| r.created_by == principal.user_id)
         .ok_or_else(|| ApiError::NotFound("review 不存在".to_owned()))
 }
-fn checked_repo(root: &StdPath, raw: &str) -> Result<PathBuf, ApiError> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.starts_with('/') || raw.starts_with('\\') {
-        return Err(ApiError::BadRequest("repo_path 非法".to_owned()));
-    }
-    if StdPath::new(raw)
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(ApiError::BadRequest("repo_path 不能包含 ..".to_owned()));
-    }
-    let root =
-        std::fs::canonicalize(root).map_err(|_| ApiError::BadRequest("工作区不可读".to_owned()))?;
-    let path = std::fs::canonicalize(root.join(raw))
-        .map_err(|_| ApiError::BadRequest("review 路径不可读".to_owned()))?;
-    if !path.starts_with(&root) {
-        return Err(ApiError::BadRequest("repo_path 越界".to_owned()));
-    }
-    Ok(path)
-}
-fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_owned();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
 #[derive(Debug, Deserialize)]
 pub struct CreateBody {
     pub thread_id: String,
@@ -156,11 +121,9 @@ pub struct CreateBody {
     pub base_ref: String,
     #[serde(default)]
     pub head_sha: Option<String>,
-    #[serde(default = "dot")]
-    pub repo_path: String,
-}
-fn dot() -> String {
-    ".".to_owned()
+    /// 必填：workspace 内 git 仓库的相对路径（根仓库显式传 `.`）。
+    #[serde(default)]
+    pub repo_path: Option<String>,
 }
 #[derive(Debug, Deserialize, Default)]
 pub struct ListQuery {
@@ -233,19 +196,6 @@ fn view(r: &CodeReview, comments: u32, unread: u32) -> ReviewView {
         comment_count: comments,
         unread,
     }
-}
-#[derive(Debug, Serialize)]
-pub struct DiffFile {
-    pub path: String,
-    pub old_path: Option<String>,
-    pub status: String,
-    pub old_blob_sha: Option<String>,
-    pub new_blob_sha: Option<String>,
-    pub additions: u32,
-    pub deletions: u32,
-    pub binary: bool,
-    pub patch: String,
-    pub truncated: bool,
 }
 #[derive(Debug, Serialize)]
 pub struct DiffView {
@@ -345,8 +295,15 @@ pub async fn create_review(
         .as_deref()
         .map(|raw| uuid(raw, "bot_id"))
         .transpose()?;
-    let repo_path = checked_repo(&root, &body.repo_path)?;
-    let repo = GitRepo::new(repo_path);
+    let raw_repo = body
+        .repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("repo_path 必填".to_owned()))?;
+    let resolved = resolve_repo(&root, raw_repo).await?;
+    let repo_path = resolved.rel_path;
+    let repo = resolved.repo;
     if repo.dirty().await? {
         return Err(ApiError::conflict_with(
             json!({"code":"worktree_dirty","message":"工作区有未提交改动；先提交或生成检查点再 review"}),
@@ -367,7 +324,7 @@ pub async fn create_review(
             workspace_id: ws.id,
             thread_id: tid,
             bot_id,
-            repo_path: body.repo_path,
+            repo_path,
             base_ref: body.base_ref,
             base_sha,
             head_sha,
@@ -678,174 +635,4 @@ pub async fn send_review(
     Ok(Json(
         json!({"review_id": review.id, "status":"sent", "run_id": started.run_id, "turn_id": started.turn_id}),
     ))
-}
-
-struct GitRepo {
-    path: PathBuf,
-}
-impl GitRepo {
-    fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-    async fn git(&self, args: &[&str]) -> Result<String, ApiError> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&self.path)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|e| ApiError::Internal(format!("git 不可用: {e}")))?;
-        if !out.status.success() {
-            return Err(ApiError::BadRequest(format!("git {} 失败", args.join(" "))));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    }
-    async fn dirty(&self) -> Result<bool, ApiError> {
-        Ok(!self.git(&["status", "--porcelain"]).await?.is_empty())
-    }
-    async fn resolve(&self, rev: &str) -> Result<String, ApiError> {
-        if rev.starts_with('-') {
-            return Err(ApiError::BadRequest("rev 非法".to_owned()));
-        }
-        let sha = self
-            .git(&["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
-            .await?;
-        if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(ApiError::BadRequest("rev 不是提交".to_owned()));
-        }
-        Ok(sha)
-    }
-    async fn diff(
-        &self,
-        base: &str,
-        head: &str,
-        filter: Option<&str>,
-        unified: u32,
-    ) -> Result<(Vec<DiffFile>, bool), ApiError> {
-        let mut args = vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--find-renames",
-            "--name-status",
-            "-z",
-            base,
-            head,
-        ];
-        if let Some(path) = filter {
-            if path.contains("..") || StdPath::new(path).is_absolute() {
-                return Err(ApiError::BadRequest("path 非法".to_owned()));
-            }
-            args.push("--");
-            args.push(path);
-        }
-        let out = Command::new("git")
-            .args(&args)
-            .current_dir(&self.path)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|e| ApiError::Internal(format!("git 不可用: {e}")))?;
-        if !out.status.success() {
-            return Err(ApiError::BadRequest("git diff 失败".to_owned()));
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut parts = text.split('\0').filter(|p| !p.is_empty());
-        let mut files = Vec::new();
-        let mut truncated = false;
-        while let Some(status) = parts.next() {
-            if files.len() >= MAX_FILES {
-                truncated = true;
-                break;
-            }
-            let old_path = if status.starts_with('R') || status.starts_with('C') {
-                parts.next().map(str::to_owned)
-            } else {
-                None
-            };
-            let Some(path) = parts.next() else { break };
-            let path = path.to_owned();
-            let kind = status.chars().next().unwrap_or('M');
-            let patch = self.patch(base, head, &path, unified).await?;
-            let binary = patch.starts_with("Binary files ") || patch.contains("\nBinary files ");
-            let old_blob = if kind == 'A' {
-                None
-            } else {
-                self.blob(base, old_path.as_deref().unwrap_or(&path))
-                    .await
-                    .ok()
-            };
-            let new_blob = if kind == 'D' {
-                None
-            } else {
-                self.blob(head, &path).await.ok()
-            };
-            let (additions, deletions) = self.numstat(base, head, &path).await?;
-            let cut = patch.len() > MAX_PATCH_BYTES;
-            truncated |= cut;
-            files.push(DiffFile {
-                path,
-                old_path,
-                status: match kind {
-                    'A' => "added",
-                    'D' => "deleted",
-                    'R' => "renamed",
-                    'C' => "copied",
-                    _ => "modified",
-                }
-                .to_owned(),
-                old_blob_sha: old_blob,
-                new_blob_sha: new_blob,
-                additions,
-                deletions,
-                binary,
-                patch: if cut {
-                    truncate(&patch, MAX_PATCH_BYTES)
-                } else {
-                    patch
-                },
-                truncated: cut,
-            });
-        }
-        Ok((files, truncated))
-    }
-    async fn patch(
-        &self,
-        base: &str,
-        head: &str,
-        path: &str,
-        unified: u32,
-    ) -> Result<String, ApiError> {
-        self.git(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--find-renames",
-            &format!("--unified={unified}"),
-            base,
-            head,
-            "--",
-            path,
-        ])
-        .await
-    }
-    async fn blob(&self, commit: &str, path: &str) -> Result<String, ApiError> {
-        self.git(&["rev-parse", "--verify", &format!("{commit}:{path}")])
-            .await
-    }
-    async fn numstat(&self, base: &str, head: &str, path: &str) -> Result<(u32, u32), ApiError> {
-        let out = self
-            .git(&["diff", "--numstat", base, head, "--", path])
-            .await?;
-        let Some(line) = out.lines().next() else {
-            return Ok((0, 0));
-        };
-        let mut f = line.split('\t');
-        Ok((
-            f.next().and_then(|v| v.parse().ok()).unwrap_or(0),
-            f.next().and_then(|v| v.parse().ok()).unwrap_or(0),
-        ))
-    }
 }
