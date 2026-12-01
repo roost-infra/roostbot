@@ -379,6 +379,7 @@ mod tests {
                     base_url: Some(base_url.to_owned()),
                     client_id: Some("client".to_owned()),
                     secret: Some("secret".to_owned()),
+                    mcp_url: None,
                 },
                 ..IntegrationSettings::default()
             },

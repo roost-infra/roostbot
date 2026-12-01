@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use roostbot_store::{McpServer, McpStore, McpStoreError, VaultSnapshot};
+use roostbot_store::{McpServer, McpStore, McpStoreError, UserMcpServer, VaultSnapshot};
 use thiserror::Error;
 
 use crate::file::write_vault_file;
@@ -68,6 +68,31 @@ impl<T: McpStore + ?Sized> VaultSnapshotSource for T {
 pub fn collect_server_refs(servers: &[McpServer]) -> Vec<String> {
     let mut refs = BTreeSet::new();
     for server in servers.iter().filter(|server| server.enabled) {
+        refs.extend(server.env_refs.iter().cloned());
+        refs.extend(server.header_refs.iter().cloned());
+    }
+    refs.into_iter().collect()
+}
+
+/// 工作区级 + 继承的用户级 server 的引用并集。
+///
+/// 用户级 server（`scope='user'`，`new_workspaces=true`）也会进沙箱 overlay，
+/// 所以它们的 `env_refs` / `header_refs` 必须在同一个跑回合的 vault 文件里解析
+/// （issue #286 的 Composio 行就是这种）。合并规则与 overlay / 工具面一致：
+/// **同名以工作区级为准**，被遮蔽的用户级行不贡献引用。
+#[must_use]
+pub fn collect_vault_refs(workspace: &[McpServer], inherited: &[UserMcpServer]) -> Vec<String> {
+    let mut refs: BTreeSet<String> = BTreeSet::new();
+    let mut owned: BTreeSet<&str> = BTreeSet::new();
+    for server in workspace.iter().filter(|server| server.enabled) {
+        owned.insert(server.name.as_str());
+        refs.extend(server.env_refs.iter().cloned());
+        refs.extend(server.header_refs.iter().cloned());
+    }
+    for server in inherited.iter().filter(|server| server.enabled) {
+        if owned.contains(server.name.as_str()) {
+            continue;
+        }
         refs.extend(server.env_refs.iter().cloned());
         refs.extend(server.header_refs.iter().cloned());
     }
@@ -428,6 +453,53 @@ mod tests {
         disabled.env_refs = vec!["D".to_owned()];
         let refs = collect_server_refs(&[enabled, disabled]);
         assert_eq!(refs, vec!["A".to_owned(), "B".to_owned(), "C".to_owned()]);
+    }
+
+    /// 9) 用户级继承行也贡献引用；同名以工作区级为准，禁用行不贡献。
+    #[test]
+    fn collect_vault_refs_merges_inherited_user_servers() {
+        let mut workspace = test_server("shared");
+        workspace.env_refs = vec!["WORKSPACE_TOKEN".to_owned()];
+        let mut inherited = test_user_server("shared");
+        inherited.header_refs = vec!["SHADOWED".to_owned()];
+        let mut connector = test_user_server("composio");
+        connector.header_refs = vec!["x-api-key".to_owned()];
+        let mut disabled = test_user_server("disabled");
+        disabled.enabled = false;
+        disabled.header_refs = vec!["UNUSED".to_owned()];
+
+        let refs = collect_vault_refs(&[workspace], &[inherited, connector, disabled]);
+        assert_eq!(
+            refs,
+            vec!["WORKSPACE_TOKEN".to_owned(), "x-api-key".to_owned(),],
+            "用户级 header 应合并，同名被遮蔽，禁用行不贡献"
+        );
+    }
+
+    fn test_user_server(name: &str) -> UserMcpServer {
+        UserMcpServer {
+            user_id: "user-a".to_owned(),
+            name: name.to_owned(),
+            transport: roostbot_store::McpTransport::Http,
+            command: None,
+            args: Vec::new(),
+            env_refs: Vec::new(),
+            url: Some("https://example.test/mcp".to_owned()),
+            header_refs: Vec::new(),
+            enabled: true,
+            new_workspaces: true,
+            placement: roostbot_store::McpPlacement::Sandbox,
+            discovery_uses_secrets: true,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
+            version: 1,
+            tools: Vec::new(),
+            tools_synced_at: None,
+            provider_config: serde_json::json!({}),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
     }
 
     fn test_server(name: &str) -> McpServer {

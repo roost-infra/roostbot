@@ -653,6 +653,10 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/mcp/servers/{name}/discover"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/mcp/servers/{name}/oauth/start"
   },
   {

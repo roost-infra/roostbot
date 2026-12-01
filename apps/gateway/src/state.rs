@@ -9,7 +9,7 @@ use std::sync::Arc;
 use roostbot_core::Env;
 use roostbot_grant::{DEFAULT_TTL_SECS, EgressClaim, GrantSigner};
 use roostbot_policy::tools::guarded_tools_from_config;
-use roostbot_store::{BotStore, McpStore, WorkspaceStore};
+use roostbot_store::{BotStore, McpStore, UserMcpStore, WorkspaceStore};
 use roostbot_vault::SecretBox;
 
 /// 部署配置（全部来自环境变量，启动时一次解析完）。
@@ -110,6 +110,10 @@ fn comma_list(name: &str) -> Vec<String> {
 #[derive(Clone)]
 pub struct GatewayState {
     pub mcp: Arc<dyn McpStore>,
+    /// 用户级 MCP（`scope='user'`）：issue #286 的 app connector 行在这里。
+    /// 签发 vault 时要把 `new_workspaces=true` 的继承行引用一起解封，否则沙箱
+    /// 里的 Composio HTTP MCP 拿不到 header 凭据。
+    pub mcp_user: Arc<dyn UserMcpStore>,
     pub bots: Arc<dyn BotStore>,
     pub workspaces: Arc<dyn WorkspaceStore>,
     /// **只在这里解密**（ADR 0023）。

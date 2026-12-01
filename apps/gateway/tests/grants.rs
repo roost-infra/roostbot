@@ -17,7 +17,7 @@ use roostbot_grant::{
 use roostbot_protocol::workspace::{Workspace, WorkspaceAccess, WorkspaceStatus};
 use roostbot_store::{
     ApprovalMode, BotStatus, BotStore, McpServerDraft, McpStore, McpTransport, MemoryBotStore,
-    MemoryMcpStore, MemoryWorkspaceStore, NewBot, WorkspaceStore,
+    MemoryMcpStore, MemoryUserMcpStore, MemoryWorkspaceStore, NewBot, WorkspaceStore,
 };
 use roostbot_vault::{SecretBox, V2SecretBox};
 use serde_json::{Value, json};
@@ -35,6 +35,7 @@ struct Fixture {
 
 async fn fixture() -> Fixture {
     let mcp = Arc::new(MemoryMcpStore::new());
+    let mcp_user = Arc::new(MemoryUserMcpStore::new());
     let bots = Arc::new(MemoryBotStore::new());
     let workspaces = Arc::new(MemoryWorkspaceStore::new());
     let secrets: Arc<dyn SecretBox> = Arc::new(V2SecretBox::from_key([9_u8; 32]));
@@ -117,6 +118,7 @@ async fn fixture() -> Fixture {
 
     let state = GatewayState {
         mcp,
+        mcp_user,
         bots,
         workspaces,
         secrets,
