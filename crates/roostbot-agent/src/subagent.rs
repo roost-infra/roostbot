@@ -303,6 +303,17 @@ impl SubAgentHub {
         Ok(handle)
     }
 
+    /// 把持久层里已登记的子代理补回本回合的 hub。
+    ///
+    /// hub 是每回合新建的内存表；跨回合 `read_agent_report` / `wait_agent` 不能
+    /// 只看这张表，否则上一回合 spawn 的子代理会在下一回合变成 Unknown。
+    pub fn register_handle(&self, handle: SubAgentHandle) {
+        self.agents
+            .lock()
+            .expect("登记表锁未被毒化")
+            .insert(handle.id.clone(), handle);
+    }
+
     #[must_use]
     pub fn get(&self, id: &str) -> Option<SubAgentHandle> {
         self.agents

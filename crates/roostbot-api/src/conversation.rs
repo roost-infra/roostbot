@@ -1372,6 +1372,25 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             Arc::new(crate::subagent_spawner::FakeSubAgentSpawner)
         };
         let subagents = Arc::new(roostbot_agent::SubAgentHub::new(spawner));
+        // hub 是每回合新建的；把父线程已登记的子代理补进来，跨回合
+        // `read_agent_report` / `wait_agent` 才找得到上一回合 spawn 的 id。
+        if let Ok(records) = state
+            .stores
+            .subagent
+            .list_by_parent(thread_id, &research_user)
+            .await
+        {
+            for record in records {
+                subagents.register_handle(roostbot_agent::subagent::SubAgentHandle {
+                    id: record.name,
+                    thread_id: record.thread_id,
+                    run_id: record.run_id,
+                    parent_thread_id: record.parent_thread_id,
+                    parent_turn_id: record.parent_turn_id,
+                    role: record.role,
+                });
+            }
+        }
         // bot / 交棒工具（`list_bots` / `create_bot` / `delegate_to_analyst` / `report_to`）。
         let registry = crate::bot_tools::attach(
             registry,
