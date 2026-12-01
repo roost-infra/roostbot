@@ -1,4 +1,5 @@
-//! issue #333 契约测试：workspace 多仓库发现 / 当前 changes status / worktree diff。
+//! issue #333 契约测试：workspace 多仓库发现 / 当前 changes status / worktree diff，
+//! 以及 create review 的 `repo_path` 必填契约。
 //!
 //! 与 `api_workspaces.rs` 一样离网：内存存储 + 临时 `data_dir`，git 仓库真的落盘。
 
@@ -8,7 +9,7 @@ use std::path::Path;
 
 use axum::http::{StatusCode, header};
 use common::{ALICE, Harness};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
@@ -155,4 +156,95 @@ async fn workspace_git_changes_contract() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(repos.as_array().expect("裸数组").is_empty());
+}
+
+/// `POST /code-reviews` 的 `repo_path` 契约：必填、workspace 内 git 仓库根相对路径；
+/// 根仓库显式传 `.`，省略或空值返回 400（旧客户端默认 `.` 的行为已移除）。
+#[tokio::test]
+async fn create_review_requires_repo_path_contract() {
+    let harness = Harness::new();
+    let workspace = harness
+        .create_workspace(ALICE, "review-repo-path", None)
+        .await;
+    let workspace_id = workspace["id"].as_str().expect("workspace id");
+    let root = Path::new(workspace["root_path"].as_str().expect("root_path"));
+
+    // workspace 根本身就是 git 仓库：根仓库的 repo_path 是 `.`。
+    init_repo(root);
+    std::fs::write(root.join("note.txt"), "one\n").expect("write");
+    commit_all(root, "base");
+    std::fs::write(root.join("note.txt"), "one\ntwo\n").expect("write");
+    commit_all(root, "head");
+
+    let (status, headers, thread) = harness
+        .send(
+            "POST",
+            "/api/v1/threads",
+            ALICE,
+            Some(json!({ "title": "review" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建线程失败: {thread}");
+    assert!(headers.get(header::CONTENT_LOCATION).is_some());
+    let thread_id = thread["id"].as_str().expect("thread id").to_owned();
+    let uri = format!("/api/v1/workspaces/{workspace_id}/code-reviews");
+
+    // 省略 repo_path / 空串 / 纯空白：400，旧客户端会撞上这条不兼容变化。
+    for body in [
+        json!({ "thread_id": thread_id, "base_ref": "HEAD~1", "head_sha": "HEAD" }),
+        json!({ "thread_id": thread_id, "base_ref": "HEAD~1", "head_sha": "HEAD", "repo_path": "" }),
+        json!({ "thread_id": thread_id, "base_ref": "HEAD~1", "head_sha": "HEAD", "repo_path": "   " }),
+    ] {
+        let (status, _, error) = harness.send("POST", &uri, ALICE, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["detail"]["message"], "repo_path 必填", "{error}");
+    }
+
+    // 根仓库显式传 `.`：201 + Content-Location，响应的 repo_path 是 `.`。
+    let (status, headers, review) = harness
+        .send(
+            "POST",
+            &uri,
+            ALICE,
+            Some(json!({
+                "thread_id": thread_id,
+                "repo_path": ".",
+                "base_ref": "HEAD~1",
+                "head_sha": "HEAD",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{review}");
+    assert_eq!(review["repo_path"], ".");
+    let expected_location = format!(
+        "/api/v1/workspaces/{workspace_id}/code-reviews/{}",
+        review["id"].as_str().expect("review id")
+    );
+    assert_eq!(
+        headers
+            .get(header::CONTENT_LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some(expected_location.as_str())
+    );
+
+    // 路径存在但不是 git 仓库根目录：400。
+    std::fs::create_dir_all(root.join("plain")).expect("mkdir");
+    let (status, _, error) = harness
+        .send(
+            "POST",
+            &uri,
+            ALICE,
+            Some(json!({
+                "thread_id": thread_id,
+                "repo_path": "plain",
+                "base_ref": "HEAD~1",
+                "head_sha": "HEAD",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(
+        error["detail"]["message"], "repo_path 不是工作区内的 git 仓库根目录",
+        "{error}"
+    );
 }
