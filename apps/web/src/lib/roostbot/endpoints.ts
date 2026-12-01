@@ -30,6 +30,15 @@ export const paths = {
   approvalAnswer: (approvalId: string) =>
     `/api/v1/approvals/${encodeURIComponent(approvalId)}/answer`,
 
+  /**
+   * GET：子代理列表。`parent_thread_id` 只看某个线程派生的子线程（issue #306
+   * 刷新恢复卡片用）；不带它时是设置页看到的子代理清单。
+   */
+  subagents: (parentThreadId?: string) =>
+    parentThreadId
+      ? `/api/v1/subagents?parent_thread_id=${encodeURIComponent(parentThreadId)}`
+      : '/api/v1/subagents',
+
   /** GET list / POST create: Git review，workspace 是授权边界。 */
   codeReviews: (workspaceId: string) =>
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/code-reviews`,

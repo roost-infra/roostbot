@@ -48,6 +48,7 @@ function setup() {
     currentMessageRef: { current: BUBBLE as string | null },
     pendingPTCBackfillRef: { current: new Map() },
     subagentHistory: { toolCalls: new Map() },
+    terminalTaskOutcomesRef: { current: new Map<string, 'completed' | 'cancelled' | 'error'>() },
     setTokenUsage: vi.fn(),
     setNextSummary: vi.fn(),
     nextSummaryOwedRef: { current: false },
@@ -176,6 +177,194 @@ describe('live chain: reasoning', () => {
     const thoughts = Object.values(bubble().reasoningProcesses as Record<string, Record<string, unknown>>);
     expect(thoughts).toHaveLength(1);
     expect(thoughts[0]).toMatchObject({ content: 'bond markets…', isReasoning: false, reasoningComplete: true });
+  });
+});
+
+describe('live chain: forwarded subagent frames (issue #306)', () => {
+  const AGENT = 'task:sa-1a2b3c4d';
+  const SHORT = 'sa-1a2b3c4d';
+
+  /** The spawn_agent call the model made, as the parent lane renders it. */
+  const spawnCall = () => frame(20, 'item_started', {
+    item: item('tool_call', { call_id: 'call-spawn', name: 'spawn_agent', args: { message: '查 AAPL 估值', agent_type: 'research' } }, { id: 'tc-spawn', status: 'started' }),
+  });
+  /** Its reply: the artifact carries the call ↔ task link the refresh replay
+   *  also relies on (`artifact.task_id`). */
+  const spawnReply = () => frame(21, 'item_completed', {
+    item: item('tool_result', {
+      call_id: 'call-spawn',
+      ok: true,
+      preview: `已派生 ${SHORT}`,
+      artifact: { task_id: SHORT, action: 'spawned' },
+    }, { id: 'tr-spawn' }),
+  });
+  const started = () => frame(22, 'subagent_started', {
+    agent: AGENT,
+    child_thread_id: 'child-thread-1',
+    child_run_id: 'child-run-1',
+    role: 'research',
+    title: '查 AAPL 估值',
+    tool_call_id: 'call-spawn',
+  });
+  const done = (status = 'completed') => frame(23, 'subagent_done', {
+    agent: AGENT,
+    status,
+    summary: '查完了',
+    usage: { input_tokens: 10, output_tokens: 5 },
+  });
+
+  /** A parent-lane tool call (spawn_agent / resume_agent / send_message …). */
+  const toolCall = (seq: number, name: string, args: Record<string, unknown>, id = `call-${name}`) => frame(
+    seq,
+    'item_started',
+    { item: item('tool_call', { call_id: id, name, args }, { id: `tc-${name}`, status: 'started' }) },
+  );
+  const MESSAGE_PREFIX = `subagent-${AGENT}-assistant`;
+  const cardPatches = (rt: ReturnType<typeof setup>['rt']) => (
+    (rt.updateSubagentCard as unknown as { mock: { calls: [string, Record<string, unknown>][] } }).mock.calls
+      .filter(([taskId]) => taskId === AGENT)
+      .map(([, patch]) => patch)
+  );
+  /** The task's transcript as the latest card write that carried one. */
+  const cardMessages = (rt: ReturnType<typeof setup>['rt']) => {
+    const patches = cardPatches(rt);
+    for (let i = patches.length - 1; i >= 0; i -= 1) {
+      const messages = patches[i].messages as { id: string; content?: string }[] | undefined;
+      if (Array.isArray(messages)) return messages;
+    }
+    return [];
+  };
+
+  it('creates the task card on subagent_started, before any terminal frame', () => {
+    const { feed, rt } = setup();
+    feed([spawnCall(), started()]);
+
+    expect(rt.updateSubagentCard).toHaveBeenCalledWith(AGENT, expect.objectContaining({
+      agentId: AGENT,
+      taskId: AGENT,
+      displayId: `Task-${SHORT}`,
+      description: '查 AAPL 估值',
+      prompt: '查 AAPL 估值',
+      type: 'research',
+      status: 'running',
+      isActive: true,
+    }));
+    // The spawn call → task link, which the inline card's click path uses.
+    expect(rt.subagentHistory.toolCalls.get('call-spawn')).toBe(AGENT);
+  });
+
+  it('settles the card and the inline row from subagent_done, with the run usage', () => {
+    const { feed, bubble, rt } = setup();
+    feed([spawnCall(), spawnReply(), started(), done()]);
+
+    // Inline row: the segment is keyed by the spawn call id (deriveTaskSegment),
+    // and the artifact mapped it to the task the done frame names.
+    const tasks = bubble().subagentTasks as Record<string, { status: string }>;
+    expect(tasks['call-spawn'].status).toBe('completed');
+
+    const lastPatch = (rt.updateSubagentCard as unknown as { mock: { calls: [string, Record<string, unknown>][] } })
+      .mock.calls.filter(([taskId]) => taskId === AGENT).at(-1)?.[1];
+    expect(lastPatch).toMatchObject({ status: 'completed', isActive: false });
+    // The child run's cumulative usage replaces the card total; it is never
+    // added to the parent turn's usage.
+    expect(lastPatch?.tokenUsage).toEqual({ input: 10, output: 5, total: 15 });
+    expect(rt.terminalTaskOutcomesRef.current.get(SHORT)).toBe('completed');
+  });
+
+  it('normalizes the wire vocabulary (failed → error) and keeps it monotonic', () => {
+    const { feed, rt } = setup();
+    feed([
+      spawnCall(), started(),
+      frame(23, 'subagent_status', { agent: AGENT, status: 'failed', error: '模型超时' }),
+      // A stale running signal after the settle must not reopen the card…
+      frame(24, 'subagent_status', { agent: AGENT, status: 'running' }),
+      // …and neither may the spawn frame itself, replayed by a reconnect.
+      started(),
+    ]);
+    expect(rt.terminalTaskOutcomesRef.current.get(SHORT)).toBe('error');
+    const patches = (rt.updateSubagentCard as unknown as { mock: { calls: [string, Record<string, unknown>][] } })
+      .mock.calls.filter(([taskId]) => taskId === AGENT).map(([, patch]) => patch);
+    // started (running), the failure, then the replayed spawn keeping it settled.
+    expect(patches.map((patch) => patch.status)).toEqual(['running', 'error', 'error']);
+    expect(patches[1].error).toBe('模型超时');
+    expect(patches.slice(1).some((patch) => patch.isActive === true)).toBe(false);
+  });
+
+  it('opens a new assistant message for a resumed run after a settle', () => {
+    const { feed, rt } = setup();
+    // Run 0: one piece of prose, then the task settles.
+    feed([
+      spawnCall(), spawnReply(), started(),
+      frame(24, 'subagent_message', { agent: AGENT, item_id: 'm0', kind: 'agent_message', phase: 'delta', delta: '第一段' }),
+      done(),
+    ]);
+    expect(rt.terminalTaskOutcomesRef.current.get(SHORT)).toBe('completed');
+    expect(cardMessages(rt).map((m) => m.id)).toEqual([`${MESSAGE_PREFIX}-0`]);
+
+    // The model resumes it. The forwarded lane has no user_message boundary, so
+    // the resume tool call is what retracts the settle and opens run 1.
+    feed([toolCall(30, 'resume_agent', { target: SHORT }, 'call-resume')]);
+    expect(rt.terminalTaskOutcomesRef.current.get(SHORT)).toBeUndefined();
+
+    feed([
+      frame(31, 'subagent_status', { agent: AGENT, status: 'running' }),
+      frame(32, 'subagent_message', { agent: AGENT, item_id: 'm1', kind: 'agent_message', phase: 'delta', delta: '第二段' }),
+    ]);
+
+    const messages = cardMessages(rt);
+    expect(messages.map((m) => m.id)).toEqual([`${MESSAGE_PREFIX}-0`, `${MESSAGE_PREFIX}-1`]);
+    // The previous run's message is untouched; the new prose opened its own.
+    expect(messages[0].content).toBe('第一段');
+    expect(messages[1].content).toBe('第二段');
+  });
+
+  it('does not open a new message for a task that is still running', () => {
+    const { feed, rt } = setup();
+    feed([
+      spawnCall(), started(),
+      frame(25, 'subagent_message', { agent: AGENT, item_id: 'm0', kind: 'agent_message', phase: 'delta', delta: '第一段' }),
+      // Not settled: `send_message` only queues text into the running task (the
+      // backend's send on a finished task is what opens a new run).
+      toolCall(26, 'send_message', { agent_id: SHORT }, 'call-send'),
+      frame(27, 'subagent_message', { agent: AGENT, item_id: 'm0', kind: 'agent_message', phase: 'delta', delta: '第二段' }),
+    ]);
+
+    const messages = cardMessages(rt);
+    expect(messages.map((m) => m.id)).toEqual([`${MESSAGE_PREFIX}-0`]);
+    expect(messages[0].content).toBe('第一段第二段');
+  });
+
+  it('advances the reconnect cursor with a forwarded frame, but not with a mux task frame', () => {
+    const { feed, process, rt } = setup();
+    feed([started()]); // parent seq 22
+    expect(rt.lastEventIdRef.current).toBe(22);
+
+    // A dsalpa mux task frame carries a per-task seq (no parent cursor); using
+    // it would overshoot the parent run's replay window.
+    process({
+      event: 'message_chunk', agent: AGENT, content_type: 'text', content: 'x', _eventId: 7,
+    } as unknown as SSEEvent);
+    expect(rt.lastEventIdRef.current).toBe(22);
+  });
+
+  it('does not draw a second card or count tokens again for the legacy sub_agent_result item', () => {
+    const { feed, rt } = setup();
+    const before = (rt.updateSubagentCard as unknown as { mock: { calls: unknown[] } }).mock.calls.length;
+    feed([
+      started(),
+      done(),
+      // `notify_parent` still writes this item; it maps to `workflow_status`,
+      // which this view has never drawn. It must stay that way.
+      frame(24, 'item_completed', {
+        item: item('sub_agent_result', { child_thread_id: 'child-thread-1', status: 'completed', summary: '查完了' }),
+      }),
+    ]);
+    const after = (rt.updateSubagentCard as unknown as { mock: { calls: [string, Record<string, unknown>][] } }).mock.calls;
+    const taskPatches = after.slice(before).filter(([taskId]) => taskId === AGENT);
+    // One card: started (create) + done (settle), nothing from sub_agent_result.
+    expect(taskPatches.map(([, patch]) => patch.status)).toEqual(['running', 'completed']);
+    // The terminal usage appears exactly once, on the done write.
+    expect(taskPatches.filter(([, patch]) => 'tokenUsage' in patch)).toHaveLength(1);
   });
 });
 

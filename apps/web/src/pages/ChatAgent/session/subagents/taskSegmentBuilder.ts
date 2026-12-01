@@ -5,9 +5,9 @@
  * turn did — the two used to carry copy-pasted branches that drifted silently.
  */
 import type { SubagentTaskRecord, SubagentTaskSegment } from '@/types/chat';
-import { isToolResultFailure } from './subagentStatus';
+import { isToolResultFailure, isTerminalStatus, normalizeWireStatus } from './subagentStatus';
 import { normalizeAction } from '../../hooks/utils/eventUtils';
-import { WORKFLOW_TASK_TYPE } from './workflowRunState';
+import { WORKFLOW_TASK_TYPE, DEFAULT_SUBAGENT_TYPE } from './workflowRunState';
 import { bareTaskId, isTaskAgentId } from '../../utils/agentId';
 
 interface ToolCallLike {
@@ -46,6 +46,27 @@ export function deriveTaskSegment(
         description: description || (args.workflow as string) || '',
         prompt: description,
         type: WORKFLOW_TASK_TYPE,
+        action: 'init',
+        status: 'running',
+      },
+      stacks: false,
+    };
+  }
+
+  // issue #306：后端自己的多 agent 工具是 `spawn_agent { message, agent_type }`
+  // （#190），语义等同一次 Task spawn——同一条 segment/record 机制，同一张内联
+  // 卡片。它与 `Task` 的差别只有参数名：没有 description，任务正文是 `message`，
+  // 角色是 `agent_type`。卡片与任务的关联由 `subagent_started.tool_call_id`
+  // （实时）或 ToolResult artifact 的 `task_id`（刷新回放）建立，这里只画卡片。
+  if (toolCall.name === 'spawn_agent') {
+    const message = (args.message as string) || description;
+    return {
+      segment: { type: 'subagent_task', subagentId: toolCallId, order },
+      record: {
+        subagentId: toolCallId,
+        description: message,
+        prompt: message,
+        type: (args.agent_type as string) || DEFAULT_SUBAGENT_TYPE,
         action: 'init',
         status: 'running',
       },
@@ -146,7 +167,19 @@ export function applyTaskSegment(
   if (derived.stacks || !exists) {
     contentSegments.push({ ...derived.segment });
   }
-  subagentTasks[toolCallId] = derived.stacks
-    ? { ...derived.record }
-    : { ...(subagentTasks[toolCallId] || {}), ...derived.record };
+  if (derived.stacks) {
+    // A resume is a new card of its own; nothing to merge.
+    subagentTasks[toolCallId] = { ...derived.record };
+    return;
+  }
+  const existing = subagentTasks[toolCallId];
+  const merged: SubagentTaskRecord = { ...(existing || {}), ...derived.record };
+  // Terminal is monotonic: a launch card that already settled (a live
+  // `subagent_done`, a refused launch, a refresh list stamp) must not be
+  // painted back to `running` by a re-derived spawn — the same tool call is
+  // re-applied as its args fill in, by a reconnect replay, and by a later
+  // history replay in the same message.
+  const settledStatus = normalizeWireStatus(existing?.status);
+  if (settledStatus && isTerminalStatus(settledStatus)) merged.status = settledStatus;
+  subagentTasks[toolCallId] = merged;
 }

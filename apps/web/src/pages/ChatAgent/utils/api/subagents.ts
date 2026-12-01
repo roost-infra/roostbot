@@ -9,6 +9,7 @@
  */
 import { api, ApiError } from '@/api/client';
 import { apiErrorCoded, apiErrorObject, apiErrorStatus } from '@/api/errors';
+import { paths } from '@/lib/roostbot/endpoints';
 
 export type SubagentTool = 'web' | 'market_data' | 'code' | 'shell';
 
@@ -188,7 +189,57 @@ async function whenReady<T>(call: () => Promise<T>): Promise<T> {
 }
 
 export async function getSubagents(): Promise<SubagentsResponse> {
-  const { data } = await whenReady(() => api.get<SubagentsResponse>('/api/v1/subagents'));
+  const { data } = await whenReady(() => api.get<SubagentsResponse>(paths.subagents()));
+  return data;
+}
+
+/**
+ * One child thread as `GET /api/v1/subagents?parent_thread_id=` lists it
+ * (issue #306's refresh restore).
+ *
+ * This is a **different row shape** from `SubagentView`: those are the user's
+ * configured subagent definitions, while these are the child threads a thread
+ * actually spawned. Only the fields a card needs are typed; the route returns
+ * more (persona/model/source…) that the chat card does not read.
+ */
+export interface ThreadSubagentRecord {
+  /** The task id live frames and task routes use: `sa-…`. Absent from a server
+   *  that predates the field (issue #306 refresh restore). */
+  task_id?: string | null;
+  /** The child thread's id (the dsalpha-aligned `SubagentView.name`; the
+   *  settings pane addresses rows by it). */
+  name: string;
+  /** The child thread's id. */
+  thread_id: string;
+  parent_thread_id: string | null;
+  /** The child thread's title (task text's first line). */
+  title: string;
+  description: string | null;
+  /** Resolved role preset name, null for a row with no registry entry. */
+  role: string | null;
+  /** Registry status: running/completed/failed/cancelled; null for legacy rows. */
+  status: string | null;
+  created_at: string | null;
+  summary: string | null;
+}
+
+export interface ThreadSubagentsResponse {
+  subagents: ThreadSubagentRecord[];
+  next_cursor?: string | null;
+  [key: string]: unknown;
+}
+
+/**
+ * The child threads of one parent thread — the durable side of the live
+ * `subagent_*` frames (those frames are transport-only, so a reload rebuilds
+ * cards from here). Best-effort by the caller: a failed read must not fail the
+ * transcript load.
+ */
+export async function getThreadSubagents(parentThreadId: string): Promise<ThreadSubagentsResponse> {
+  if (!parentThreadId) throw new Error('Parent thread ID is required');
+  const { data } = await whenReady(() =>
+    api.get<ThreadSubagentsResponse>(paths.subagents(parentThreadId)),
+  );
   return data;
 }
 

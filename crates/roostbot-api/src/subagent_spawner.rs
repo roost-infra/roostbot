@@ -46,7 +46,7 @@ use roostbot_agent::subagent::{
 };
 use roostbot_core::{CheckpointWrite, RunId, SubAgentCheckpoint, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
-use roostbot_protocol::{Notification, Thread, TurnStatus};
+use roostbot_protocol::{Frame, Notification, Thread, TurnStatus};
 use roostbot_store::{
     InboxKind, NewInboxItem, NewSubAgent, SubAgentRecord, SubAgentStatus, SubAgentStoreError,
     ThreadEvent,
@@ -70,6 +70,20 @@ pub const DEFAULT_MAX_DEPTH: u32 = 2;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// 完成通知的后台等待上限（引擎卡死时的兜底；正常回合远小于它）。
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+/// 收口时给**展示转发任务**的宽限（PR #308 review（issue #306））。
+///
+/// 内容帧正常随子 run 的 `turn_completed` 帧瞬间发完；这里只等一个很小的上限，
+/// 超时直接取消转发，登记终态 / 唤醒父回合因此永远不会被展示路径拖住。取 2s
+/// 而不是无界等待：卡住的唯一已知原因是转发订阅 `Lagged` 丢帧，丢帧后内容展示
+/// 本来就不完整，及时收工比继续等更有用。
+const RELAY_GRACE: Duration = Duration::from_secs(2);
+/// 收口时读「回合终态词」的上限（PR #308 review）。
+///
+/// 这次读库发生在 `finish()` **之前**（终态帧要先于登记终态发出）；DB 卡住时
+/// 不能反过来把登记终态与父回合唤醒一起拖住，所以给它一个很短的上限，超时退回
+/// 登记表自己的词表。读错了只影响卡片文案（cancelled vs interrupted），不影响
+/// 任何执行或存储事实。
+const TERMINAL_ENRICH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// 两条硬上限（可配）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +123,21 @@ impl SubAgentLimits {
             max_depth: positive(depth, DEFAULT_MAX_DEPTH),
         }
     }
+}
+
+/// `spawn` 时一次性确定的卡片信息（issue #306 的 `subagent_started` 帧）。
+///
+/// 只放"起跑那一刻才知道、之后不会再变"的展示字段：agent 名从 handle 派生，
+/// 父子 run/thread id 从 `watch` 的参数拿。`send` / `resume` 起的新回合不发
+/// `subagent_started`（卡片已经在），所以它们传 `None`。
+#[derive(Debug, Clone)]
+struct SubAgentCard {
+    /// 解析后的角色预设名（未知 / 没给是空串）。
+    role: String,
+    /// 子线程标题（任务首行截断）。
+    title: String,
+    /// 触发 spawn 的模型工具调用 id（非工具路径是空串）。
+    tool_call_id: String,
 }
 
 /// 真实的 spawner：一个 `AppState` 句柄 + 两条上限。
@@ -538,8 +567,25 @@ impl RealSubAgentSpawner {
         work_dir.to_owned()
     }
 
-    /// 后台等终态 → 登记终态 + 通知父线程。`send` 起的回合也走这里。
-    fn watch(&self, handle: SubAgentHandle, run_id: RunId, turn_id: TurnId) {
+    /// 后台等终态 → 登记终态 + 通知父线程。`send` / `resume` 起的回合也走这里。
+    ///
+    /// `card` 只在 `spawn` 时给出：它决定是否发 `subagent_started`（issue #306）。
+    ///
+    /// ## 展示路径与登记路径解耦（PR #308 review（issue #306））
+    ///
+    /// 起跑帧（started / running）在这里**同步**发；内容转发（工具 / 正文）是
+    /// 独立 `tokio::spawn` 任务。登记终态与唤醒父回合**绝不**无界等待转发：
+    /// 转发只是卡片展示，若它因 `Lagged` 丢掉终态帧而卡在 `recv()`，旧实现的
+    /// `join!` 会让子代理一直停在 `running`（直到 6h 兜底超时），而子回合其实
+    /// 早已结束。现在只给转发一个很小的有界宽限（[`RELAY_GRACE`]），超时直接
+    /// 取消，再发终态帧、写登记、唤醒父回合。
+    fn watch(
+        &self,
+        handle: SubAgentHandle,
+        run_id: RunId,
+        turn_id: TurnId,
+        card: Option<SubAgentCard>,
+    ) {
         let spawner = self.clone();
         tokio::spawn(async move {
             let parent_run = spawner
@@ -548,6 +594,8 @@ impl RealSubAgentSpawner {
                     turn_id: handle.parent_turn_id,
                 })
                 .await;
+            // 起跑帧同步发（内部先订阅子 run），内容转发交给独立任务。
+            let mut relay = spawner.start_relay(parent_run, &handle, run_id, card.as_ref());
             let outcome = spawner
                 .wait_for_turn(handle.thread_id, run_id, turn_id, Some(NOTIFY_TIMEOUT))
                 .await
@@ -557,6 +605,10 @@ impl RealSubAgentSpawner {
             let status = Self::finish_status(&outcome);
             if status == SubAgentStatus::Running {
                 // 兜底超时（引擎卡死）：不写终态，让调用方还能再 wait。
+                // 转发任务也一并收掉：它只服务本次展示，不该在后台挂 6h。
+                if let Some(relay) = relay.take() {
+                    relay.abort();
+                }
                 return;
             }
             let text = Self::outcome_text(&outcome);
@@ -568,6 +620,31 @@ impl RealSubAgentSpawner {
             // `turn_id` / `item_seq` 与旧结论盖到新回合的断点上。
             spawner
                 .write_watermark(&handle, turn_id, status, text.as_deref())
+                .await;
+            // 有界宽限：内容帧通常随 `turn_completed` 帧瞬间发完，这里只给一个
+            // 很小的上限，保证终态帧排在子内容帧之后，又不让展示路径拖住登记。
+            // 超时则取消转发并等它真正退出，迟到的内容帧不能再出现在终态之后。
+            if let Some(mut relay) = relay
+                && tokio::time::timeout(RELAY_GRACE, &mut relay).await.is_err()
+            {
+                relay.abort();
+                // 等任务真的退出：`abort` 只在下一个 await 点生效，不等的话
+                // 可能还有一帧内容落在终态帧之后。
+                let _ = relay.await;
+                tracing::debug!(name = %handle.id, "子代理内容转发未在宽限内结束，已取消");
+            }
+            // issue #306/#308 review：终态帧必须在 `finish()` **之前**发——
+            // 否则 `send` / `resume` 可能在 finish 之后立刻起新 run，而旧回合的
+            // 终态帧后到，会把新卡片覆盖回旧状态。
+            spawner
+                .emit_terminal_frames(
+                    &handle,
+                    parent_run,
+                    run_id,
+                    turn_id,
+                    status,
+                    text.as_deref(),
+                )
                 .await;
             if let Err(err) = spawner
                 .state
@@ -611,6 +688,248 @@ impl RealSubAgentSpawner {
                 )
                 .await;
         });
+    }
+
+    /// 子代理在父线程上的稳定标识（前端按它归组卡片）：`task:<sa-id>`。
+    fn agent_label(handle: &SubAgentHandle) -> String {
+        format!("task:{}", handle.id)
+    }
+
+    /// 订阅子 run、同步发**起跑帧**，再把**内容**转发交给独立任务（issue #306）。
+    ///
+    /// 先订阅、再发 `subagent_started` / `subagent_status{running}`，保证 started
+    /// 先于任何转发的内容帧。返回 `None` 表示这条展示路径不可用（没有父 run /
+    /// 父子 hub 已退役 / 订阅不到），调用方不必等任何东西。
+    fn start_relay(
+        &self,
+        parent_run: Option<RunId>,
+        handle: &SubAgentHandle,
+        run_id: RunId,
+        card: Option<&SubAgentCard>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let Some(parent_run) = parent_run else {
+            tracing::debug!(
+                name = %handle.id,
+                parent = %handle.parent_thread_id,
+                "父线程没有可用的 run，跳过子代理实时帧转发"
+            );
+            return None;
+        };
+        let Some(subscription) = self.state.runs.subscribe(run_id, None) else {
+            tracing::debug!(
+                name = %handle.id,
+                %run_id,
+                "子代理 run 不在帧总线上，跳过实时帧转发（刷新走子线程历史）"
+            );
+            return None;
+        };
+        let agent = Self::agent_label(handle);
+        // started 只在 spawn 的回合出现；先发它，再发 running。
+        if let Some(card) = card {
+            let started = Notification::SubAgentStarted {
+                agent: agent.clone(),
+                parent_run_id: parent_run,
+                child_thread_id: handle.thread_id,
+                child_run_id: run_id,
+                role: card.role.clone(),
+                title: card.title.clone(),
+                tool_call_id: card.tool_call_id.clone(),
+            };
+            if self.state.runs.emit_live(parent_run, started).is_none() {
+                tracing::debug!(%parent_run, "父 run 已离开帧总线，跳过子代理实时帧转发");
+                return None;
+            }
+        }
+        let running = Notification::SubAgentStatus {
+            agent: agent.clone(),
+            parent_run_id: parent_run,
+            status: "running".to_owned(),
+            error: None,
+        };
+        if self.state.runs.emit_live(parent_run, running).is_none() {
+            tracing::debug!(%parent_run, "父 run 已离开帧总线，跳过子代理实时帧转发");
+            return None;
+        }
+
+        let spawner = self.clone();
+        let name = handle.id.clone();
+        let mut live = subscription.live;
+        let replay = subscription.replay;
+        Some(tokio::spawn(async move {
+            spawner
+                .relay_child_frames(parent_run, &agent, &name, replay, &mut live)
+                .await;
+        }))
+    }
+
+    /// 内容转发任务：把子 run 的上下文帧投影到父 run（issue #306）。
+    ///
+    /// 只发内容（工具 / 正文），不发起跑帧（[`Self::start_relay`] 已同步发过），
+    /// 也不发终态帧（`watch` 在登记前统一发）。因此本任务**从不**触碰登记表或
+    /// 唤醒父回合：展示路径变慢/失败不能影响子代理收口（PR #308 review（issue #306））。
+    ///
+    /// `Lagged` 直接收工：丢帧说明父卡片已经跟不上，继续等只会白占订阅；终态与
+    /// 刷新恢复不依赖这里。
+    async fn relay_child_frames(
+        &self,
+        parent_run: RunId,
+        agent: &str,
+        name: &str,
+        replay: Vec<Frame>,
+        live: &mut tokio::sync::broadcast::Receiver<Frame>,
+    ) {
+        // 先补订阅前的回放（子回合可能在 `watch` 订阅之前就已经开始出帧），再转实时。
+        for frame in replay {
+            if !self.forward_frame(parent_run, agent, &frame.notification) {
+                return;
+            }
+            if is_child_terminal(&frame.notification) {
+                return;
+            }
+        }
+        loop {
+            match live.recv().await {
+                Ok(frame) => {
+                    if !self.forward_frame(parent_run, agent, &frame.notification) {
+                        return;
+                    }
+                    if is_child_terminal(&frame.notification) {
+                        return;
+                    }
+                }
+                // 慢订阅者：丢掉的是**父卡片**的中间帧，子代理本身不受影响。
+                // 不再重试：继续等只会让这个展示任务一直挂着（终态由 `watch` 发）。
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        %name,
+                        skipped,
+                        "子代理帧订阅落后，停止内容转发（终态与刷新恢复不依赖它）"
+                    );
+                    return;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
+
+    /// 把一条子帧投影成父帧并发出。父 run 通道已退役时返回 `false`（收尾）。
+    fn forward_frame(&self, parent_run: RunId, agent: &str, notification: &Notification) -> bool {
+        subagent_notification(agent, parent_run, notification).is_none_or(|notification| {
+            self.state
+                .runs
+                .emit_live(parent_run, notification)
+                .is_some()
+        })
+    }
+
+    /// 子回合终态 → 父 run 的 `subagent_status` + `subagent_done`（issue #306）。
+    ///
+    /// `status` 是登记表词表（completed / failed / cancelled）；线上的
+    /// `subagent_status.status` 用**回合**词表，多出 `interrupted`（审批插话），
+    /// 父会话里因此能区分"被取消"和"被打断"。
+    async fn emit_terminal_frames(
+        &self,
+        handle: &SubAgentHandle,
+        parent_run: Option<RunId>,
+        run_id: RunId,
+        turn_id: TurnId,
+        status: SubAgentStatus,
+        summary: Option<&str>,
+    ) {
+        let Some(parent_run) = parent_run else {
+            return;
+        };
+        let agent = Self::agent_label(handle);
+        // 先算好 status word 与 usage，再一次发两帧（PR #308 review（issue #306））：
+        // 终态帧在任何登记表写入之前就位，`send` / `resume` 不会在"旧回合终态帧
+        // 还没发、登记已经变成终态"的窗口里起新 run。
+        //
+        // 读库有上限：`finish()` 还排在这后面，慢读不能把登记终态与父回合唤醒
+        // 一起拖住（超时退回登记表词表，只影响卡片文案）。
+        let status_word = if let Ok(word) = tokio::time::timeout(
+            TERMINAL_ENRICH_TIMEOUT,
+            self.child_status_word(handle.thread_id, turn_id, status),
+        )
+        .await
+        {
+            word
+        } else {
+            tracing::warn!(
+                name = %handle.id,
+                "子代理终态状态词读取超时，退回登记表词表"
+            );
+            status.as_str()
+        };
+        let usage = self.child_usage(run_id, turn_id);
+        let status_frame = Notification::SubAgentStatus {
+            agent: agent.clone(),
+            parent_run_id: parent_run,
+            status: status_word.to_owned(),
+            error: (status != SubAgentStatus::Completed)
+                .then(|| summary.unwrap_or_default().to_owned()),
+        };
+        if self
+            .state
+            .runs
+            .emit_live(parent_run, status_frame)
+            .is_none()
+        {
+            return;
+        }
+        let done = Notification::SubAgentDone {
+            agent,
+            parent_run_id: parent_run,
+            status: status.as_str().to_owned(),
+            summary: summary.unwrap_or_default().to_owned(),
+            usage,
+        };
+        self.state.runs.emit_live(parent_run, done);
+    }
+
+    /// 父卡片上的状态词：优先用回合终态（能区分 cancelled / interrupted），
+    /// 查不到时退回登记表词表。
+    async fn child_status_word(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        status: SubAgentStatus,
+    ) -> &'static str {
+        match self
+            .state
+            .stores
+            .thread
+            .run_for_turn(thread_id, turn_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|run| run.status)
+        {
+            Some(TurnStatus::Completed) => "completed",
+            Some(TurnStatus::Failed) => "failed",
+            Some(TurnStatus::Cancelled) => "cancelled",
+            Some(TurnStatus::Interrupted) => "interrupted",
+            Some(TurnStatus::Running) | None => status.as_str(),
+        }
+    }
+
+    /// 子回合 `turn_completed` 帧里的用量（`subagent_done.usage`）。
+    ///
+    /// hub 有 300s 保留期，`watch` 在终态后立刻读，正常都能拿到；拿不到就不写
+    /// 字段（客户端按未知处理，不伪造 0）。
+    fn child_usage(&self, run_id: RunId, turn_id: TurnId) -> Option<roostbot_core::Usage> {
+        self.state
+            .runs
+            .subscribe(run_id, None)?
+            .replay
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::TurnCompleted {
+                    turn_id: completed,
+                    usage,
+                    ..
+                } if *completed == turn_id => usage.clone(),
+                _ => None,
+            })
     }
 
     /// 父线程写一条完成通知（items 是真相；RunHub 只是传输层）。
@@ -760,6 +1079,97 @@ fn terminal_of_frame(frame: &roostbot_protocol::Frame, turn_id: TurnId) -> Optio
     }
 }
 
+/// 子 run 的一条 turn 帧是不是终态（一个 run 只有一个回合，所以不必比 turn id）。
+fn is_child_terminal(notification: &Notification) -> bool {
+    matches!(notification, Notification::TurnCompleted { .. })
+}
+
+/// 子 run 的帧 → 父 run 上的子代理通知（issue #306）。
+///
+/// 只投影**卡片需要**的三类：工具调用 / 工具结果、可流式的正文与推理。
+/// `turn_started`、心跳、计划、审批、workflow 等子代理内部事实不投影：它们要么
+/// 只在子线程里有意义，要么会在父会话里开关不该动的渲染单元。子代理的终态也
+/// 不在这里发——`watch` 在子回合落库后统一发 status + done（唯一出口）。
+fn subagent_notification(
+    agent: &str,
+    parent_run_id: RunId,
+    notification: &Notification,
+) -> Option<Notification> {
+    let agent = agent.to_owned();
+    match notification {
+        Notification::ItemStarted { item } => match &item.kind {
+            ItemKind::ToolCall { .. } => Some(Notification::SubAgentToolCall {
+                agent,
+                parent_run_id,
+                item: item.clone(),
+            }),
+            ItemKind::ToolResult { .. } => Some(Notification::SubAgentToolResult {
+                agent,
+                parent_run_id,
+                item: item.clone(),
+            }),
+            // 推理是"一次性快照"：start 就把全文放进 `delta`，complete 再收口。
+            ItemKind::AgentMessage { .. } | ItemKind::Reasoning { .. } => {
+                Some(Notification::SubAgentMessage {
+                    agent,
+                    parent_run_id,
+                    item_id: item.id,
+                    kind: item.kind.type_name().to_owned(),
+                    phase: "start".to_owned(),
+                    delta: text_of(&item.kind),
+                })
+            }
+            _ => None,
+        },
+        Notification::ItemDelta {
+            item_id,
+            delta,
+            kind,
+        } => Some(Notification::SubAgentMessage {
+            agent,
+            parent_run_id,
+            item_id: *item_id,
+            kind: kind.clone(),
+            phase: "delta".to_owned(),
+            delta: delta.clone(),
+        }),
+        Notification::ItemUpdated { item } | Notification::ItemCompleted { item } => {
+            match &item.kind {
+                ItemKind::ToolCall { .. } => Some(Notification::SubAgentToolCall {
+                    agent,
+                    parent_run_id,
+                    item: item.clone(),
+                }),
+                ItemKind::ToolResult { .. } => Some(Notification::SubAgentToolResult {
+                    agent,
+                    parent_run_id,
+                    item: item.clone(),
+                }),
+                ItemKind::AgentMessage { .. } | ItemKind::Reasoning { .. } => {
+                    Some(Notification::SubAgentMessage {
+                        agent,
+                        parent_run_id,
+                        item_id: item.id,
+                        kind: item.kind.type_name().to_owned(),
+                        phase: "complete".to_owned(),
+                        delta: text_of(&item.kind),
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 文本类 item 的正文（`agent_message` / `reasoning` 之外没有）。
+fn text_of(kind: &ItemKind) -> String {
+    match kind {
+        ItemKind::AgentMessage { text } | ItemKind::Reasoning { text } => text.clone(),
+        _ => String::new(),
+    }
+}
+
 /// 任务描述 → 线程标题（列表里能看出这个子代理在干什么）。
 fn title_for(task: &str) -> String {
     let first_line = task.lines().next().unwrap_or("").trim();
@@ -822,11 +1232,12 @@ impl SubAgentSpawner for RealSubAgentSpawner {
         // issue #190 第 5 条：每个子代理一个独立工作目录（相对工作区根）。
         // 目录在起跑前建好，文件工具与执行面的 cwd 都挂到它上面。
         let work_dir = subagent_work_dir(&name);
+        let title = title_for(&spec.task);
 
         let child = Thread {
             id: thread_id,
             workspace_id: parent_thread.workspace_id,
-            title: Some(title_for(&spec.task)),
+            title: Some(title.clone()),
             parent_thread_id: Some(parent.thread_id),
             // 身份继承：模型、工具面、审批档都由同一个 bot 决定（批次 6b 的窄化）。
             // 交棒（`delegate_to_analyst`）可以在 spec 里显式指定目标身份——那时
@@ -895,7 +1306,18 @@ impl SubAgentSpawner for RealSubAgentSpawner {
             parent_turn_id: parent.turn_id,
             role: spec.role,
         };
-        self.watch(handle.clone(), started.run_id, started.turn_id);
+        // issue #306：spawn 的回合发 `subagent_started`（卡片从这一刻出现）；
+        // 角色只有这里能拿到**解析后**的预设名，之后 registry 里存的可能是原始文本。
+        self.watch(
+            handle.clone(),
+            started.run_id,
+            started.turn_id,
+            Some(SubAgentCard {
+                role: role_name,
+                title,
+                tool_call_id: spec.tool_call_id,
+            }),
+        );
         Ok(handle)
     }
 
@@ -926,7 +1348,9 @@ impl SubAgentSpawner for RealSubAgentSpawner {
             .await
         {
             Ok(_) => {
-                self.watch(handle.clone(), started.run_id, started.turn_id);
+                // 新回合不重发 `subagent_started`（卡片已经在），转发路径照常发
+                // `subagent_status{running}` 与这一回合的子帧（issue #306）。
+                self.watch(handle.clone(), started.run_id, started.turn_id, None);
                 Ok(())
             }
             Err(err) => {
@@ -1091,7 +1515,7 @@ impl SubAgentSpawner for RealSubAgentSpawner {
             parent_turn_id: reopened.parent_turn_id,
             role: reopened.role,
         };
-        self.watch(resumed.clone(), started.run_id, started.turn_id);
+        self.watch(resumed.clone(), started.run_id, started.turn_id, None);
         Ok(resumed)
     }
 
@@ -1271,7 +1695,7 @@ mod tests {
 
     use async_trait::async_trait;
     use roostbot_agent::message::ToolCall;
-    use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse};
+    use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse, ScriptedModel};
     use roostbot_agent::subagent::{ParentScope, SubAgentSpawner, SubAgentSpec};
     use roostbot_core::{BotId, Env, RunId, Settings, ThreadId, TurnId, WorkspaceId};
     use roostbot_protocol::item::{ItemKind, ThreadSettings};
@@ -1432,6 +1856,57 @@ mod tests {
         }
     }
 
+    /// 父线程 + **已打开的父 run 帧通道**：issue #306 的转发目标（`seed_parent`
+    /// 只占住 run，不建通道，适合不关心 SSE 的测试）。
+    async fn seed_parent_with_open_run(state: &AppState, user: &str) -> (ParentScope, RunId) {
+        let thread = Thread {
+            id: ThreadId::now(),
+            workspace_id: WorkspaceId::now(),
+            title: Some("父线程".to_owned()),
+            parent_thread_id: None,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        };
+        state
+            .stores
+            .thread
+            .create(thread.clone(), user)
+            .await
+            .unwrap();
+        let run_id = RunId::now();
+        state
+            .stores
+            .thread
+            .begin_run(thread.id, run_id)
+            .await
+            .unwrap();
+        state.runs.open(thread.id, run_id);
+        (
+            ParentScope {
+                thread_id: thread.id,
+                turn_id: TurnId::now(),
+            },
+            run_id,
+        )
+    }
+
+    /// 父 run 的帧回放（测试用；订阅本身不改状态）。
+    fn replay_of(state: &AppState, run_id: RunId) -> Vec<roostbot_protocol::Frame> {
+        state
+            .runs
+            .subscribe(run_id, None)
+            .map_or_else(Vec::new, |subscription| subscription.replay)
+    }
+
+    /// 父 run 回放里的 `subagent_done` 条数。
+    fn done_frame_count(frames: &[roostbot_protocol::Frame]) -> usize {
+        frames
+            .iter()
+            .filter(|frame| matches!(frame.notification, Notification::SubAgentDone { .. }))
+            .count()
+    }
+
     #[tokio::test]
     async fn spawn_creates_child_thread_linked_to_parent() {
         let state = state(Arc::new(EchoModel));
@@ -1518,6 +1993,272 @@ mod tests {
             }
             other => panic!("通知类型不对: {other:?}"),
         }
+    }
+
+    /// issue #306：spawn 之后，父 run 的帧总线上依次出现
+    /// `subagent_started` → `subagent_status{running}` → 子工具 / 正文帧 →
+    /// 终态 `subagent_status` + `subagent_done`。
+    #[tokio::test]
+    async fn spawn_forwards_the_child_frames_to_the_parent_run() {
+        let state = state(Arc::new(ScriptedModel::new(vec![
+            ModelResponse {
+                text: Some("先看一眼".to_owned()),
+                tool_calls: vec![ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "update_plan".to_owned(),
+                    args: json!({ "plan": [] }),
+                }],
+                ..ModelResponse::default()
+            },
+            ModelResponse {
+                text: Some("找到了三处调用点".to_owned()),
+                ..ModelResponse::default()
+            },
+        ])));
+        let (parent, parent_run) = seed_parent_with_open_run(&state, "user-a").await;
+        let spawner = spawner(&state, SubAgentLimits::default());
+        let handle = spawner
+            .spawn(
+                parent,
+                SubAgentSpec::new("找调用点")
+                    .with_role("research")
+                    .with_tool_call_id("call-spawn"),
+            )
+            .await
+            .unwrap();
+
+        let frames = poll_until(|| {
+            let state = &state;
+            async move {
+                let replay = replay_of(state, parent_run);
+                replay
+                    .iter()
+                    .any(|frame| matches!(frame.notification, Notification::SubAgentDone { .. }))
+                    .then_some(replay)
+            }
+        })
+        .await;
+
+        let types: Vec<&str> = frames
+            .iter()
+            .map(|frame| frame.notification.type_name())
+            .collect();
+        assert_eq!(
+            types.first().copied(),
+            Some("subagent_started"),
+            "started 必须先于任何转发帧: {types:?}"
+        );
+        assert_eq!(
+            types.get(1).copied(),
+            Some("subagent_status"),
+            "running 紧跟 started: {types:?}"
+        );
+        // 子代理帧的**最后一条**是 done。父线程的 `sub_agent_result` item
+        // （`notify_parent` 在 done 之后落库并 emit）可能紧随其后出现在回放里，
+        // 所以按子代理帧过滤，别把那条父 item 当成收口帧。
+        let last_subagent = types
+            .iter()
+            .rev()
+            .find(|kind| kind.starts_with("subagent_"));
+        assert_eq!(
+            last_subagent.copied(),
+            Some("subagent_done"),
+            "done 必须收口: {types:?}"
+        );
+        for expected in [
+            "subagent_tool_call",
+            "subagent_tool_result",
+            "subagent_message",
+        ] {
+            assert!(types.contains(&expected), "缺少 {expected}: {types:?}");
+        }
+        // 每条转发帧都定位在父 run / 父线程上（Frame 的传输字段）。
+        for frame in &frames {
+            assert_eq!(frame.run_id, parent_run);
+            assert_eq!(frame.thread_id, parent.thread_id);
+        }
+
+        // started 的展示字段：agent 名 / 父子定位 / 角色 / 标题 / 工具调用 id。
+        let started = frames
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::SubAgentStarted {
+                    agent,
+                    parent_run_id,
+                    child_thread_id,
+                    child_run_id,
+                    role,
+                    title,
+                    tool_call_id,
+                } => Some((
+                    agent.clone(),
+                    *parent_run_id,
+                    *child_thread_id,
+                    *child_run_id,
+                    role.clone(),
+                    title.clone(),
+                    tool_call_id.clone(),
+                )),
+                _ => None,
+            })
+            .expect("有 subagent_started");
+        assert_eq!(started.0, format!("task:{}", handle.id));
+        assert_eq!(started.1, parent_run);
+        assert_eq!(started.2, handle.thread_id);
+        assert_eq!(started.3, handle.run_id);
+        assert_eq!(started.4, "research");
+        assert_eq!(started.5, "找调用点");
+        assert_eq!(started.6, "call-spawn");
+
+        // 子消息的 phase 三态齐全（start / delta / complete）。
+        let phases: Vec<&str> = frames
+            .iter()
+            .filter_map(|frame| match &frame.notification {
+                Notification::SubAgentMessage { phase, .. } => Some(phase.as_str()),
+                _ => None,
+            })
+            .collect();
+        for phase in ["start", "delta", "complete"] {
+            assert!(phases.contains(&phase), "缺少 phase={phase}: {phases:?}");
+        }
+        // 子帧都带同一个 agent 名与父 run。
+        for frame in &frames {
+            match &frame.notification {
+                Notification::SubAgentToolCall {
+                    agent,
+                    parent_run_id,
+                    ..
+                }
+                | Notification::SubAgentToolResult {
+                    agent,
+                    parent_run_id,
+                    ..
+                }
+                | Notification::SubAgentMessage {
+                    agent,
+                    parent_run_id,
+                    ..
+                }
+                | Notification::SubAgentStatus {
+                    agent,
+                    parent_run_id,
+                    ..
+                }
+                | Notification::SubAgentDone {
+                    agent,
+                    parent_run_id,
+                    ..
+                } => {
+                    assert_eq!(agent, &format!("task:{}", handle.id));
+                    assert_eq!(*parent_run_id, parent_run);
+                }
+                _ => {}
+            }
+        }
+
+        // done 带登记表状态 + 结案文本 + 子回合用量。
+        let done = frames
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::SubAgentDone {
+                    status,
+                    summary,
+                    usage,
+                    ..
+                } => Some((status.clone(), summary.clone(), usage.clone())),
+                _ => None,
+            })
+            .expect("有 subagent_done");
+        assert_eq!(done.0, "completed");
+        assert!(
+            done.1.contains("找到了三处调用点"),
+            "摘要来自子代理最后一条 agent_message: {done:?}"
+        );
+        assert!(done.2.is_some(), "done 应带子回合 turn_completed 的 usage");
+
+        // 终态 status 用回合词表。
+        let terminal_status = frames
+            .iter()
+            .rev()
+            .find_map(|frame| match &frame.notification {
+                Notification::SubAgentStatus { status, .. } if status != "running" => {
+                    Some(status.clone())
+                }
+                _ => None,
+            });
+        assert_eq!(terminal_status.as_deref(), Some("completed"));
+    }
+
+    /// issue #306：`send` 起的新回合不重发 started，但会再发一轮 running →
+    /// 子帧 → status/done（同一张卡片接着更新）。
+    #[tokio::test]
+    async fn send_forwards_the_new_turn_to_the_parent_run() {
+        let state = state(Arc::new(ScriptedModel::new(vec![
+            ModelResponse {
+                text: Some("第一问的回答".to_owned()),
+                ..ModelResponse::default()
+            },
+            ModelResponse {
+                text: Some("第二问的回答".to_owned()),
+                ..ModelResponse::default()
+            },
+        ])));
+        let (parent, parent_run) = seed_parent_with_open_run(&state, "user-a").await;
+        let spawner = spawner(&state, SubAgentLimits::default());
+        let handle = spawner
+            .spawn(parent, SubAgentSpec::new("第一问"))
+            .await
+            .unwrap();
+
+        poll_until(|| {
+            let state = &state;
+            async move { (done_frame_count(&replay_of(state, parent_run)) >= 1).then_some(()) }
+        })
+        .await;
+        // PR #308 review（issue #306）：终态帧先于 `finish()` 发，所以"看到 done"时登记可能
+        // 仍是 running；`send` 要求登记已终态，先等它落库。
+        poll_until(|| {
+            let state = &state;
+            let name = handle.id.clone();
+            async move {
+                let record = state.stores.subagent.get(&name).await.ok()??;
+                record.status.is_terminal().then_some(())
+            }
+        })
+        .await;
+
+        spawner.send(&handle, "第二问".to_owned()).await.unwrap();
+        let frames = poll_until(|| {
+            let state = &state;
+            async move {
+                let replay = replay_of(state, parent_run);
+                (done_frame_count(&replay) >= 2).then_some(replay)
+            }
+        })
+        .await;
+        let started = frames
+            .iter()
+            .filter(|frame| matches!(frame.notification, Notification::SubAgentStarted { .. }))
+            .count();
+        assert_eq!(started, 1, "send 的新回合不重发 subagent_started");
+        assert_eq!(
+            done_frame_count(&frames),
+            2,
+            "两个回合各有一条 subagent_done"
+        );
+
+        // 第二个回合的 running 帧出现在第一条 done 之后。
+        let first_done = frames
+            .iter()
+            .position(|frame| matches!(frame.notification, Notification::SubAgentDone { .. }))
+            .expect("有第一条 done");
+        let second_running = frames.iter().skip(first_done).any(|frame| {
+            matches!(
+                &frame.notification,
+                Notification::SubAgentStatus { status, .. } if status == "running"
+            )
+        });
+        assert!(second_running, "send 的回合应重新发 running: {frames:?}");
     }
 
     #[tokio::test]

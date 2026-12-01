@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { projectFrame } from '../projectFrame';
-import { RUN_ID, frame, item } from './fixtures';
+import { RUN_ID, THREAD_ID, frame, item } from './fixtures';
 
 const names = (frames: Parameters<typeof projectFrame>[0][]) => frames.flatMap((f) => projectFrame(f)).map((e) => e.event);
 
@@ -305,6 +305,151 @@ describe('forward compatibility', () => {
     expect(everything).not.toContain('task_steering_accepted');
     expect(everything).not.toContain('model_fallback');
     expect(everything).not.toContain('thread_created');
+  });
+});
+
+/**
+ * issue #306: the backend forwards a spawned child's frames on the **parent
+ * run's** SSE. Each event must carry `agent = "task:<sa-id>"`, which is the only
+ * thing the live router uses to send it to the task lane instead of the main
+ * transcript; the envelope (`seq`/`run_id`/`thread_id`) stays the parent run's.
+ */
+const SUBAGENT = 'task:sa-1a2b3c4d';
+
+describe('subagent frames: forwarded on the parent run', () => {
+  const started = () => frame(30, 'subagent_started', {
+    agent: SUBAGENT,
+    parent_run_id: RUN_ID,
+    child_thread_id: 'child-thread-1',
+    child_run_id: 'child-run-1',
+    role: 'research',
+    title: '查估值',
+    tool_call_id: 'call-spawn',
+  });
+
+  it('projects subagent_started with the fields that create the card and link the call', () => {
+    const [event] = projectFrame(started());
+    expect(event).toMatchObject({
+      event: 'subagent_started',
+      agent: SUBAGENT,
+      child_thread_id: 'child-thread-1',
+      child_run_id: 'child-run-1',
+      role: 'research',
+      title: '查估值',
+      tool_call_id: 'call-spawn',
+      thread_id: THREAD_ID,
+    });
+    // Parent run's seq: the child's frames are ordered by the stream they ride.
+    expect(event._eventId).toBe(30);
+    expect(event._cursor).toMatch(/^run:.+#30$/);
+  });
+
+  it('projects subagent_tool_call as a task-lane tool row', () => {
+    const [event] = projectFrame(frame(31, 'subagent_tool_call', {
+      agent: SUBAGENT,
+      item: item('tool_call', { call_id: 'c-1', name: 'web_search', args: { q: 'AAPL' } }, { id: 'tc-1', status: 'started' }),
+    }));
+    expect(event).toMatchObject({
+      event: 'tool_calls',
+      agent: SUBAGENT,
+      tool_calls: [{ id: 'c-1', name: 'web_search', args: { q: 'AAPL' } }],
+    });
+  });
+
+  it('projects subagent_tool_result as a task-lane result (failure keeps its status)', () => {
+    const ok = projectFrame(frame(32, 'subagent_tool_result', {
+      agent: SUBAGENT,
+      item: item('tool_result', { call_id: 'c-1', ok: true, preview: '3 hits' }, { id: 'tr-1' }),
+    }));
+    expect(ok[0]).toMatchObject({ event: 'tool_call_result', agent: SUBAGENT, tool_call_id: 'c-1', content: '3 hits', status: 'success' });
+
+    const bad = projectFrame(frame(33, 'subagent_tool_result', {
+      agent: SUBAGENT,
+      item: item('tool_result', { call_id: 'c-2', ok: false, preview: 'boom' }, { id: 'tr-2' }),
+    }));
+    expect(bad[0]).toMatchObject({ event: 'tool_call_result', agent: SUBAGENT, tool_call_id: 'c-2', status: 'error' });
+  });
+
+  it('maps agent_message start/delta/complete like the main lane (no repeated full text)', () => {
+    const start = projectFrame(frame(34, 'subagent_message', {
+      agent: SUBAGENT, item_id: 'm-1', kind: 'agent_message', phase: 'start', delta: '',
+    }));
+    const delta = projectFrame(frame(35, 'subagent_message', {
+      agent: SUBAGENT, item_id: 'm-1', kind: 'agent_message', phase: 'delta', delta: '查一下',
+    }));
+    const complete = projectFrame(frame(36, 'subagent_message', {
+      agent: SUBAGENT, item_id: 'm-1', kind: 'agent_message', phase: 'complete', delta: '查一下',
+    }));
+
+    expect(start).toEqual([]);
+    expect(delta).toEqual([expect.objectContaining({
+      event: 'message_chunk', agent: SUBAGENT, content_type: 'text', content: '查一下',
+    })]);
+    // complete carries the accumulated text; emitting it would double the reply.
+    expect(complete).toEqual([expect.objectContaining({
+      event: 'message_chunk', agent: SUBAGENT, content_type: 'text', content: '', finish_reason: 'stop',
+    })]);
+  });
+
+  it('maps reasoning start/delta/complete without repeating the snapshot', () => {
+    const start = projectFrame(frame(37, 'subagent_message', {
+      agent: SUBAGENT, item_id: 'r-1', kind: 'reasoning', phase: 'start', delta: 'bond markets…',
+    }));
+    const delta = projectFrame(frame(38, 'subagent_message', {
+      agent: SUBAGENT, item_id: 'r-1', kind: 'reasoning', phase: 'delta', delta: 'more',
+    }));
+    const complete = projectFrame(frame(39, 'subagent_message', {
+      agent: SUBAGENT, item_id: 'r-1', kind: 'reasoning', phase: 'complete', delta: 'bond markets… more',
+    }));
+
+    expect(start.map((e) => [e.content_type, e.content])).toEqual([
+      ['reasoning_signal', 'start'],
+      ['reasoning', 'bond markets…'],
+    ]);
+    expect(delta).toEqual([expect.objectContaining({ content_type: 'reasoning', content: 'more', agent: SUBAGENT })]);
+    expect(complete).toEqual([expect.objectContaining({ content_type: 'reasoning_signal', content: 'complete', agent: SUBAGENT })]);
+    for (const event of [...start, ...delta, ...complete]) expect(event.agent).toBe(SUBAGENT);
+  });
+
+  it('projects subagent_status and subagent_done with usage', () => {
+    const running = projectFrame(frame(40, 'subagent_status', {
+      agent: SUBAGENT, parent_run_id: RUN_ID, status: 'running',
+    }));
+    expect(running[0]).toMatchObject({ event: 'subagent_status', agent: SUBAGENT, status: 'running' });
+    expect(running[0].error).toBeUndefined();
+
+    const failed = projectFrame(frame(41, 'subagent_status', {
+      agent: SUBAGENT, status: 'failed', error: '模型超时',
+    }));
+    expect(failed[0]).toMatchObject({ event: 'subagent_status', agent: SUBAGENT, status: 'failed', error: '模型超时' });
+
+    const done = projectFrame(frame(42, 'subagent_done', {
+      agent: SUBAGENT,
+      status: 'completed',
+      summary: '查完了',
+      usage: { input_tokens: 10, output_tokens: 5, cache_read_tokens: 2, cache_write_tokens: 1 },
+    }));
+    expect(done[0]).toMatchObject({
+      event: 'subagent_done',
+      agent: SUBAGENT,
+      status: 'completed',
+      summary: '查完了',
+      usage: { input_tokens: 10, output_tokens: 5 },
+    });
+  });
+
+  it('drops a subagent frame that names no agent (it cannot be routed)', () => {
+    expect(projectFrame(frame(43, 'subagent_status', { status: 'running' }))).toEqual([]);
+    expect(projectFrame(frame(44, 'subagent_started', { title: 'x' }))).toEqual([]);
+  });
+
+  it('ignores an unknown subagent item kind / phase instead of inventing content', () => {
+    expect(projectFrame(frame(45, 'subagent_message', {
+      agent: SUBAGENT, item_id: 'p-1', kind: 'plan', phase: 'start', delta: 'x',
+    }))).toEqual([]);
+    expect(projectFrame(frame(46, 'subagent_message', {
+      agent: SUBAGENT, item_id: 'm-1', kind: 'agent_message', phase: 'teleported', delta: 'x',
+    }))).toEqual([]);
   });
 });
 

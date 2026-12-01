@@ -104,6 +104,10 @@ fn subagent_view(thread: &Thread, record: Option<&SubAgentRecord>) -> Value {
     let persona = metadata.and_then(|meta| meta.persona.clone());
     json!({
         "name": thread.id.to_string(),
+        // issue #306：登记表的短名字 `sa-xxxxxxxx`（前端 live 车道的 key 是
+        // `task:sa-xxx`；刷新 list 只有 UUID 会建出第二张卡）。加性字段：
+        // 没有登记行的老线程为 null；`name` 仍是线程 UUID（dsalpha 既有契约）。
+        "task_id": record.map(|record| record.name.clone()),
         "thread_id": thread.id.to_string(),
         "parent_thread_id": thread.parent_thread_id.map(|parent| parent.to_string()),
         "title": thread.title,

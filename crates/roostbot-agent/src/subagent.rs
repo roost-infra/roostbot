@@ -39,6 +39,12 @@ pub struct SubAgentSpec {
     /// （见 `bot_resolver`），所以身份必须随 spec 一起传进去，由 spawner 落到
     /// `threads.bot_id` 上。
     pub bot_id: Option<BotId>,
+    /// 触发这次 spawn 的模型工具调用 id（issue #306 的 `subagent_started` 帧）。
+    ///
+    /// 前端用它把子代理卡片挂到父会话里那张 `spawn_agent` 工具卡上。非工具路径
+    /// （交棒 / workflow）留空；空串在线上就是"没有可对齐的调用"。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_call_id: String,
 }
 
 impl SubAgentSpec {
@@ -49,6 +55,7 @@ impl SubAgentSpec {
             role: None,
             fork_context: false,
             bot_id: None,
+            tool_call_id: String::new(),
         }
     }
 
@@ -68,6 +75,13 @@ impl SubAgentSpec {
     #[must_use]
     pub const fn with_bot_id(mut self, bot_id: BotId) -> Self {
         self.bot_id = Some(bot_id);
+        self
+    }
+
+    /// 记下触发这次 spawn 的工具调用 id（前端按它对齐卡片，issue #306）。
+    #[must_use]
+    pub fn with_tool_call_id(mut self, tool_call_id: impl Into<String>) -> Self {
+        self.tool_call_id = tool_call_id.into();
         self
     }
 }

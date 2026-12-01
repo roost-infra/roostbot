@@ -14,11 +14,13 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use roostbot_api::AppState;
 use roostbot_api::bot_resolver::SYSTEM_CREATOR;
-use roostbot_core::{Env, Settings, ThreadId};
-use roostbot_protocol::TurnStatus;
+use roostbot_core::{Env, RunId, Settings, ThreadId, TurnId};
+use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
+use roostbot_protocol::{Notification, TurnStatus};
 use roostbot_store::{ApprovalMode, BotStatus, DEFAULT_MEMORY_SCOPES, NewBot, ROLE_CHIEF_OF_STAFF};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -593,6 +595,160 @@ async fn room_round_trip_members_see_the_item_stream() {
         .expect("应有 bot 回复");
     assert_eq!(agent["sender_id"], bot_id.to_string());
     assert!(json["latest_seq"].as_u64().unwrap() >= 2);
+}
+
+/// PR #308 review（issue #306）（安全/受众）：房间 SSE **不**转发子代理卡片帧。
+///
+/// 子线程历史是 owner-only（`owned_child`），房间 SSE 的受众却是所有房间成员；
+/// `subagent_*` 携带子代理的工具参数/结果与正文，进房间流会扩大读取面。父 run
+/// 自己的帧照常发。这里同时覆盖**实时段**（先连、后发）与**回放段**（后连、读回放）。
+#[tokio::test]
+async fn room_stream_filters_subagent_frames_but_keeps_normal_ones() {
+    let harness = Harness::new();
+    let bot_id = create_bot(&harness, OWNER, "host").await;
+    let (room_id, thread_id) = create_room(&harness, OWNER, "作战室", &[bot_id]).await;
+    // 房间线程的 run + 帧通道：直接往 hub 里发帧，不依赖引擎。
+    let run = RunId::now();
+    harness
+        .state
+        .stores
+        .thread
+        .begin_run(thread_id, run)
+        .await
+        .expect("占住房间线程");
+    harness.state.runs.open(thread_id, run);
+
+    // 1) 先连上 → 之后的帧走**实时段**。
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/rooms/{room_id}/stream?run_id={run}"))
+        .header(header::AUTHORIZATION, format!("Bearer {OWNER}"))
+        .body(Body::empty())
+        .expect("构造房间 SSE 请求");
+    let response = harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("路由不应 panic");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+
+    let agent = "task:sa-1a2b3c4d".to_owned();
+    let _ = harness.state.runs.emit_live(
+        run,
+        Notification::SubAgentStarted {
+            agent: agent.clone(),
+            parent_run_id: run,
+            child_thread_id: ThreadId::now(),
+            child_run_id: RunId::now(),
+            role: "research".to_owned(),
+            title: "子任务".to_owned(),
+            tool_call_id: "call-1".to_owned(),
+        },
+    );
+    let _ = harness.state.runs.emit_live(
+        run,
+        Notification::SubAgentMessage {
+            agent,
+            parent_run_id: run,
+            item_id: ItemId::now(),
+            kind: "agent_message".to_owned(),
+            phase: "delta".to_owned(),
+            delta: "子代理的内部正文".to_owned(),
+        },
+    );
+    // 普通帧必须照常透传（这里是父 run 自己的 item）。
+    let _ = harness.state.runs.emit_live(
+        run,
+        Notification::ItemCompleted {
+            item: Item {
+                id: ItemId::now(),
+                seq: None,
+                turn_id: TurnId::now(),
+                status: ItemStatus::Completed,
+                kind: ItemKind::AgentMessage {
+                    text: "父回合正文".to_owned(),
+                },
+            },
+        },
+    );
+    let _ = harness.state.runs.emit_live(
+        run,
+        Notification::TurnCompleted {
+            turn_id: TurnId::now(),
+            status: TurnStatus::Completed,
+            error: None,
+            usage: None,
+            cache_hit_ratio: None,
+            next_turn_queued: false,
+            token_totals: None,
+            recovery: None,
+        },
+    );
+
+    let mut live_text = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !live_text.contains("event: turn_completed") {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "等房间 SSE 超时: {live_text}");
+        let chunk = tokio::time::timeout(remaining, body.next())
+            .await
+            .expect("等房间 SSE 数据超时")
+            .expect("房间 SSE 提前结束")
+            .expect("读房间 SSE 数据");
+        live_text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(
+        !live_text.contains("subagent_"),
+        "实时段不能出现子代理帧: {live_text}"
+    );
+    assert!(
+        live_text.contains("event: item_completed"),
+        "普通 item 帧必须照常发: {live_text}"
+    );
+    assert!(
+        live_text.contains("父回合正文"),
+        "普通正文必须照常发: {live_text}"
+    );
+    assert!(
+        live_text.contains("event: turn_completed"),
+        "回合终态必须照常发: {live_text}"
+    );
+
+    // 2) 再连一次（不带游标）→ 读**回放段**：同一套过滤。
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/rooms/{room_id}/stream?run_id={run}"))
+        .header(header::AUTHORIZATION, format!("Bearer {OWNER}"))
+        .body(Body::empty())
+        .expect("构造房间 SSE 请求");
+    let response = harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("路由不应 panic");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("读回放")
+        .to_bytes();
+    let replay_text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !replay_text.contains("subagent_"),
+        "回放段不能出现子代理帧: {replay_text}"
+    );
+    assert!(
+        replay_text.contains("event: item_completed"),
+        "回放段的普通 item 帧必须照常发: {replay_text}"
+    );
+    assert!(
+        replay_text.contains("event: turn_completed"),
+        "回放段的回合终态必须照常发: {replay_text}"
+    );
 }
 
 #[tokio::test]

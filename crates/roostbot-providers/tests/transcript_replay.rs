@@ -174,7 +174,15 @@ fn items_from(frames: &[Frame]) -> Vec<Item> {
             | Notification::WorkflowLog { .. }
             | Notification::WorkflowCompleted { .. }
             | Notification::WorkflowFailed { .. }
-            | Notification::WorkflowCancelled { .. } => continue,
+            | Notification::WorkflowCancelled { .. }
+            // issue #306：子代理卡片帧只在父 run 的 SSE 上，不是历史 item
+            // （子代理的真相在子线程历史里）。
+            | Notification::SubAgentStarted { .. }
+            | Notification::SubAgentToolCall { .. }
+            | Notification::SubAgentToolResult { .. }
+            | Notification::SubAgentMessage { .. }
+            | Notification::SubAgentStatus { .. }
+            | Notification::SubAgentDone { .. } => continue,
         };
         if let Some(existing) = stored.iter_mut().find(|stored| stored.id == item.id) {
             *existing = item;

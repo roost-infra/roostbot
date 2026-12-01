@@ -29,6 +29,7 @@ import {
   buildModelFallbackSegment, appendNotificationSegmentOnce,
   isWorkspaceChangingToolSuccess, mapToolCallIdToAgentId,
 } from '../../hooks/utils/messageFinalizers';
+import { bareTaskId, taskIdFromAgentId } from '../../utils/agentId';
 import { handleContextWindowEvent, withServerTotals } from '../../hooks/utils/contextWindowEvent';
 import { BUSY_REPLY_KEYS, isBusyCode } from '../../hooks/utils/forkRefusal';
 import {
@@ -42,6 +43,7 @@ import {
   handleWorkflowLifecycle, pushTaskNotice, returnTaskInstruction, returnedTaskInstruction,
   type DeliveredInstruction,
 } from '../subagents/liveEventHandlers';
+import { handleSubagentStarted, handleSubagentStatusFrame } from '../subagents/cardEvents';
 import { getOrCreateTaskRefs, type UpdateSubagentCard } from '../streamRefs';
 import { handleMarketWatchUpdate, type MarketWatchState } from '../marketWatchEvents';
 import { SCHEDULE_WAKEUP, wakeTurnOpener, withLiveWakeRow } from '../wakeupEvents';
@@ -215,8 +217,13 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
     // carry per-task seqs that must never clobber lastEventIdRef.
     const isSubagent = isSubagentEvent(event);
 
-    // Track last event ID for reconnection (main lane only)
-    if (event._eventId != null && !isSubagent) {
+    // Track last event ID for reconnection. Task-lane frames from the dsalpa
+    // mux carry per-task seqs and must never clobber this cursor; a frame the
+    // projector stamped (`_cursor`) instead rides the **parent run's** seq —
+    // issue #306's forwarded `subagent_*` frames are exactly that, and advancing
+    // past them is what keeps a reconnect from replaying their text deltas into
+    // the card a second time.
+    if (event._eventId != null && (!isSubagent || event._cursor)) {
       rt.lastEventIdRef.current = event._eventId;
     }
 
@@ -651,6 +658,33 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
 
       // Process the event with the correct taskId
       if (rt.updateSubagentCard) {
+
+        // issue #306: the backend forwards a spawned child's frames on the
+        // parent run's SSE. `subagent_started` is what makes the card exist at
+        // all — it must land immediately, before any content and before the
+        // terminal frame. `subagent_status` / `subagent_done` settle that same
+        // card and its inline row (no mux is attached for this lane).
+        if (eventType === 'subagent_started') {
+          handleSubagentStarted({
+            taskId,
+            event: event as unknown as Record<string, unknown>,
+            updateSubagentCard: rt.updateSubagentCard,
+            toolCalls: rt.subagentHistory.toolCalls,
+            terminalOutcomes: rt.terminalTaskOutcomesRef?.current,
+          });
+          return;
+        }
+        if (eventType === 'subagent_status' || eventType === 'subagent_done') {
+          handleSubagentStatusFrame({
+            taskId,
+            event: event as unknown as Record<string, unknown>,
+            updateSubagentCard: rt.updateSubagentCard,
+            setMessages: rt.setMessages,
+            toolCalls: rt.subagentHistory.toolCalls,
+            terminalOutcomes: rt.terminalTaskOutcomesRef?.current,
+          });
+          return;
+        }
 
         // Use a stable message ID per task+run so all events from the same run
         // go into one message. Each resume bumps runIndex, creating a new message
@@ -1089,6 +1123,23 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
         for (const tc of event.tool_calls) {
           if ((tc.name === 'task' || tc.name === 'Task') && tc.id && !tc.args?.task_id) {
             pendingTaskToolCallIds.push(tc.id);
+          }
+          // issue #306: `resume_agent` / `send_message` on a task this view saw
+          // settle start that task's next run. The forwarded lane carries only
+          // `subagent_status{running}` for it — no `user_message` boundary — so
+          // the task lane would append the new run's chunks to the previous run's
+          // assistant message. Retract the terminal outcome and bump the task's
+          // run index here, where the tool call that opens the run is read: the
+          // next chunk opens a NEW assistant message, same-run chunks reuse it.
+          // A call on a task that never settled changes nothing (no boundary).
+          if (tc.id && (tc.name === 'resume_agent' || tc.name === 'send_message')) {
+            const raw = String(tc.args?.agent_id ?? tc.args?.target ?? '').trim();
+            const target = taskIdFromAgentId(raw) ?? bareTaskId(raw);
+            const outcomes = rt.terminalTaskOutcomesRef?.current;
+            if (target && outcomes?.has(target)) {
+              outcomes.delete(target);
+              getOrCreateTaskRefs(refs, `task:${target}`).runIndex += 1;
+            }
           }
           const refresh = REFRESH_ON_RESULT.get(tc.name);
           if (refresh && tc.id) pendingRefreshCalls.set(tc.id, refresh);

@@ -12,6 +12,7 @@
     "subagents": [
       {
         "name": "sa-shapecontract",
+        "task_id": "sa-shapecontract",
         "thread_id": "00000000-0000-0000-0000-000000000000",
         "parent_thread_id": "00000000-0000-0000-0000-000000000000",
         "title": "子代理",
