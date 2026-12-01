@@ -24,9 +24,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use roostbot_exec::{
-    ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
-    SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
-    map_workspace_path, sandbox_join,
+    EnvProvider, EnvUpdate, ExecError, ExecRequest, ExecResult, ExecServer, FileInfo,
+    FileTransferProvider, MetricsProvider, RecoveryProvider, SandboxFailureKind, SandboxHandle,
+    SandboxMetrics, SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState,
+    SessionCommand, SessionLogs, SessionProvider, classify_exec_error, map_workspace_path,
+    sandbox_join,
 };
 use roostbot_policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,9 @@ pub const DOMAIN_ALLOWLIST_ENV: &str = "ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST";
 
 /// 创建沙箱时放行的 CIDR 清单（逗号分隔 → `networkAllowList`，issue #156）。
 pub const NETWORK_ALLOWLIST_ENV: &str = "ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST";
+
+/// 宿主不可用 / 瞬时失败持续多久后允许重建（issue #97 P1，单位分钟）。
+pub const REBUILD_AFTER_ENV: &str = "ROOSTBOT_DAYTONA_REBUILD_AFTER_MINUTES";
 
 /// 上传宿主工作区时跳过的目录名：版本库 / 依赖 / 构建产物 / 记忆挂载点。
 ///
@@ -617,6 +622,190 @@ pub fn parse_exec_result(body: &Value, duration_ms: u64) -> ExecResult {
     }
 }
 
+/// URL 路径段编码（会话 / 命令 id 可能是任意字符串）。
+///
+/// 只放行 RFC 3986 unreserved；其余按 UTF-8 字节百分号编码。不引入
+/// `urlencoding` 依赖——这里只需要一个方向。
+fn path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// toolbox `POST /env` 的响应 → 更新后的 env（可能是 `{env:{...}}` 或直接一个 map）。
+#[must_use]
+pub fn parse_env_update(value: &Value) -> EnvUpdate {
+    let map = value.get("env").unwrap_or(value);
+    let env = map
+        .as_object()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    EnvUpdate { env }
+}
+
+/// `GET /process/session` 的响应 → session id 列表。
+///
+/// 兼容数组项是字符串或对象（`sessionId` / `id` / `name`），也兼容外层包
+/// `{sessions: [...]}` 的形状。
+#[must_use]
+pub fn parse_session_ids(value: &Value) -> Vec<String> {
+    let items = value
+        .get("sessions")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            item.as_str().map(ToOwned::to_owned).or_else(|| {
+                ["sessionId", "session_id", "id", "name"]
+                    .iter()
+                    .find_map(|key| item.get(*key).and_then(Value::as_str))
+                    .map(ToOwned::to_owned)
+            })
+        })
+        .collect()
+}
+
+/// `SessionExecuteResponse` / `SessionCommand` → [`SessionCommand`]。
+#[must_use]
+pub fn parse_session_command(value: &Value) -> SessionCommand {
+    let command_id = ["cmdId", "cmd_id", "commandId", "command_id", "id"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_owned();
+    let exit_code = ["exitCode", "exit_code"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_i64))
+        .and_then(|code| i32::try_from(code).ok());
+    SessionCommand {
+        command_id,
+        output: value
+            .get("output")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        exit_code,
+    }
+}
+
+/// `SessionCommandLogsResponse` → [`SessionLogs`]。
+#[must_use]
+pub fn parse_session_logs(value: &Value) -> SessionLogs {
+    let string = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    SessionLogs {
+        output: string("output"),
+        stdout: string("stdout"),
+        stderr: string("stderr"),
+    }
+}
+
+fn metric_number(value: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|key| {
+        let value = value.get(*key)?;
+        value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|raw| raw.parse().ok()))
+    })
+}
+
+fn metric_u64(value: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| {
+        let value = value.get(*key)?;
+        value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|raw| raw.parse().ok()))
+    })
+}
+
+/// toolbox `GET /system/metrics` 的响应 → [`SandboxMetrics`]。
+///
+/// 字段名同时接受 camelCase（Daytona SDK 的 `cpuUsedPct` / `memUsed` /
+/// `diskUsed`）与 snake_case；缺项保持 `None`，不填 0。
+#[must_use]
+pub fn parse_metrics(value: &Value) -> SandboxMetrics {
+    let cpu_count = metric_u64(value, &["cpuCount", "cpu_count", "cpus", "nproc"])
+        .and_then(|count| u32::try_from(count).ok());
+    SandboxMetrics {
+        cpu_count,
+        cpu_used_percent: metric_number(value, &["cpuUsedPct", "cpu_used_pct", "cpu_percent"]),
+        memory_total_bytes: metric_u64(value, &["memTotal", "mem_total", "memory_total_bytes"]),
+        memory_used_bytes: metric_u64(value, &["memUsed", "mem_used", "memory_used_bytes"]),
+        memory_cache_bytes: metric_u64(value, &["memCache", "mem_cache", "memory_cache_bytes"]),
+        disk_total_bytes: metric_u64(value, &["diskTotal", "disk_total", "disk_total_bytes"]),
+        disk_used_bytes: metric_u64(value, &["diskUsed", "disk_used", "disk_used_bytes"]),
+        sampled_at: value
+            .get("timestamp")
+            .or_else(|| value.get("sampled_at"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+    }
+}
+
+/// `https://host[:port]/path` → `host`（去 userinfo / 端口）。
+#[must_use]
+pub fn host_from_url(raw: &str) -> Option<String> {
+    let authority = raw.split_once("://").map_or(raw, |(_, rest)| rest);
+    let authority = authority.split('/').next()?.rsplit('@').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let host = authority
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map_or_else(
+            || authority.split(':').next().unwrap_or(authority),
+            |(host, _)| host,
+        );
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// 控制面 `GET /sandbox/{id}` 里能拿到的 proxy 域名。
+///
+/// Daytona 的响应如果带 `toolboxProxyUrl` 就从中取 host；没有就退到配置的
+/// 控制面 base URL（`app.daytona.io` 之类）。**不额外发请求**。
+#[must_use]
+pub fn proxy_domain_from_value(value: &Value, base_url: &str) -> Option<String> {
+    for key in [
+        "toolboxProxyUrl",
+        "toolbox_proxy_url",
+        "proxyDomain",
+        "proxy_domain",
+    ] {
+        let Some(raw) = value.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        if key.ends_with("Domain") || key.ends_with("domain") {
+            return Some(raw.trim().to_owned()).filter(|domain| !domain.is_empty());
+        }
+        if let Some(host) = host_from_url(raw) {
+            return Some(host);
+        }
+    }
+    host_from_url(base_url)
+}
+
 /// toolbox 的 `/files` 响应（`daytona_toolbox_api_client/models/file_info.py:29-43`）→ 文件列表。
 #[must_use]
 pub fn parse_file_infos(value: &Value) -> Vec<FileInfo> {
@@ -647,20 +836,61 @@ pub struct DaytonaClient {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
+    /// 每台沙箱的 toolbox proxy URL（取一次缓存，issue #97 P2 连接复用）。
+    toolbox_cache: Mutex<HashMap<String, String>>,
 }
 
 impl DaytonaClient {
     #[must_use]
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
+        // 连接复用（issue #97 P2）：一个进程只有一个 `DaytonaClient`，
+        // 控制面 + toolbox 的所有请求共用这个连接池。显式配置 keep-alive /
+        // 空闲回收 / 连接上限，避免每回合重新 TLS 握手，也避免默认池无限膨胀。
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(60))
             .build()
             .unwrap_or_default();
         Self {
             http,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key: api_key.into(),
+            toolbox_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 沙箱的 toolbox proxy URL（每台沙箱取一次，进程内缓存）。
+    pub(crate) async fn toolbox_base_for(&self, id: &str) -> Result<String, ExecError> {
+        if let Some(url) = self
+            .toolbox_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(id).cloned())
+        {
+            return Ok(url);
+        }
+        let url = self.toolbox_proxy_url(id).await?;
+        if let Ok(mut cache) = self.toolbox_cache.lock() {
+            cache.insert(id.to_owned(), url.clone());
+        }
+        Ok(url)
+    }
+
+    /// `{toolbox}/{sandboxId}{path}`（路径拼接照 `toolbox_api_client_proxy.py:71-76`）。
+    pub(crate) async fn toolbox_api(&self, id: &str, path: &str) -> Result<String, ExecError> {
+        Ok(format!(
+            "{}/{}{path}",
+            self.toolbox_base_for(id).await?,
+            path_segment(id)
+        ))
+    }
+
+    /// 配置的控制面 base URL（元数据里的 `proxy_domain` 兜底）。
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     /// 控制面地址：`{base}/sandbox/...`。
@@ -837,6 +1067,141 @@ impl DaytonaClient {
                 message: format!("daytona 返回了无法解析的 JSON: {err}; body = {text}"),
             })
     }
+
+    /// toolbox `POST /env`（issue #97 P1）：`{set, unset, unsetValuePrefix}`。
+    ///
+    /// 只有**新启动**的进程/会话会继承更新后的 env；已在跑的命令保持旧环境
+    /// （Daytona 的语义）。响应是更新后的完整 env map。
+    async fn update_env(
+        &self,
+        id: &str,
+        set: &[(String, String)],
+        unset: &[String],
+    ) -> Result<EnvUpdate, ExecError> {
+        let mut body = Map::new();
+        if !set.is_empty() {
+            let mut values = Map::new();
+            for (key, value) in set {
+                if key.is_empty() || key.contains('\0') {
+                    return Err(fatal(format!("环境变量名非法: {key:?}")));
+                }
+                if value.contains('\0') {
+                    return Err(fatal(format!("环境变量值含 NUL: {key}")));
+                }
+                values.insert(key.clone(), Value::String(value.clone()));
+            }
+            body.insert("set".to_owned(), Value::Object(values));
+        }
+        if !unset.is_empty() {
+            body.insert("unset".to_owned(), json!(unset));
+        }
+        let url = self.toolbox_api(id, "/env").await?;
+        let value = self
+            .send_json(self.request(reqwest::Method::POST, &url).json(&body))
+            .await?;
+        Ok(parse_env_update(&value))
+    }
+
+    // 会话端点（`daytona_toolbox_api_client/api/process_api.py`）。
+    // 见 issue #97 P1：`POST /process/session`、`GET /process/session`、
+    // `POST /process/session/{sessionId}/exec`、
+    // `GET /process/session/{sessionId}/command/{commandId}[/logs]`、
+    // `DELETE /process/session/{sessionId}`。
+    async fn create_session(&self, id: &str, session_id: &str) -> Result<(), ExecError> {
+        if session_id.trim().is_empty() {
+            return Err(fatal("session_id 为空"));
+        }
+        let url = self.toolbox_api(id, "/process/session").await?;
+        self.send(
+            self.request(reqwest::Method::POST, &url)
+                .json(&json!({ "sessionId": session_id })),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn list_sessions(&self, id: &str) -> Result<Vec<String>, ExecError> {
+        let url = self.toolbox_api(id, "/process/session").await?;
+        let value = self
+            .send_json(self.request(reqwest::Method::GET, &url))
+            .await?;
+        Ok(parse_session_ids(&value))
+    }
+
+    async fn delete_session(&self, id: &str, session_id: &str) -> Result<(), ExecError> {
+        let path = format!("/process/session/{}", path_segment(session_id.trim()));
+        let url = self.toolbox_api(id, &path).await?;
+        // 会话已经不在了也算删好（幂等）。
+        tolerate_gone(
+            self.send(self.request(reqwest::Method::DELETE, &url))
+                .await
+                .map(|_| ()),
+        )
+    }
+
+    async fn execute_session_command(
+        &self,
+        id: &str,
+        session_id: &str,
+        argv: &[String],
+        run_async: bool,
+    ) -> Result<SessionCommand, ExecError> {
+        let command = shell_join(argv)?;
+        let path = format!("/process/session/{}/exec", path_segment(session_id.trim()));
+        let url = self.toolbox_api(id, &path).await?;
+        let value = self
+            .send_json(
+                self.request(reqwest::Method::POST, &url)
+                    .json(&json!({ "command": command, "runAsync": run_async })),
+            )
+            .await?;
+        Ok(parse_session_command(&value))
+    }
+
+    async fn session_logs(
+        &self,
+        id: &str,
+        session_id: &str,
+        command_id: &str,
+    ) -> Result<SessionLogs, ExecError> {
+        let path = format!(
+            "/process/session/{}/command/{}/logs",
+            path_segment(session_id.trim()),
+            path_segment(command_id.trim())
+        );
+        let url = self.toolbox_api(id, &path).await?;
+        let value = self
+            .send_json(self.request(reqwest::Method::GET, &url))
+            .await?;
+        Ok(parse_session_logs(&value))
+    }
+
+    async fn session_command(
+        &self,
+        id: &str,
+        session_id: &str,
+        command_id: &str,
+    ) -> Result<SessionCommand, ExecError> {
+        let path = format!(
+            "/process/session/{}/command/{}",
+            path_segment(session_id.trim()),
+            path_segment(command_id.trim())
+        );
+        let url = self.toolbox_api(id, &path).await?;
+        let value = self
+            .send_json(self.request(reqwest::Method::GET, &url))
+            .await?;
+        Ok(parse_session_command(&value))
+    }
+
+    /// toolbox `GET /system/metrics`（issue #97 P1，当前时刻采样）。
+    async fn metrics(&self, id: &str) -> Result<SandboxMetrics, ExecError> {
+        let url = self.toolbox_api(id, "/system/metrics").await?;
+        let value = self
+            .send_json(self.request(reqwest::Method::GET, &url))
+            .await?;
+        Ok(parse_metrics(&value))
+    }
 }
 
 /// 幂等动词的 404：机器已经没了，动作的目的已经达成，不算失败。
@@ -878,6 +1243,10 @@ pub struct DaytonaProvider {
     mappings: Arc<Mutex<Vec<WorkspaceMapping>>>,
     /// 同一沙箱的种子初始化串行锁：并发 `create` 不会在初始化未完成时"成功"。
     seed_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// 宿主不可用 / 瞬时失败持续多久后允许重建（issue #97 P1）。
+    rebuild_after: Duration,
+    /// 每台沙箱第一次看到宿主不可用 / 瞬时失败的时刻（错误恢复编排用）。
+    host_unavailable_since: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl DaytonaProvider {
@@ -898,6 +1267,8 @@ impl DaytonaProvider {
             allowlist: NetworkAllowlist::default(),
             mappings: Arc::new(Mutex::new(Vec::new())),
             seed_locks: Arc::new(Mutex::new(HashMap::new())),
+            rebuild_after: Duration::from_secs(10 * 60),
+            host_unavailable_since: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -913,7 +1284,16 @@ impl DaytonaProvider {
             allowlist: NetworkAllowlist::default(),
             mappings: Arc::new(Mutex::new(Vec::new())),
             seed_locks: Arc::new(Mutex::new(HashMap::new())),
+            rebuild_after: Duration::from_secs(10 * 60),
+            host_unavailable_since: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// 宿主不可用 / 瞬时失败持续多久后允许重建（0 = 立即重建）。
+    #[must_use]
+    pub fn with_rebuild_after_minutes(mut self, minutes: u32) -> Self {
+        self.rebuild_after = Duration::from_secs(u64::from(minutes) * 60);
+        self
     }
 
     /// 默认 snapshot（`spec.image` 优先）。
@@ -1343,6 +1723,263 @@ impl DaytonaProvider {
     }
 }
 
+// ---------------------------------------------------------------- 能力实现（issue #97 P1）
+//
+// 每个能力都只持有 `Arc<DaytonaClient>`（恢复需要 provider 本身），由
+// `SandboxProvider` 的访问点按需构造。能力 trait 定义在 `roostbot-exec`，
+// local / docker / ssh 不需要实现自己没有的能力。
+
+/// 二进制文件传输：toolbox `/files/download` ↔ `/files/upload-v2`。
+#[derive(Debug)]
+struct DaytonaFileTransfer {
+    client: Arc<DaytonaClient>,
+}
+
+#[async_trait::async_trait]
+impl FileTransferProvider for DaytonaFileTransfer {
+    async fn read_file_bytes(
+        &self,
+        handle: &SandboxHandle,
+        path: &str,
+    ) -> Result<Vec<u8>, ExecError> {
+        if path.is_empty() {
+            return Err(fatal("路径为空"));
+        }
+        let url = self
+            .client
+            .toolbox_api(&handle.id, "/files/download")
+            .await?;
+        let response = self
+            .client
+            .send(
+                self.client
+                    .request(reqwest::Method::GET, &url)
+                    .query(&[("path", path)]),
+            )
+            .await?;
+        // `.bytes()` 不经过 UTF-8：截图 / zip / 二进制制品按原字节返回。
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| transport_error(&err))?;
+        Ok(bytes.to_vec())
+    }
+
+    async fn write_file_bytes(
+        &self,
+        handle: &SandboxHandle,
+        path: &str,
+        bytes: &[u8],
+        policy: &SandboxPolicy,
+    ) -> Result<(), ExecError> {
+        if path.is_empty() {
+            return Err(fatal("路径为空"));
+        }
+        if !policy.allows_write(path) {
+            return Err(ExecError::Denied(format!("当前沙箱策略不允许写 {path}")));
+        }
+        let url = self
+            .client
+            .toolbox_api(&handle.id, "/files/upload-v2")
+            .await?;
+        let form = reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(bytes.to_vec()).file_name("contents"),
+        );
+        self.client
+            .send(
+                self.client
+                    .request(reqwest::Method::POST, &url)
+                    .query(&[("path", path)])
+                    .multipart(form),
+            )
+            .await
+            .map(|_| ())
+    }
+}
+
+/// 运行时 env 更新：toolbox `POST /env`。
+#[derive(Debug)]
+struct DaytonaEnv {
+    client: Arc<DaytonaClient>,
+}
+
+#[async_trait::async_trait]
+impl EnvProvider for DaytonaEnv {
+    async fn update_env(
+        &self,
+        handle: &SandboxHandle,
+        set: &[(String, String)],
+        unset: &[String],
+    ) -> Result<EnvUpdate, ExecError> {
+        self.client.update_env(&handle.id, set, unset).await
+    }
+}
+
+/// 长命令会话：toolbox `/process/session*`。
+#[derive(Debug)]
+struct DaytonaSessions {
+    client: Arc<DaytonaClient>,
+}
+
+#[async_trait::async_trait]
+impl SessionProvider for DaytonaSessions {
+    async fn create_session(
+        &self,
+        handle: &SandboxHandle,
+        session_id: &str,
+    ) -> Result<(), ExecError> {
+        self.client.create_session(&handle.id, session_id).await
+    }
+
+    async fn list_sessions(&self, handle: &SandboxHandle) -> Result<Vec<String>, ExecError> {
+        self.client.list_sessions(&handle.id).await
+    }
+
+    async fn delete_session(
+        &self,
+        handle: &SandboxHandle,
+        session_id: &str,
+    ) -> Result<(), ExecError> {
+        self.client.delete_session(&handle.id, session_id).await
+    }
+
+    async fn execute_session_command(
+        &self,
+        handle: &SandboxHandle,
+        session_id: &str,
+        argv: &[String],
+        run_async: bool,
+    ) -> Result<SessionCommand, ExecError> {
+        self.client
+            .execute_session_command(&handle.id, session_id, argv, run_async)
+            .await
+    }
+
+    async fn session_logs(
+        &self,
+        handle: &SandboxHandle,
+        session_id: &str,
+        command_id: &str,
+    ) -> Result<SessionLogs, ExecError> {
+        self.client
+            .session_logs(&handle.id, session_id, command_id)
+            .await
+    }
+
+    async fn session_command(
+        &self,
+        handle: &SandboxHandle,
+        session_id: &str,
+        command_id: &str,
+    ) -> Result<SessionCommand, ExecError> {
+        self.client
+            .session_command(&handle.id, session_id, command_id)
+            .await
+    }
+}
+
+/// 资源采样：toolbox `GET /system/metrics`（当前时刻）。
+#[derive(Debug)]
+struct DaytonaMetrics {
+    client: Arc<DaytonaClient>,
+}
+
+#[async_trait::async_trait]
+impl MetricsProvider for DaytonaMetrics {
+    async fn metrics(&self, handle: &SandboxHandle) -> Result<SandboxMetrics, ExecError> {
+        self.client.metrics(&handle.id).await
+    }
+}
+
+/// 错误恢复编排：按失败分类决定"等一等"还是"换一台"。
+#[derive(Debug)]
+struct DaytonaRecovery {
+    provider: DaytonaProvider,
+}
+
+impl DaytonaRecovery {
+    /// 机器已经恢复/重建成功：清掉宿主不可用的计时。
+    fn clear_host_unavailable(&self, handle: &SandboxHandle) {
+        if let Ok(mut map) = self.provider.host_unavailable_since.lock() {
+            map.remove(&handle.id);
+        }
+    }
+
+    /// 换一台：旧机器 best-effort 销毁，再走一次 `create`（幂等）。
+    ///
+    /// `HostLost` 的旧机器可能还留作抢救（#43 的备份），但同名 create 要求
+    /// 名字空闲；销毁失败就让错误上抛，调用方下一轮再试。
+    async fn rebuild(
+        &self,
+        handle: &SandboxHandle,
+        spec: SandboxSpec,
+    ) -> Result<SandboxHandle, ExecError> {
+        if let Err(err) = tolerate_gone(self.provider.client.delete_sandbox(&handle.id).await) {
+            tracing::warn!(
+                sandbox = %handle.id,
+                error = %err,
+                "错误恢复：销毁旧沙箱失败，继续尝试 create"
+            );
+        }
+        let rebuilt = self.provider.create(spec).await?;
+        self.clear_host_unavailable(handle);
+        Ok(rebuilt)
+    }
+}
+
+#[async_trait::async_trait]
+impl RecoveryProvider for DaytonaRecovery {
+    async fn recover(
+        &self,
+        handle: &SandboxHandle,
+        spec: SandboxSpec,
+    ) -> Result<SandboxHandle, ExecError> {
+        match self.provider.state(handle).await {
+            // 机器还活着：不折腾。
+            Ok(SandboxState::Ready) => {
+                self.clear_host_unavailable(handle);
+                Ok(handle.clone())
+            }
+            // 睡着 / 归档 / 正在起：`create` 会唤醒或等就绪（可恢复，文件还在）。
+            Ok(SandboxState::Starting | SandboxState::Stopped | SandboxState::Archived) => {
+                let recovered = self.provider.create(spec).await?;
+                self.clear_host_unavailable(handle);
+                Ok(recovered)
+            }
+            // 名字可以复用：重建。
+            Ok(SandboxState::Gone) => self.rebuild(handle, spec).await,
+            Err(err) => {
+                let kind = self.provider.classify_error(&err);
+                if self.should_rebuild(handle, kind) {
+                    self.rebuild(handle, spec).await
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn should_rebuild(&self, handle: &SandboxHandle, kind: SandboxFailureKind) -> bool {
+        match kind {
+            // 机器已经没了 / 宿主彻底丢失：没有"等一等"的意义。
+            SandboxFailureKind::Gone | SandboxFailureKind::HostLost => true,
+            // 宿主暂时不可用：持续超过阈值再换；第一次看到只记账。
+            SandboxFailureKind::HostUnavailable => {
+                let now = Instant::now();
+                let Ok(mut seen) = self.provider.host_unavailable_since.lock() else {
+                    return false;
+                };
+                let first = *seen.entry(handle.id.clone()).or_insert(now);
+                self.provider.rebuild_after.is_zero()
+                    || now.duration_since(first) >= self.provider.rebuild_after
+            }
+            // 限流 / 5xx / 参数错：先重试或找人，不换机器。
+            SandboxFailureKind::Transient | SandboxFailureKind::Fatal => false,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl SandboxProvider for DaytonaProvider {
     fn kind(&self) -> SandboxProviderKind {
@@ -1362,6 +1999,36 @@ impl SandboxProvider for DaytonaProvider {
     /// 而不是拼一个 `https://<port>-<id>.proxy.daytona.work` 猜出来的地址。
     fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_exec::PreviewProvider>> {
         None
+    }
+
+    fn file_transfer(&self) -> Option<Arc<dyn FileTransferProvider>> {
+        Some(Arc::new(DaytonaFileTransfer {
+            client: Arc::clone(&self.client),
+        }))
+    }
+
+    fn sessions(&self) -> Option<Arc<dyn SessionProvider>> {
+        Some(Arc::new(DaytonaSessions {
+            client: Arc::clone(&self.client),
+        }))
+    }
+
+    fn env_update(&self) -> Option<Arc<dyn EnvProvider>> {
+        Some(Arc::new(DaytonaEnv {
+            client: Arc::clone(&self.client),
+        }))
+    }
+
+    fn metrics(&self) -> Option<Arc<dyn MetricsProvider>> {
+        Some(Arc::new(DaytonaMetrics {
+            client: Arc::clone(&self.client),
+        }))
+    }
+
+    fn recovery(&self) -> Option<Arc<dyn RecoveryProvider>> {
+        Some(Arc::new(DaytonaRecovery {
+            provider: self.clone(),
+        }))
     }
 
     /// 宿主工作区根 → 沙箱路径。
@@ -1484,8 +2151,49 @@ impl SandboxProvider for DaytonaProvider {
         self.client.set_autostop(&handle.id, minutes).await
     }
 
+    /// Daytona 原始元数据 + 我们能稳定回答的运行时事实（issue #97 P2）。
+    ///
+    /// 在原对象上**追加**字段，不包裹、不覆盖供应商字段：`state` / `created_at`
+    /// 等既有消费方（`roostbot-api` 的 `RuntimeFacts`、uptime）保持原样。
     async fn metadata(&self, handle: &SandboxHandle) -> Result<Value, ExecError> {
-        self.client.get_sandbox(&handle.id).await
+        let mut value = self.client.get_sandbox(&handle.id).await?;
+        // 先在不可变借用下算好派生字段，再追加到原对象上。
+        let snapshot = self
+            .snapshot
+            .clone()
+            .or_else(|| self.tier.map(default_snapshot_name));
+        let working_dir = self
+            .mapping_for(&handle.id)
+            .map_or_else(|| self.root.clone(), |mapping| mapping.sandbox_root);
+        let proxy_domain = proxy_domain_from_value(&value, self.client.base_url());
+        let Value::Object(map) = &mut value else {
+            return Ok(value);
+        };
+        map.insert("provider".to_owned(), json!("daytona"));
+        map.insert("sandbox_root".to_owned(), json!(self.root.as_str()));
+        map.insert("fetch_working_dir".to_owned(), json!(working_dir));
+        map.insert("image_prebuilt".to_owned(), json!(snapshot.is_some()));
+        if let Some(snapshot) = snapshot {
+            map.insert("snapshot".to_owned(), json!(snapshot));
+        }
+        if let Some(tier) = self.tier {
+            map.insert("tier".to_owned(), json!(tier.as_str()));
+        }
+        if let Some(domain) = proxy_domain {
+            map.insert("proxy_domain".to_owned(), json!(domain));
+        }
+        map.insert(
+            "capabilities".to_owned(),
+            json!({
+                "file_transfer": true,
+                "sessions": true,
+                "env_update": true,
+                "secrets_update": false,
+                "metrics": true,
+                "recovery": true,
+            }),
+        );
+        Ok(value)
     }
 
     fn classify_error(&self, err: &ExecError) -> SandboxFailureKind {
@@ -3878,5 +4586,398 @@ mod tests {
         assert_eq!(body["snapshot"], "configured:1");
         assert!(body.get("cpu").is_none(), "{body}");
         assert!(body.get("memory").is_none(), "{body}");
+    }
+
+    // ------------------------------------------------------------ issue #97 P1
+
+    fn handle(id: &str) -> SandboxHandle {
+        SandboxHandle::new(id, SandboxProviderKind::Daytona)
+    }
+
+    /// 会话能力：五个动作都落到 toolbox 的文档端点，argv 仍是 argv 语义。
+    #[tokio::test]
+    async fn session_capability_hits_the_documented_toolbox_endpoints() {
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("POST", "/toolbox/sb-1/process/session") => FakeResponse::empty(201),
+                    ("GET", "/toolbox/sb-1/process/session") => {
+                        FakeResponse::json(200, r#"[{"sessionId":"sess/1"},{"id":"s2"}]"#)
+                    }
+                    ("POST", "/toolbox/sb-1/process/session/sess%2F1/exec") => {
+                        FakeResponse::json(200, r#"{"cmdId":"cmd-1","exitCode":0}"#)
+                    }
+                    ("GET", "/toolbox/sb-1/process/session/sess%2F1/command/cmd-1/logs") => {
+                        FakeResponse::json(
+                            200,
+                            r#"{"output":"done","stdout":"out","stderr":"err"}"#,
+                        )
+                    }
+                    ("GET", "/toolbox/sb-1/process/session/sess%2F1/command/cmd-1") => {
+                        FakeResponse::json(200, r#"{"cmdId":"cmd-1","exitCode":3}"#)
+                    }
+                    ("DELETE", "/toolbox/sb-1/process/session/sess%2F1") => {
+                        FakeResponse::empty(204)
+                    }
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let target = handle("sb-1");
+        let sessions = provider(&server).sessions().unwrap();
+        sessions.create_session(&target, "sess/1").await.unwrap();
+        assert_eq!(
+            sessions.list_sessions(&target).await.unwrap(),
+            vec!["sess/1".to_owned(), "s2".to_owned()]
+        );
+        let command = sessions
+            .execute_session_command(
+                &target,
+                "sess/1",
+                &["echo".to_owned(), "hi".to_owned()],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(command.command_id, "cmd-1");
+        assert_eq!(command.exit_code, Some(0));
+
+        let logs = sessions
+            .session_logs(&target, "sess/1", "cmd-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            logs,
+            SessionLogs {
+                output: "done".to_owned(),
+                stdout: "out".to_owned(),
+                stderr: "err".to_owned(),
+            }
+        );
+        let status = sessions
+            .session_command(&target, "sess/1", "cmd-1")
+            .await
+            .unwrap();
+        assert_eq!(status.exit_code, Some(3));
+        sessions.delete_session(&target, "sess/1").await.unwrap();
+
+        let requests = server.requests();
+        let create = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path_only() == "/toolbox/sb-1/process/session"
+            })
+            .unwrap();
+        assert_eq!(create.json()["sessionId"], "sess/1");
+        let exec = requests
+            .iter()
+            .find(|request| request.path_only().ends_with("/exec"))
+            .unwrap();
+        assert_eq!(exec.json()["command"], "echo hi");
+        assert_eq!(exec.json()["runAsync"], true);
+        let delete = requests
+            .iter()
+            .find(|request| request.method == "DELETE")
+            .unwrap();
+        // session id 里的 `/` 必须编码，不能拼出额外的路径段。
+        assert_eq!(delete.path_only(), "/toolbox/sb-1/process/session/sess%2F1");
+    }
+
+    /// 二进制传输：非 UTF-8 字节原样进出；写仍然过沙箱策略。
+    #[tokio::test]
+    async fn binary_file_transfer_keeps_raw_bytes_and_checks_policy() {
+        let payload = vec![0x89, b'P', b'N', b'G', 0x00, 0xff, 0xfe];
+        let read_payload = payload.clone();
+        let server = FakeHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path_only()) {
+                ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                    FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                }
+                ("GET", "/toolbox/sb-1/files/download") => {
+                    FakeResponse::bytes(200, read_payload.clone())
+                }
+                ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(204),
+                _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+            }
+        })
+        .await
+        .unwrap();
+
+        let target = handle("sb-1");
+        let transfer = provider(&server).file_transfer().unwrap();
+        let bytes = transfer
+            .read_file_bytes(&target, "/home/workspace/a.png")
+            .await
+            .unwrap();
+        assert_eq!(bytes, payload, "二进制必须按原字节返回");
+
+        transfer
+            .write_file_bytes(
+                &target,
+                "/home/workspace/b.bin",
+                &payload,
+                &SandboxPolicy::DangerFullAccess,
+            )
+            .await
+            .unwrap();
+        let upload = server
+            .requests()
+            .into_iter()
+            .find(|request| request.path_only() == "/toolbox/sb-1/files/upload-v2")
+            .unwrap();
+        assert!(
+            upload
+                .body
+                .windows(payload.len())
+                .any(|window| window == payload.as_slice()),
+            "multipart 里必须包含原始字节"
+        );
+        assert_eq!(upload.query(), Some("path=%2Fhome%2Fworkspace%2Fb.bin"));
+
+        let denied = transfer
+            .write_file_bytes(
+                &target,
+                "/home/workspace/c.bin",
+                &payload,
+                &SandboxPolicy::ReadOnly {
+                    network_access: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(denied, ExecError::Denied(_)), "{denied:?}");
+    }
+
+    /// 运行时 env：toolbox `POST /env` 的 `{set, unset}`；secrets 明确拒绝。
+    #[tokio::test]
+    async fn env_update_uses_set_and_unset_and_refuses_platform_secrets() {
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("POST", "/toolbox/sb-1/env") => {
+                        FakeResponse::json(200, r#"{"FOO":"bar","KEPT":"1"}"#)
+                    }
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let target = handle("sb-1");
+        let env = provider(&server).env_update().unwrap();
+        let update = env
+            .update_env(
+                &target,
+                &[("FOO".to_owned(), "bar".to_owned())],
+                &["OLD".to_owned()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            update.env,
+            vec![
+                ("FOO".to_owned(), "bar".to_owned()),
+                ("KEPT".to_owned(), "1".to_owned()),
+            ]
+        );
+
+        let request = server.last_request().unwrap();
+        assert_eq!(request.path_only(), "/toolbox/sb-1/env");
+        assert_eq!(request.json()["set"]["FOO"], "bar");
+        assert_eq!(request.json()["unset"][0], "OLD");
+
+        // 平台 secrets 不走 provider（ADR 0011）。
+        let err = env
+            .update_secrets(&target, &[("SECRET".to_owned(), "x".to_owned())], &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::Sandbox {
+                kind: SandboxFailureKind::Fatal,
+                ..
+            }
+        ));
+    }
+
+    /// 指标：toolbox `/system/metrics` 的 camelCase 字段 → 规范化读数。
+    #[tokio::test]
+    async fn metrics_capability_parses_the_live_snapshot() {
+        let server = FakeHttpServer::start(
+            |request| match (request.method.as_str(), request.path_only()) {
+                ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                    FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                }
+                ("GET", "/toolbox/sb-1/system/metrics") => FakeResponse::json(
+                    200,
+                    r#"{"cpuCount":2,"cpuUsedPct":12.5,"memTotal":4096,"memUsed":1024,"memCache":256,"diskTotal":10000,"diskUsed":4000,"timestamp":"2026-12-01T00:00:00Z"}"#,
+                ),
+                _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+            },
+        )
+        .await
+        .unwrap();
+
+        let metrics = provider(&server)
+            .metrics()
+            .unwrap()
+            .metrics(&handle("sb-1"))
+            .await
+            .unwrap();
+        assert_eq!(metrics.cpu_count, Some(2));
+        assert_eq!(metrics.cpu_used_percent, Some(12.5));
+        assert_eq!(metrics.memory_total_bytes, Some(4096));
+        assert_eq!(metrics.memory_used_bytes, Some(1024));
+        assert_eq!(metrics.memory_cache_bytes, Some(256));
+        assert_eq!(metrics.disk_used_bytes, Some(4000));
+        assert_eq!(metrics.disk_free_bytes(), Some(6000));
+        assert_eq!(metrics.sampled_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+    }
+
+    /// 错误恢复：`Gone` → 销毁旧机器 + 重建；瞬时失败不换机器。
+    #[tokio::test]
+    async fn recovery_rebuilds_a_gone_sandbox_and_respects_the_threshold() {
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/sb-old") => {
+                        FakeResponse::json(404, r#"{"message":"sandbox not found"}"#)
+                    }
+                    ("DELETE", "/sandbox/sb-old") => FakeResponse::empty(204),
+                    // `create` 先按名字查：没有同名沙箱才新建。
+                    ("GET", "/sandbox/roostbot-ws-ws-recover") => {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                    ("POST", "/sandbox") => {
+                        FakeResponse::json(201, r#"{"id":"sb-new","state":"started"}"#)
+                    }
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut spec = SandboxSpec::new("ws-recover");
+        spec.ready_timeout_ms = 500;
+        let daytona = provider(&server);
+        let recovery = daytona.recovery().unwrap();
+        let rebuilt = recovery.recover(&handle("sb-old"), spec).await.unwrap();
+        assert_eq!(rebuilt.id, "sb-new");
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.method == "DELETE"
+                    && request.path_only() == "/sandbox/sb-old"),
+            "重建前必须销毁旧沙箱: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.method == "POST" && request.path_only() == "/sandbox"),
+            "必须重新 create: {requests:?}"
+        );
+
+        // 阈值：HostLost / Gone 立刻重建；HostUnavailable 需要持续到阈值；
+        // 限流 / 参数错不动机器。
+        let target = handle("sb-1");
+        assert!(recovery.should_rebuild(&target, SandboxFailureKind::Gone));
+        assert!(recovery.should_rebuild(&target, SandboxFailureKind::HostLost));
+        assert!(!recovery.should_rebuild(&target, SandboxFailureKind::Transient));
+        assert!(!recovery.should_rebuild(&target, SandboxFailureKind::Fatal));
+
+        // 默认 10 分钟：第一次看到 HostUnavailable 只记账，不重建。
+        let patient = daytona.recovery().unwrap();
+        assert!(!patient.should_rebuild(&target, SandboxFailureKind::HostUnavailable));
+        // 0 分钟 = 立即重建（运维/测试显式打开）。
+        let eager_provider = provider(&server).with_rebuild_after_minutes(0);
+        let eager = eager_provider.recovery().unwrap();
+        assert!(eager.should_rebuild(&target, SandboxFailureKind::HostUnavailable));
+    }
+
+    /// P2：元数据在原对象上追加 proxy_domain / image_prebuilt / fetch_working_dir。
+    #[tokio::test]
+    async fn metadata_exposes_proxy_domain_and_image_facts_without_wrapping() {
+        let server = FakeHttpServer::start(|request| {
+            if request.method == "GET" && request.path_only() == "/sandbox/sb-1" {
+                FakeResponse::json(
+                    200,
+                    r#"{"id":"sb-1","state":"started","created_at":"2026-01-01T00:00:00Z","toolboxProxyUrl":"https://proxy.example.test/toolbox"}"#,
+                )
+            } else {
+                FakeResponse::json(404, r#"{"message":"not found"}"#)
+            }
+        })
+        .await
+        .unwrap();
+
+        let provider = provider(&server)
+            .with_tier(Some(SandboxTier::Max))
+            .with_root("/home/workspace");
+        let meta = provider.metadata(&handle("sb-1")).await.unwrap();
+        // 供应商字段保持原样（uptime 等消费方不用改）。
+        assert_eq!(meta["state"], "started");
+        assert_eq!(meta["created_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(meta["provider"], "daytona");
+        assert_eq!(meta["image_prebuilt"], true);
+        assert_eq!(meta["tier"], "max");
+        assert_eq!(meta["proxy_domain"], "proxy.example.test");
+        assert_eq!(meta["fetch_working_dir"], "/home/workspace");
+        assert!(
+            meta["snapshot"]
+                .as_str()
+                .unwrap()
+                .starts_with("roostbot-max-"),
+            "{meta}"
+        );
+        assert_eq!(meta["capabilities"]["sessions"], true);
+        assert_eq!(meta["capabilities"]["secrets_update"], false);
+    }
+
+    #[test]
+    fn telemetry_metadata_and_session_parsers_are_shape_tolerant() {
+        assert_eq!(
+            host_from_url("https://user@proxy.example.test:8443/toolbox"),
+            Some("proxy.example.test".to_owned())
+        );
+        assert_eq!(
+            host_from_url("http://[::1]:8080/toolbox"),
+            Some("::1".to_owned())
+        );
+        assert_eq!(host_from_url(""), None);
+
+        let metrics = parse_metrics(&json!({
+            "cpu_count": "4",
+            "cpu_used_pct": "3.5",
+            "mem_total": 100,
+            "disk_used": 40,
+        }));
+        assert_eq!(metrics.cpu_count, Some(4));
+        assert_eq!(metrics.cpu_used_percent, Some(3.5));
+        assert_eq!(metrics.memory_total_bytes, Some(100));
+        // 缺项保持 None，不补 0。
+        assert_eq!(metrics.disk_total_bytes, None);
+        assert_eq!(metrics.disk_free_bytes(), None);
+
+        assert_eq!(
+            parse_session_ids(&json!(["a", {"sessionId": "b"}, {"name": "c"}, {"x": 1}])),
+            vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]
+        );
+        assert_eq!(
+            parse_session_command(&json!({"id": "cmd", "exit_code": 9})),
+            SessionCommand {
+                command_id: "cmd".to_owned(),
+                output: None,
+                exit_code: Some(9),
+            }
+        );
     }
 }

@@ -42,9 +42,10 @@ pub use desktop::{
 };
 pub use local::allow_local_exec_from_env;
 pub use roostbot_exec::{
-    ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, PreviewProvider, PreviewUrl,
-    SandboxFailureKind, SandboxHandle, SandboxProvider, SandboxProviderKind, SandboxSpec,
-    SandboxState, classify_exec_error,
+    EnvProvider, EnvUpdate, ExecError, ExecRequest, ExecResult, ExecServer, FileInfo,
+    FileTransferProvider, MetricsProvider, PreviewProvider, PreviewUrl, RecoveryProvider,
+    SandboxFailureKind, SandboxHandle, SandboxMetrics, SandboxProvider, SandboxProviderKind,
+    SandboxSpec, SandboxState, SessionCommand, SessionLogs, SessionProvider, classify_exec_error,
 };
 pub use snapshot::{
     ImageRecipe, SandboxTier, TierResources, V1_RECIPE, default_snapshot_name, image_identity,
@@ -131,6 +132,9 @@ pub struct DaytonaSettings {
     /// `ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST`：创建时放行的 CIDR（逗号分隔 →
     /// `networkAllowList`，issue #156）。`None` = 不发送字段（旧行为）。
     pub network_allowlist: Option<String>,
+    /// `ROOSTBOT_DAYTONA_REBUILD_AFTER_MINUTES`：宿主不可用 / 瞬时失败持续多久
+    /// 后允许重建（issue #97 P1，默认 10 分钟；0 = 立即重建）。
+    pub rebuild_after_minutes: u32,
 }
 
 impl DaytonaSettings {
@@ -165,6 +169,7 @@ impl Default for SandboxSettings {
                 desktop_port: Some(desktop::DEFAULT_DESKTOP_PORT),
                 domain_allowlist: None,
                 network_allowlist: None,
+                rebuild_after_minutes: 10,
             },
             allow_local_exec: false,
         }
@@ -247,6 +252,17 @@ impl SandboxSettings {
             non_empty(daytona::DOMAIN_ALLOWLIST_ENV).as_deref(),
             non_empty(daytona::NETWORK_ALLOWLIST_ENV).as_deref(),
         );
+        // 错误恢复阈值（issue #97 P1）：非法值告警后保留默认。
+        if let Some(value) = non_empty(daytona::REBUILD_AFTER_ENV) {
+            if let Ok(minutes) = value.parse::<u32>() {
+                settings.daytona.rebuild_after_minutes = minutes;
+            } else {
+                tracing::warn!(
+                    value,
+                    "非法的 ROOSTBOT_DAYTONA_REBUILD_AFTER_MINUTES（整数分钟），忽略"
+                );
+            }
+        }
         settings.ssh = SshSettings::from_env();
         settings.allow_local_exec = matches!(
             non_empty("ROOSTBOT_ALLOW_LOCAL_EXEC").as_deref(),
@@ -339,6 +355,7 @@ impl ProviderRegistry {
                 .with_target(settings.daytona.target.clone())
                 .with_tier(settings.daytona.tier)
                 .with_root(settings.daytona.root.clone())
+                .with_rebuild_after_minutes(settings.daytona.rebuild_after_minutes)
                 .with_allowlist(daytona::NetworkAllowlist::from_raw(
                     settings.daytona.domain_allowlist.as_deref(),
                     settings.daytona.network_allowlist.as_deref(),
@@ -476,6 +493,26 @@ impl SandboxProvider for ProviderRegistry {
         self.default.preview()
     }
 
+    fn file_transfer(&self) -> Option<Arc<dyn roostbot_exec::FileTransferProvider>> {
+        self.default.file_transfer()
+    }
+
+    fn sessions(&self) -> Option<Arc<dyn roostbot_exec::SessionProvider>> {
+        self.default.sessions()
+    }
+
+    fn env_update(&self) -> Option<Arc<dyn roostbot_exec::EnvProvider>> {
+        self.default.env_update()
+    }
+
+    fn metrics(&self) -> Option<Arc<dyn roostbot_exec::MetricsProvider>> {
+        self.default.metrics()
+    }
+
+    fn recovery(&self) -> Option<Arc<dyn roostbot_exec::RecoveryProvider>> {
+        self.default.recovery()
+    }
+
     fn map_path(&self, host: &std::path::Path) -> Option<String> {
         self.default.map_path(host)
     }
@@ -542,6 +579,7 @@ mod tests {
                 desktop_port: Some(DEFAULT_DESKTOP_PORT),
                 domain_allowlist: None,
                 network_allowlist: None,
+                rebuild_after_minutes: 10,
             },
             ..SandboxSettings::default()
         }

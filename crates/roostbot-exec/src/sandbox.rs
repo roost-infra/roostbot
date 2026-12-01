@@ -20,6 +20,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use roostbot_policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 
 use crate::{ExecError, ExecServer};
@@ -240,6 +241,206 @@ pub trait PreviewProvider: Send + Sync + std::fmt::Debug {
     ) -> Result<Option<PreviewUrl>, ExecError>;
 }
 
+// ---------------------------------------------------------------- 能力 trait（issue #97）
+//
+// 主接口只回答机器生命周期。「只有部分 provider 支持」的动作（二进制文件、长命令
+// 会话、运行时 env、指标、错误恢复）各开一个能力 trait，由 `SandboxProvider` 上的
+// `Option<Arc<dyn ...>>` 访问点取用。默认返回 `None` = 这个 provider 没有该能力，
+// 调用方必须返回明确的"不支持"，**不要**在默认实现里假装成功。
+//
+// 这样 local / docker / ssh 不必为 Daytona 的能力写空实现，新增 provider 也不会被
+// 迫实现自己根本没有的东西（与 `PreviewProvider` 同一套约定）。
+
+/// 二进制文件传输（issue #97 P1）。
+///
+/// 与 [`ExecServer::read_file`] / [`ExecServer::write_file`] 的文本形状分开：
+/// 截图、制品、归档是原始字节，不能经过 UTF-8 转换。`path` 是**沙箱内路径**
+/// （调用方已经做过宿主 → 沙箱映射）。
+#[async_trait::async_trait]
+pub trait FileTransferProvider: Send + Sync + std::fmt::Debug {
+    /// 读原始字节。文件不存在 → `Sandbox{Gone}`（与 toolbox 的 404 一致）。
+    async fn read_file_bytes(
+        &self,
+        handle: &SandboxHandle,
+        path: &str,
+    ) -> Result<Vec<u8>, ExecError>;
+
+    /// 写原始字节。写前仍要过 [`SandboxPolicy::allows_write`]。
+    async fn write_file_bytes(
+        &self,
+        handle: &SandboxHandle,
+        path: &str,
+        bytes: &[u8],
+        policy: &SandboxPolicy,
+    ) -> Result<(), ExecError>;
+}
+
+/// 一次在会话里启动的命令（`SessionExecuteResponse`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCommand {
+    pub command_id: String,
+    /// `runAsync = false` 时供应商可能直接带回输出。
+    #[serde(default)]
+    pub output: Option<String>,
+    /// `None` = 还在跑（异步命令）。
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+}
+
+/// 会话命令的日志（`SessionCommandLogsResponse`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLogs {
+    /// 合并输出（Daytona 不保证分 stdout/stderr）。
+    pub output: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// 长命令会话（issue #97 P1）。
+///
+/// 语义照 dsalpha / Daytona toolbox：
+/// `create_session` → `execute_session_command(run_async=true)` → 轮询
+/// `session_command`（拿 exit code）与 `session_logs`（拿增量输出）→
+/// `delete_session`。异步日志的 WebSocket 版本不在本 trait 里（没有 WS 客户端）；
+/// 轮询已能覆盖"长命令不阻塞、能看输出、能终止（删会话）"的闭环。
+#[async_trait::async_trait]
+pub trait SessionProvider: Send + Sync + std::fmt::Debug {
+    async fn create_session(
+        &self,
+        handle: &SandboxHandle,
+        session_id: &str,
+    ) -> Result<(), ExecError>;
+
+    async fn list_sessions(&self, handle: &SandboxHandle) -> Result<Vec<String>, ExecError>;
+
+    /// 删除会话（会终止会话里还活着的命令）。
+    async fn delete_session(
+        &self,
+        handle: &SandboxHandle,
+        session_id: &str,
+    ) -> Result<(), ExecError>;
+
+    /// 在会话里启动命令。`argv` 仍是 argv 语义，provider 负责安全地拼成供应商要的形状。
+    async fn execute_session_command(
+        &self,
+        handle: &SandboxHandle,
+        session_id: &str,
+        argv: &[String],
+        run_async: bool,
+    ) -> Result<SessionCommand, ExecError>;
+
+    /// 读命令日志。异步命令在运行中可反复调用；供应商返回的是**累计**输出。
+    async fn session_logs(
+        &self,
+        handle: &SandboxHandle,
+        session_id: &str,
+        command_id: &str,
+    ) -> Result<SessionLogs, ExecError>;
+
+    /// 读命令状态（主要用 `exit_code` 判断异步命令是否结束）。
+    async fn session_command(
+        &self,
+        handle: &SandboxHandle,
+        session_id: &str,
+        command_id: &str,
+    ) -> Result<SessionCommand, ExecError>;
+}
+
+/// 运行时环境变量更新结果：供应商返回更新后的完整 env。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvUpdate {
+    pub env: Vec<(String, String)>,
+}
+
+/// 运行时 env / secrets（issue #97 P1）。
+///
+/// `set` 先于 `unset` 的语义由供应商保证（Daytona toolbox `/env` 就是这样）。
+/// secrets 默认**明确拒绝**：平台密钥走控制面 vault（ADR 0011），不因为某个
+/// provider 有"secret namespace"就把它下发给沙箱。
+#[async_trait::async_trait]
+pub trait EnvProvider: Send + Sync + std::fmt::Debug {
+    async fn update_env(
+        &self,
+        handle: &SandboxHandle,
+        set: &[(String, String)],
+        unset: &[String],
+    ) -> Result<EnvUpdate, ExecError>;
+
+    async fn update_secrets(
+        &self,
+        _handle: &SandboxHandle,
+        _set: &[(String, String)],
+        _unset: &[String],
+    ) -> Result<(), ExecError> {
+        Err(ExecError::Sandbox {
+            kind: SandboxFailureKind::Fatal,
+            message: "该 provider 不支持把平台 secrets 注入沙箱（密钥走控制面 vault，ADR 0011）"
+                .to_owned(),
+        })
+    }
+}
+
+/// 一次资源采样（issue #97 P1）。
+///
+/// 字段全可选：供应商没有这项读数就是 `None`，不要用 0 冒充。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SandboxMetrics {
+    #[serde(default)]
+    pub cpu_count: Option<u32>,
+    #[serde(default)]
+    pub cpu_used_percent: Option<f64>,
+    #[serde(default)]
+    pub memory_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub memory_used_bytes: Option<u64>,
+    #[serde(default)]
+    pub memory_cache_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_used_bytes: Option<u64>,
+    /// 供应商给的采样时间（原样字符串；没给就是 `None`）。
+    #[serde(default)]
+    pub sampled_at: Option<String>,
+}
+
+impl SandboxMetrics {
+    /// 磁盘剩余字节（总量与已用都有才能算）。
+    #[must_use]
+    pub fn disk_free_bytes(&self) -> Option<u64> {
+        Some(self.disk_total_bytes?.saturating_sub(self.disk_used_bytes?))
+    }
+}
+
+/// 资源采样能力。
+///
+/// 当前只要求**当前时刻**的采样（Daytona toolbox `/system/metrics`）。历史曲线
+/// （dsalpha 的 `metrics_since`）要走 Daytona analytics 端点，见
+/// `docs/design/sandbox-providers.md` §11。
+#[async_trait::async_trait]
+pub trait MetricsProvider: Send + Sync + std::fmt::Debug {
+    async fn metrics(&self, handle: &SandboxHandle) -> Result<SandboxMetrics, ExecError>;
+}
+
+/// 错误恢复编排（issue #97 P1）。
+///
+/// 只做"该不该换一台、怎么换"，不替控制面决定重试节奏。`Gone` / `HostLost`
+/// 一律重建；`HostUnavailable` / `Transient` 需要持续超过阈值才重建（避免宿主
+/// 短暂恢复中被误杀）。
+#[async_trait::async_trait]
+pub trait RecoveryProvider: Send + Sync + std::fmt::Debug {
+    /// 尽量把机器恢复到 `Ready`；需要换机器时由 provider 负责销毁旧机器再建。
+    async fn recover(
+        &self,
+        handle: &SandboxHandle,
+        spec: SandboxSpec,
+    ) -> Result<SandboxHandle, ExecError>;
+
+    /// 这次失败是否已经达到"换一台"的阈值。实现必须按
+    /// [`SandboxFailureKind`] 判断，不能看错误文案。
+    fn should_rebuild(&self, handle: &SandboxHandle, kind: SandboxFailureKind) -> bool;
+}
+
 /// 生命周期后端。
 ///
 /// 在 `crates/roostbot-sandbox` 里由 `ProviderRegistry` 实现（默认 provider 门面），
@@ -260,6 +461,31 @@ pub trait SandboxProvider: Send + Sync + std::fmt::Debug {
 
     /// 预览能力。默认 `None`：provider 不支持 → HTTP 501 `preview_unsupported`。
     fn preview(&self) -> Option<Arc<dyn PreviewProvider>> {
+        None
+    }
+
+    /// 二进制文件传输能力（issue #97 P1）。默认 `None` = 只支持文本读写。
+    fn file_transfer(&self) -> Option<Arc<dyn FileTransferProvider>> {
+        None
+    }
+
+    /// 长命令会话能力（issue #97 P1）。默认 `None` = 只有单次 exec。
+    fn sessions(&self) -> Option<Arc<dyn SessionProvider>> {
+        None
+    }
+
+    /// 运行时 env 更新能力（issue #97 P1）。默认 `None` = env 只在 create 时生效。
+    fn env_update(&self) -> Option<Arc<dyn EnvProvider>> {
+        None
+    }
+
+    /// 资源采样能力（issue #97 P1）。默认 `None` = 不提供 provider 级指标。
+    fn metrics(&self) -> Option<Arc<dyn MetricsProvider>> {
+        None
+    }
+
+    /// 错误恢复编排能力（issue #97 P1）。默认 `None` = 只做失败分类。
+    fn recovery(&self) -> Option<Arc<dyn RecoveryProvider>> {
         None
     }
 
