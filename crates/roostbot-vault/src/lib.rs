@@ -18,7 +18,7 @@ pub mod secrets;
 pub use file::{VAULT_FILE_NAME, remove_vault_file, run_dir, write_vault_file};
 pub use publish::{
     ResolvedVault, SETTLE_ATTEMPTS, VaultError, VaultSnapshotSource, collect_server_refs,
-    missing_refs, publish_vault, referenced_plaintexts, resolve_vault,
+    collect_vault_refs, missing_refs, publish_vault, referenced_plaintexts, resolve_vault,
 };
 pub use secrets::{
     SecretBox, SecretError, V1SecretBox, V2SecretBox, VAULT_KEY_ENV, hmac_sha256_hex,

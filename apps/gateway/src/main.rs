@@ -13,14 +13,22 @@ use anyhow::Context;
 use roostbot_core::Settings;
 use roostbot_grant::GrantSigner;
 use roostbot_store::{
-    BotStore, McpStore, MemoryBotStore, MemoryMcpStore, MemoryWorkspaceStore, PgBotStore,
-    PgMcpStore, PgWorkspaceStore, WorkspaceStore,
+    BotStore, McpStore, MemoryBotStore, MemoryMcpStore, MemoryUserMcpStore, MemoryWorkspaceStore,
+    PgBotStore, PgMcpStore, PgUserMcpStore, PgWorkspaceStore, UserMcpStore, WorkspaceStore,
 };
 use roostbot_telemetry::TelemetryConfig;
 use roostbot_vault::V2SecretBox;
 use tokio::net::TcpListener;
 
 use roostbot_gateway::state::{GatewayConfig, GatewayState};
+
+/// 启动时构造的四类存储；用具名别名避免 tuple 触发 `type_complexity`。
+type GatewayStores = (
+    Arc<dyn McpStore>,
+    Arc<dyn UserMcpStore>,
+    Arc<dyn BotStore>,
+    Arc<dyn WorkspaceStore>,
+);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -59,18 +67,16 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let (mcp, bots, workspaces): (
-        Arc<dyn McpStore>,
-        Arc<dyn BotStore>,
-        Arc<dyn WorkspaceStore>,
-    ) = match db.clone() {
+    let (mcp, mcp_user, bots, workspaces): GatewayStores = match db.clone() {
         Some(pool) => (
             Arc::new(PgMcpStore::new(pool.clone())),
+            Arc::new(PgUserMcpStore::new(pool.clone())),
             Arc::new(PgBotStore::new(pool.clone())),
             Arc::new(PgWorkspaceStore::new(pool)),
         ),
         None => (
             Arc::new(MemoryMcpStore::new()),
+            Arc::new(MemoryUserMcpStore::new()),
             Arc::new(MemoryBotStore::new()),
             Arc::new(MemoryWorkspaceStore::new()),
         ),
@@ -78,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = GatewayState {
         mcp,
+        mcp_user,
         bots,
         workspaces,
         secrets: Arc::new(secrets),

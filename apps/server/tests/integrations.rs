@@ -18,8 +18,10 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::State;
+use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use axum::routing::post;
 use axum::{Json, Router};
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::BodyExt;
@@ -143,6 +145,7 @@ fn provider(base_url: Option<&str>, secret: Option<&str>) -> ProviderSettings {
         base_url: base_url.map(str::to_owned),
         client_id: Some("test-client".to_owned()),
         secret: secret.map(str::to_owned),
+        mcp_url: None,
     }
 }
 
@@ -644,6 +647,338 @@ async fn connected_apps_user_key_round_trip() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cleared["configured"], false);
     assert_eq!(upstream.hits().len(), 1);
+}
+
+// ------------------------------------------------------------ 5b. Composio → 沙箱 HTTP MCP（#286）
+
+#[derive(Clone)]
+struct McpStub {
+    tools: Vec<Value>,
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+/// 本地假 MCP server：只实现 `initialize` / `tools/list`，并记录收到的鉴权 header。
+async fn spawn_mcp_stub(tools: Vec<Value>) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/mcp", post(handle_mcp_stub))
+        .with_state(McpStub {
+            tools,
+            seen: Arc::clone(&seen),
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定假 MCP 端口");
+    let addr = listener.local_addr().expect("读取假 MCP 地址");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("假 MCP 启动");
+    });
+    (format!("http://{addr}/mcp"), seen)
+}
+
+async fn handle_mcp_stub(
+    AxumState(stub): AxumState<McpStub>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    {
+        let mut seen = stub.seen.lock().expect("MCP header 锁未被毒化");
+        for name in ["x-api-key", "authorization"] {
+            if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
+                seen.push((name.to_owned(), value.to_owned()));
+            }
+        }
+    }
+    let Some(Json(body)) = body else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    match method {
+        "initialize" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "serverInfo": {"name": "composio-stub", "version": "1.0.0"},
+                "capabilities": {}
+            }
+        }))
+        .into_response(),
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {"tools": stub.tools}
+        }))
+        .into_response(),
+        _ => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": "unknown method"}
+        }))
+        .into_response(),
+    }
+}
+
+fn state_and_app(settings: Settings, store: Arc<MemoryIntegrationStore>) -> (AppState, Router) {
+    let state = AppState::builder(settings, None)
+        .with_integration_store(store)
+        .build();
+    (state.clone(), roostbot_api::router(state))
+}
+
+fn connector_tool() -> Value {
+    json!({
+        "name": "GITHUB_CREATE_AN_ISSUE",
+        "description": "Create a GitHub issue",
+        "inputSchema": {"type": "object", "properties": {}},
+    })
+}
+
+#[tokio::test]
+async fn connected_app_registers_sandbox_http_mcp_and_removes_it_on_disconnect() {
+    let (mcp_url, seen) = spawn_mcp_stub(vec![connector_tool()]).await;
+    let upstream = spawn_upstream(vec![
+        ok(json!({
+            "url": "https://provider.test/oauth/github",
+            "account_id": "acct-1",
+            "mcp_url": mcp_url,
+        })),
+        ok(json!({ "ok": true })),
+    ])
+    .await;
+
+    let mut settings = base_settings();
+    settings.integrations.connected_apps =
+        provider(Some(&upstream.base_url), Some("composio-deployment-secret"));
+    let store = Arc::new(MemoryIntegrationStore::new());
+    let (state, app) = state_and_app(settings, store);
+
+    let (status, _, connected) = call(
+        &app,
+        Method::POST,
+        "/api/v1/connected-apps/github/connect",
+        Some(json!({ "alias": "work" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "连接失败: {connected}");
+    assert_eq!(connected["connector"]["registered"], true);
+    assert_eq!(connected["connector"]["server"], "composio");
+    assert_eq!(connected["connector"]["transport"], "http");
+    assert_eq!(connected["connector"]["placement"], "sandbox");
+    assert_eq!(connected["connector"]["secret_refs"], json!(["x-api-key"]));
+    assert_eq!(connected["connector"]["tool_count"], 1);
+    assert!(
+        !connected.to_string().contains("composio-deployment-secret"),
+        "响应不能回显 project key: {connected}"
+    );
+
+    // 注册成用户级行：transport=http / placement=sandbox / new_workspaces=true。
+    let server = state
+        .stores
+        .mcp_user
+        .get_server(ALICE_ID, "composio")
+        .await
+        .expect("composio server 已注册");
+    assert_eq!(server.transport, roostbot_store::McpTransport::Http);
+    assert_eq!(server.placement, roostbot_store::McpPlacement::Sandbox);
+    assert!(server.new_workspaces);
+    assert!(server.discovery_uses_secrets);
+    assert_eq!(server.header_refs, vec!["x-api-key".to_owned()]);
+    assert_eq!(server.url.as_deref(), Some(mcp_url.as_str()));
+
+    // 值只在 vault（密文）；沙箱侧只拿到引用。
+    let vault = state
+        .stores
+        .mcp
+        .user_vault_snapshot(ALICE_ID)
+        .await
+        .expect("读 vault");
+    let ciphertext = vault
+        .ciphertexts
+        .get("x-api-key")
+        .expect("vault 里有 x-api-key 密文");
+    assert_eq!(
+        state.secrets.open(ciphertext).expect("解封"),
+        "composio-deployment-secret"
+    );
+
+    // 发现快照进了用户级工具面（沙箱 overlay 的输入）。
+    let tools = state
+        .stores
+        .mcp_snapshots
+        .snapshot(&roostbot_store::McpServerKey::user(
+            ALICE_ID,
+            "composio".to_owned(),
+        ))
+        .await
+        .expect("读快照");
+    assert_eq!(tools.tools.len(), 1);
+    assert_eq!(tools.tools[0].name, "GITHUB_CREATE_AN_ISSUE");
+
+    let (status, _, tools_view) = call(
+        &app,
+        Method::GET,
+        "/api/v1/mcp/servers/composio/tools",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "用户级工具端点失败: {tools_view}");
+    assert_eq!(tools_view["tools"][0]["name"], "GITHUB_CREATE_AN_ISSUE");
+
+    // 用户级 discover（#286 补的路由）：OAuth 完成后可重拉工具清单。
+    let (status, _, discovered) = call(
+        &app,
+        Method::POST,
+        "/api/v1/mcp/servers/composio/discover",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "用户级发现失败: {discovered}");
+    assert_eq!(discovered["server"]["status"], "connected");
+    assert_eq!(
+        discovered["server"]["tools"][0]["name"],
+        "GITHUB_CREATE_AN_ISSUE"
+    );
+
+    let seen = seen.lock().expect("MCP header 锁未被毒化").clone();
+    assert!(
+        seen.iter()
+            .any(|(name, value)| name == "x-api-key" && value == "composio-deployment-secret"),
+        "发现握手必须带 vault 里的 x-api-key: {seen:?}"
+    );
+
+    // 断连最后一个账号 → server 行与 secret 都消失，工具面立即为空。
+    let (status, _, removed) = call(
+        &app,
+        Method::DELETE,
+        "/api/v1/connected-apps/accounts/acct-1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "断连失败: {removed}");
+    assert_eq!(removed["connector"]["registered"], false);
+    assert!(
+        state
+            .stores
+            .mcp_user
+            .get_server(ALICE_ID, "composio")
+            .await
+            .is_err(),
+        "断连后 composio server 必须删除"
+    );
+    assert!(
+        !state
+            .stores
+            .mcp
+            .user_vault_snapshot(ALICE_ID)
+            .await
+            .expect("读 vault")
+            .ciphertexts
+            .contains_key("x-api-key"),
+        "断连后 connector 的 vault secret 必须删除"
+    );
+    let (status, _, _) = call(
+        &app,
+        Method::GET,
+        "/api/v1/mcp/servers/composio/tools",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(upstream.hits().len(), 2);
+}
+
+#[tokio::test]
+async fn managed_connector_keeps_composio_key_out_of_the_sandbox_vault() {
+    let (mcp_url, seen) = spawn_mcp_stub(vec![connector_tool()]).await;
+    let upstream = spawn_upstream(vec![
+        ok(json!({
+            "url": "https://provider.test/oauth/github",
+            "account_id": "acct-1",
+            "managed_mcp_url": mcp_url,
+            "connector_token": "managed-proxy-token",
+        })),
+        ok(json!({ "ok": true })),
+    ])
+    .await;
+
+    let mut settings = base_settings();
+    settings.integrations.connected_apps =
+        provider(Some(&upstream.base_url), Some("composio-deployment-secret"));
+    let store = Arc::new(MemoryIntegrationStore::new());
+    let (state, app) = state_and_app(settings, store);
+
+    let (status, _, connected) = call(
+        &app,
+        Method::POST,
+        "/api/v1/connected-apps/github/connect",
+        Some(json!({ "alias": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "连接失败: {connected}");
+    assert_eq!(connected["connector"]["mode"], "managed");
+    assert_eq!(
+        connected["connector"]["secret_refs"],
+        json!(["Authorization"])
+    );
+    assert!(!connected.to_string().contains("managed-proxy-token"));
+    assert!(!connected.to_string().contains("composio-deployment-secret"));
+
+    let server = state
+        .stores
+        .mcp_user
+        .get_server(ALICE_ID, "composio")
+        .await
+        .expect("composio server 已注册");
+    assert_eq!(server.header_refs, vec!["Authorization".to_owned()]);
+
+    let vault = state
+        .stores
+        .mcp
+        .user_vault_snapshot(ALICE_ID)
+        .await
+        .expect("读 vault");
+    assert!(
+        !vault.ciphertexts.contains_key("x-api-key"),
+        "托管模式不把 Composio key 写进沙箱 vault"
+    );
+    let authorization = vault
+        .ciphertexts
+        .get("Authorization")
+        .expect("vault 里有 proxy token");
+    assert_eq!(
+        state.secrets.open(authorization).expect("解封"),
+        "Bearer managed-proxy-token"
+    );
+    let all_plaintext: Vec<String> = vault
+        .ciphertexts
+        .values()
+        .map(|ciphertext| state.secrets.open(ciphertext).expect("解封"))
+        .collect();
+    assert!(
+        !all_plaintext
+            .iter()
+            .any(|value| value == "composio-deployment-secret"),
+        "Composio project key 不在沙箱 vault 里: {all_plaintext:?}"
+    );
+
+    let seen = seen.lock().expect("MCP header 锁未被毒化").clone();
+    assert!(
+        seen.iter()
+            .any(|(name, value)| name == "authorization" && value == "Bearer managed-proxy-token"),
+        "托管模式只把 proxy token 发给 MCP: {seen:?}"
+    );
+
+    let (status, _, removed) = call(
+        &app,
+        Method::DELETE,
+        "/api/v1/connected-apps/accounts/acct-1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "断连失败: {removed}");
 }
 
 // ------------------------------------------------------------ 6. 429 / 缓存
