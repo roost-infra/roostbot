@@ -456,15 +456,28 @@ impl RunState<'_> {
                 limit: self.limits.max_dispatches,
             });
         }
-        let request = AgentRequest {
+        // JSON 输出必须写成硬约束：只靠调用方 prompt 里的"输出 JSON"在
+        // 子代理没有数据/工具时会退化成解释性文字（#327）。
+        let schema_note = schema.as_ref().map_or_else(String::new, |schema| {
+            format!("\n输出必须匹配这个 JSON Schema：{schema}")
+        });
+        let prompt = if output == OutputFormat::Json {
+            format!(
+                "{prompt}\n\n只返回一个合法 JSON 对象或数组；不要 markdown 代码围栏，不要解释，不要前后缀。{schema_note}"
+            )
+        } else {
+            prompt
+        };
+        let make_request = |prompt: String| AgentRequest {
             step_id: step_id.clone(),
             prompt,
-            subagent,
+            subagent: subagent.clone(),
             output,
             schema: schema.clone(),
             timeout: Duration::from_secs(self.limits.step_timeout_s.max(1)),
             cancel: self.cancel.clone(),
         };
+        let request = make_request(prompt.clone());
         // `required` 步骤的任何失败都要把 run 一起带下去；非必需步骤沿用
         // `fail_fast` / continue 语义。两条收口路径共用同一个构造器。
         let fail = |message: String| {
@@ -492,14 +505,43 @@ impl RunState<'_> {
             Ok(Err(HostError::Failed(message))) => return Err(fail(message)),
             Err(_) => return Err(fail("步骤超时".to_owned())),
         };
-        let value = interpret_output(value, output).map_err(&fail)?;
+        let normalize = |value: Value| -> Result<Value, String> {
+            let value = interpret_output(value, output)?;
+            if let Some(schema) = &schema {
+                validate_output(schema, &value)?;
+            }
+            Ok(value)
+        };
+        let value = match normalize(value) {
+            Ok(value) => value,
+            Err(first) if output == OutputFormat::Json => {
+                // 解析/schema 失败重试一次；把错误原文回给子代理，避免它继续猜格式。
+                let retry_prompt = format!(
+                    "{prompt}\n\n上一次输出不符合要求：{first}。请按上面的 JSON Schema 只返回合法 JSON。"
+                );
+                let retry = tokio::time::timeout(
+                    Duration::from_secs(self.limits.step_timeout_s.max(1)),
+                    self.host.run_agent(make_request(retry_prompt)),
+                )
+                .await;
+                let retry_value = match retry {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(HostError::Cancelled)) => return Err(WorkflowError::Cancelled),
+                    Ok(Err(HostError::Timeout)) => {
+                        return Err(fail("子 agent 重试超时".to_owned()));
+                    }
+                    Ok(Err(HostError::Failed(message))) => return Err(fail(message)),
+                    Err(_) => return Err(fail("重试超时".to_owned())),
+                };
+                normalize(retry_value)
+                    .map_err(|second| fail(format!("{first}；重试后仍失败：{second}")))?
+            }
+            Err(err) => return Err(fail(err)),
+        };
         if value.is_null() {
             // `null` 输出在 continue 模式下会被下游当成"有结果但内容为空"；
             // 必需步骤必须显式失败（issue #309）。
             return Err(fail("步骤输出为 null".to_owned()));
-        }
-        if let Some(schema) = &schema {
-            validate_output(schema, &value).map_err(fail)?;
         }
         Ok(enforce_output_limit(value, self.limits.max_output_bytes))
     }
@@ -609,6 +651,12 @@ mod tests {
             }
             if request.prompt.contains("NULL") {
                 return Ok(Value::Null);
+            }
+            if request.prompt.contains("BADJSON") {
+                if request.prompt.contains("上一次输出不符合要求") {
+                    return Ok(json!("{\"ok\":true}"));
+                }
+                return Ok(json!("先解释一下，然后没有 JSON"));
             }
             if request.prompt.contains("JSON") {
                 return Ok(json!("{\"ok\":true}"));
@@ -829,6 +877,21 @@ mod tests {
             .expect("run 成功");
         assert_eq!(outcome.outputs["j"], json!({"ok": true}));
         assert_eq!(outcome.outputs["p"], json!({"left": "L", "right": "R"}));
+    }
+
+    #[tokio::test]
+    async fn json_parse_failure_retries_once_with_corrective_prompt() {
+        let host = FakeHost::default();
+        let def = definition(json!({
+            "steps": [{"id": "j", "type": "agent", "prompt": "BADJSON", "output": "json"}]
+        }));
+        let outcome = execute(&def, &json!({}), &host, &NoopObserver, &CancelToken::new())
+            .await
+            .expect("重试后应成功");
+        assert_eq!(outcome.outputs["j"], json!({"ok": true}));
+        assert_eq!(host.calls.load(Ordering::SeqCst), 2);
+        let prompts = host.prompts.lock().expect("锁未毒化");
+        assert!(prompts[1].contains("上一次输出不符合要求"));
     }
 
     #[tokio::test]
