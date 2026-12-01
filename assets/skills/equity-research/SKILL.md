@@ -19,18 +19,20 @@ valuation), `dcf-model` (intrinsic value), `earnings-analysis` (results), `trade
 
 **Tools that exist.** `portfolio`, `workspace_history`, `knowledge_search`,
 `read_file`, `list_dir`, `grep`, `news`, `web_search`, `get_quote`,
-`get_daily_prices`, `get_market_overview`, `execute_code` (when the execution
-capability is on), `publish_artifact`, `load_skill`.
+`get_daily_prices`, `get_market_overview`, `get_company_overview`, `get_earnings`,
+`get_sec_filing` (US filers), `execute_code` (when the execution capability is on),
+`publish_artifact`, `load_skill`.
 
-**Capabilities that do not exist here.** There is no fundamentals / consensus /
-estimates / filings / options MCP server: no `get_company_overview`, no
-`screen_stocks`, no `get_sec_filing`, no `get_options_chain`, no
-`get_earnings_calendar`, and no page-fetch tool (web search returns snippets and
-links, not full pages). Do not call those names, do not rename an available tool
-into them, and do not imply data you were not given. When a valuation needs an
-input this deployment cannot source, say which input is missing, give the range the
-available evidence supports, and stop there — a bounded view is a result, a
-plausible-looking number standing in for a filing is not.
+**Capabilities that do not exist here.** There is no long-tail fundamentals /
+estimates / ownership / options MCP server: no `screen_stocks`, no
+`get_options_chain`, no `get_earnings_calendar`, and no page-fetch tool (web search
+returns snippets and links, not full pages). `get_sec_filing` covers 10-K / 10-Q /
+8-K for US SEC filers; non-US issuers need user-supplied documents or a market MCP.
+Do not call names this deployment lacks, do not rename an available tool into them,
+and do not imply data you were not given. When a valuation needs an input this
+deployment cannot source, say which input is missing, give the range the available
+evidence supports, and stop there — a bounded view is a result, a plausible-looking
+number standing in for a filing is not.
 
 ## Workflow
 

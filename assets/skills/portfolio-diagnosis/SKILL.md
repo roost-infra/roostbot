@@ -7,12 +7,14 @@ description: "Health check of the user's own portfolio against their investing p
 
 ## Availability in this deployment
 
-**Data tools that do not exist here.** There is no `get_company_overview`, no
-`screen_stocks`, no fundamentals / estimates / ownership / options MCP server, no
-`get_sec_filing`, no earnings or economic calendar, no news feed, and no `WebSearch`
-or `WebFetch`. Steps below that name them say what the analysis needs, not something
-you can call: do not call them, do not rename them into something that does exist,
-and do not imply data you did not receive.
+**Native finance tools that do exist here.** `get_quote`, `get_daily_prices`,
+`get_market_overview`, `get_company_overview`, `get_earnings` and (for US filers)
+`get_sec_filing` are available. There is still no `screen_stocks`, no fundamentals /
+estimates / ownership / options MCP server, no earnings or economic calendar, and no
+`WebSearch` / `WebFetch` unless the deployment configured a search provider; `news`
+is available when a news upstream is configured. Steps below that need a source this
+deployment lacks say so in one line — do not invent a number or imply data you did
+not receive.
 **Where the inputs come from instead.** A file in the workspace (`read_file` /
 `list_dir`), a document the user attaches or pastes, or `execute_code` over data the
 user supplied. Inside `execute_code` the tools of this turn are importable, for

@@ -7,14 +7,13 @@ description: "Dated events ranked by what they can change: earnings, regulatory 
 
 ## Availability in this deployment
 
-**Data tools that do not exist here.** There is no `get_company_overview`, no
-`screen_stocks`, no fundamentals / estimates / ownership / options MCP server, no
-`get_sec_filing`, no earnings or economic calendar, no news feed, and no `WebSearch`
-or `WebFetch`. Steps below that name them say what the analysis needs, not something
-you can call: do not call them, do not rename them into something that does exist,
-and do not imply data you did not receive.
-**Market data that does exist.** `get_quote`, `get_daily_prices` and
-`get_market_overview` are the only market-data tools here. `get_daily_prices`
+**Native finance tools that do exist here.** `get_quote`, `get_daily_prices`,
+`get_market_overview`, `get_company_overview`, `get_earnings` and (for US filers)
+`get_sec_filing` are available. There is still no `screen_stocks`, no fundamentals /
+estimates / ownership / options MCP server, and no earnings or economic calendar;
+`news` and `web_search` are available only when the deployment configured those
+providers. Steps below that need a source this deployment lacks say so in one line —
+do not invent a date or imply data you did not receive. `get_daily_prices`
 summarises windows longer than a few weeks, so page the window or read the artifact.
 **Where the inputs come from instead.** A file in the workspace (`read_file` /
 `list_dir`), a document the user attaches or pastes, or `execute_code` over data the

@@ -7,11 +7,13 @@ description: "SEC filing review for US-listed companies: 10-K, 10-Q, 8-K and pro
 
 ## Availability in this deployment
 
-**No filing tools.** This deployment has no `get_sec_filing` or EDGAR access, no XBRL
-tool and no browser. Work from filing text the user supplies — attach, paste, or a file
-in the workspace — read it with `read_file`, pull tables with `execute_code`, and cite
-document and page. With no filing in hand, say so in one line instead of summarising
-from memory. `get_daily_prices` is available for the reaction since the filing.
+**Native SEC tool.** `get_sec_filing(symbol, filing_type)` returns the latest 10-K /
+10-Q / 8-K for a US SEC filer: Item sections, XBRL financial facts, the SEC EDGAR
+original URL, and a best-effort link to the latest 8-K Item 2.02 earnings release.
+Non-US issuers are rejected explicitly — use documents the user supplies for those.
+There is no general XBRL query tool and no browser; for narrative the user supplies,
+read it with `read_file`, pull tables with `execute_code`, and cite document and page.
+`get_daily_prices` is available for the reaction since the filing.
 
 **Files this deployment does not ship.** This asset is the `SKILL.md` only. Where the
 text below points at a `references/`, `scripts/`, `assets/` or `TROUBLESHOOTING.md`
@@ -28,8 +30,9 @@ Evidence rules: the `research-conventions` skill.
 
 ## What data the review needs
 
-There is no `secedgar` connector in this deployment (see Availability). The upstream
-tool set is the checklist of documents the review needs from the user:
+The `secedgar_*` MCP connector is not part of this deployment. The **native**
+`get_sec_filing` covers the first four rows below for US SEC filers; the table stays
+as the checklist of what the review needs when the native tool cannot supply it:
 
 | Upstream tool | What to ask the user for |
 |---|---|
