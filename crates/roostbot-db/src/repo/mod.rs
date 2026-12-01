@@ -14,6 +14,7 @@ pub mod insights;
 pub mod integrations;
 pub mod items;
 pub mod jobs;
+pub mod knowledge;
 pub mod market;
 pub mod orders;
 pub mod plugins;

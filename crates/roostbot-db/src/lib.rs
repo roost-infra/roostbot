@@ -37,6 +37,7 @@ pub use repo::insights::{ClaimOutcome, InsightCompletion, InsightRepo, InsightRo
 pub use repo::integrations::{IntegrationAccountRow, IntegrationRepo, NewIntegrationAccountRow};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
+pub use repo::knowledge::{KnowledgeLinkRow, KnowledgeNoteRow, KnowledgeRepo, NewKnowledgeNoteRow};
 pub use repo::market::{LimitPoolDbRow, MarketCacheRow, MarketRepo, SentimentDbRow};
 pub use repo::orders::{NewOrderAttemptRow, OrderAttemptRow, OrderListFilter, OrderRepo};
 pub use repo::plugins::{
