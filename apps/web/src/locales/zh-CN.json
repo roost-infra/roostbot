@@ -8133,8 +8133,70 @@
     "loading": "正在读取 vault…",
     "failed": "读不到知识库",
     "retry": "重试",
-    "welcome": "从左边挑一篇笔记开始读。",
+    "welcome": "从左边挑一篇笔记开始读，也可以直接在这里编辑。",
     "welcomeHint": "⌘K 可以按关键词搜索整个 vault。",
+    "newNote": {
+      "action": "新建笔记",
+      "prompt": "新笔记的路径（以 .md 结尾）"
+    },
+    "editor": {
+      "edit": "编辑",
+      "tabEdit": "编辑",
+      "tabPreview": "预览",
+      "save": "保存",
+      "saving": "保存中…",
+      "cancel": "取消",
+      "saved": "已保存",
+      "label": "笔记 markdown",
+      "checks": "frontmatter 检查",
+      "saveFailed": "保存笔记失败",
+      "issues": {
+        "missing": "没有 frontmatter，按 type 建立的索引不会收录这篇笔记。",
+        "unclosed": "frontmatter 块没有用 --- 闭合。",
+        "typeMissing": "缺少 type；应为 entity、sector、concept、regime、causal_chain、daily 或 note。",
+        "typeUnknown": "未知的 type「{{value}}」。",
+        "entityMissingSymbols": "symbols 为空；个股笔记应至少写一个股票代码。",
+        "sectorMissingSectors": "sectors 为空；板块笔记应至少写一个板块。",
+        "listExpected": "{{field}} 应为列表，例如 [a, b]。",
+        "badConfidence": "confidence 应为 high、medium 或 low（当前为「{{value}}」）。",
+        "badDate": "{{field}} 应写成 2026-11-28 这样的日期。"
+      }
+    },
+    "rename": {
+      "action": "重命名",
+      "prompt": "这篇笔记的新路径",
+      "failed": "重命名失败"
+    },
+    "delete": {
+      "action": "删除",
+      "confirm": "删除 {{path}}？此操作不可撤销。",
+      "failed": "删除失败"
+    },
+    "context": {
+      "title": "关联",
+      "backlinks": "反链",
+      "outlinks": "出链",
+      "tags": "标签",
+      "empty": "暂无",
+      "loading": "正在读取关联…",
+      "failed": "读不到关联"
+    },
+    "graph": {
+      "title": "关系图",
+      "symbol": "个股",
+      "sector": "板块",
+      "sectorPlaceholder": "白酒",
+      "depth": "深度",
+      "apply": "应用",
+      "loading": "正在生成关系图…",
+      "failed": "关系图生成失败",
+      "empty": "还没有关联",
+      "emptyHint": "笔记链接到个股或板块后，就会出现在这里。",
+      "legendNote": "笔记",
+      "legendSymbol": "个股",
+      "legendSector": "板块",
+      "counts": "{{nodes}} 个节点 · {{edges}} 条边"
+    },
     "empty": {
       "hint": "vault 还是空的。让 agent 写第一篇：在对话里说「把这件事记到知识库」。"
     },

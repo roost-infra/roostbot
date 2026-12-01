@@ -8220,8 +8220,70 @@
     "loading": "Reading the vault…",
     "failed": "Could not read the knowledge base",
     "retry": "Retry",
-    "welcome": "Pick a note on the left to start reading.",
+    "welcome": "Pick a note on the left to start reading, or edit one in place.",
     "welcomeHint": "Press ⌘K to search the whole vault.",
+    "newNote": {
+      "action": "New note",
+      "prompt": "Path for the new note, ending in .md"
+    },
+    "editor": {
+      "edit": "Edit",
+      "tabEdit": "Edit",
+      "tabPreview": "Preview",
+      "save": "Save",
+      "saving": "Saving…",
+      "cancel": "Cancel",
+      "saved": "Saved",
+      "label": "Note markdown",
+      "checks": "Frontmatter checks",
+      "saveFailed": "Could not save the note",
+      "issues": {
+        "missing": "No frontmatter block; the note will not be indexed by type.",
+        "unclosed": "The frontmatter block is never closed with ---.",
+        "typeMissing": "No type; expected entity, sector, concept, regime, causal_chain, daily or note.",
+        "typeUnknown": "Unknown type \"{{value}}\".",
+        "entityMissingSymbols": "\"symbols\" is empty; an entity note should name at least one stock.",
+        "sectorMissingSectors": "\"sectors\" is empty; a sector note should name at least one sector.",
+        "listExpected": "\"{{field}}\" should be a list such as [a, b].",
+        "badConfidence": "confidence should be high, medium or low (got \"{{value}}\").",
+        "badDate": "{{field}} should look like 2026-11-28."
+      }
+    },
+    "rename": {
+      "action": "Rename",
+      "prompt": "New path for this note",
+      "failed": "Could not rename the note"
+    },
+    "delete": {
+      "action": "Delete",
+      "confirm": "Delete {{path}}? This cannot be undone.",
+      "failed": "Could not delete the note"
+    },
+    "context": {
+      "title": "Links",
+      "backlinks": "Backlinks",
+      "outlinks": "Outlinks",
+      "tags": "Tags",
+      "empty": "None yet",
+      "loading": "Reading links…",
+      "failed": "Could not read links"
+    },
+    "graph": {
+      "title": "Graph",
+      "symbol": "Symbol",
+      "sector": "Sector",
+      "sectorPlaceholder": "Liquor",
+      "depth": "Depth",
+      "apply": "Apply",
+      "loading": "Building the graph…",
+      "failed": "Could not build the graph",
+      "empty": "No connections yet",
+      "emptyHint": "Notes appear here as they link to symbols and sectors.",
+      "legendNote": "Note",
+      "legendSymbol": "Symbol",
+      "legendSector": "Sector",
+      "counts": "{{nodes}} nodes · {{edges}} edges"
+    },
     "empty": {
       "hint": "The vault is empty. Ask the agent to write the first note — say \"save this to the knowledge base\" in a chat."
     },

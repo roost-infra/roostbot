@@ -1,5 +1,5 @@
 /**
- * The knowledge vault's read-only endpoints, as this page group uses them.
+ * The knowledge vault's endpoints, as this page group uses them.
  *
  * Everything here is the *home* workspace's `knowledge/` directory: the
  * `/api/v1/knowledge/*` contract has no `workspace_id` because it means "my
@@ -7,8 +7,10 @@
  * bytes and fetching an attachment therefore needs Home's id, which the caller
  * takes from `useHomeWorkspaceId()`.
  *
- * P0 is read-only by design (docs/adr/0020): writing stays in the conversation,
- * where the agent titles and links the note as it writes it.
+ * P0 was read-only (docs/adr/0020). P1 adds the write side — save, rename,
+ * delete — plus the derived views (`backlinks`, `graph`). The file is still the
+ * only truth: the index is rebuilt on the server after each write, so the page
+ * refreshes its reads rather than trusting the write's answer.
  */
 import { api } from '@/api/client';
 
@@ -100,6 +102,186 @@ export async function searchVault(q: string, limit = 30, signal?: AbortSignal): 
     signal,
   });
   return data;
+}
+
+/**
+ * Create or overwrite one note.
+ *
+ * The body is the note's whole markdown, frontmatter block and all — the same
+ * `text` the read returns, so an edit is round-trip lossless. `content` is sent
+ * alongside it because the workspace file-write contract already calls the
+ * bytes `content`; the server reads whichever name its knowledge handler uses
+ * and ignores the other.
+ */
+export async function writeVaultNote(path: string, text: string): Promise<VaultNoteDetail> {
+  const { data } = await api.put<VaultNoteDetail>(`/api/v1/knowledge/notes/${vaultPathParam(path)}`, {
+    text,
+    content: text,
+  });
+  return data;
+}
+
+/** Delete one note. A 204 is the normal answer; the caller refetches the tree. */
+export async function deleteVaultNote(path: string): Promise<void> {
+  await api.delete(`/api/v1/knowledge/notes/${vaultPathParam(path)}`);
+}
+
+/**
+ * Rename/move a note; the server rewrites every `[[…]]` that pointed at it.
+ *
+ * `new_path` is vault-relative and keeps the `.md` extension. As with the write
+ * body, `to` is sent too so either spelling of the contract is accepted.
+ */
+export async function renameVaultNote(path: string, newPath: string): Promise<VaultNoteDetail> {
+  const { data } = await api.post<VaultNoteDetail>(
+    `/api/v1/knowledge/notes/${vaultPathParam(path)}/rename`,
+    { new_path: newPath, to: newPath },
+  );
+  return data;
+}
+
+/** One endpoint of a backlink/outlink row. */
+export interface VaultLinkRef {
+  path: string;
+  title?: string;
+  type?: string | null;
+  /** `wikilink` | `symbol` | `sector` — why the edge exists. */
+  kind?: string;
+}
+
+export interface VaultBacklinks {
+  path: string;
+  /** Notes whose wiki links point at this note. */
+  backlinks: VaultLinkRef[];
+  /** Notes this note's wiki links point at. */
+  outlinks: VaultLinkRef[];
+  /** Tags read from the note's own frontmatter, de-duplicated. */
+  tags: string[];
+}
+
+function linkRefs(value: unknown): VaultLinkRef[] {
+  if (!Array.isArray(value)) return [];
+  const out: VaultLinkRef[] = [];
+  for (const item of value) {
+    if (typeof item === 'string' && item) {
+      out.push({ path: item });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const path = typeof row.path === 'string' ? row.path : typeof row.to === 'string' ? row.to : '';
+    if (!path) continue;
+    out.push({
+      path,
+      title: typeof row.title === 'string' ? row.title : undefined,
+      type: typeof row.type === 'string' ? row.type : null,
+      kind: typeof row.kind === 'string' ? row.kind : undefined,
+    });
+  }
+  return out;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item !== '') : [];
+}
+
+/**
+ * `GET /knowledge/backlinks?path=` — the note graph around one file.
+ *
+ * The answer names both directions and the note's tags, so the context panel
+ * needs one request. The server's keys are read leniently (`incoming`/`links`
+ * are older spellings a P1 index may still use).
+ */
+export async function readVaultBacklinks(path: string): Promise<VaultBacklinks> {
+  const { data } = await api.get<Record<string, unknown>>('/api/v1/knowledge/backlinks', {
+    params: { path },
+  });
+  const nested = data.links && typeof data.links === 'object' ? (data.links as Record<string, unknown>) : {};
+  return {
+    path: typeof data.path === 'string' ? data.path : path,
+    backlinks: linkRefs(data.backlinks ?? nested.backlinks ?? data.incoming),
+    outlinks: linkRefs(data.outlinks ?? nested.outlinks ?? data.outgoing),
+    tags: stringList(data.tags),
+  };
+}
+
+/** A node in the note↔symbol↔sector graph. */
+export interface VaultGraphNode {
+  id: string;
+  label: string;
+  /** `note` | `symbol` | `sector`; older answers may only carry `type`. */
+  kind?: string;
+  type?: string | null;
+  /** Vault-relative path, for a note node the graph can open. */
+  path?: string;
+}
+
+export interface VaultGraphEdge {
+  source: string;
+  target: string;
+  /** `wikilink` | `symbol` | `sector`. */
+  kind?: string;
+}
+
+export interface VaultGraph {
+  root?: string;
+  nodes: VaultGraphNode[];
+  edges: VaultGraphEdge[];
+}
+
+export interface VaultGraphQuery {
+  symbol?: string;
+  sector?: string;
+  depth?: number;
+}
+
+function graphNodes(value: unknown): VaultGraphNode[] {
+  if (!Array.isArray(value)) return [];
+  const out: VaultGraphNode[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const id = typeof row.id === 'string' ? row.id : typeof row.path === 'string' ? `note:${row.path}` : '';
+    if (!id) continue;
+    out.push({
+      id,
+      label: typeof row.label === 'string' ? row.label : typeof row.title === 'string' ? row.title : id.split(':').pop() || id,
+      kind: typeof row.kind === 'string' ? row.kind : undefined,
+      type: typeof row.type === 'string' ? row.type : null,
+      path: typeof row.path === 'string' ? row.path : undefined,
+    });
+  }
+  return out;
+}
+
+function graphEdges(value: unknown): VaultGraphEdge[] {
+  if (!Array.isArray(value)) return [];
+  const out: VaultGraphEdge[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const source = typeof row.source === 'string' ? row.source : typeof row.from === 'string' ? row.from : '';
+    const target = typeof row.target === 'string' ? row.target : typeof row.to === 'string' ? row.to : '';
+    if (!source || !target) continue;
+    out.push({ source, target, kind: typeof row.kind === 'string' ? row.kind : undefined });
+  }
+  return out;
+}
+
+/** `GET /knowledge/graph?symbol=&sector=&depth=` — the derived link graph. */
+export async function readVaultGraph(query: VaultGraphQuery = {}): Promise<VaultGraph> {
+  const { data } = await api.get<Record<string, unknown>>('/api/v1/knowledge/graph', {
+    params: {
+      symbol: query.symbol || undefined,
+      sector: query.sector || undefined,
+      depth: query.depth,
+    },
+  });
+  return {
+    root: typeof data.root === 'string' ? data.root : undefined,
+    nodes: graphNodes(data.nodes),
+    edges: graphEdges(data.edges ?? data.links),
+  };
 }
 
 /** One note in a `/knowledge/related` answer (ADR 0020 §2). */

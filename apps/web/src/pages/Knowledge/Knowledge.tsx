@@ -1,11 +1,10 @@
 /**
- * `/knowledge`: the vault the agent writes, read as a notebook.
+ * `/knowledge`: the vault the agent writes, as a notebook with an editor.
  *
- * Left is the folder tree, right is the note, `⌘K` searches both. Read-only on
- * purpose (docs/adr/0020): notes are titled, tagged and cross-linked by the
- * agent as it writes them, and a plain textarea here would produce notes its own
- * retrieval ranks badly. Writing stays in the conversation; this page is the
- * window onto what was written.
+ * Left is the folder tree, right is the note, `⌘K` searches both, and a
+ * `?view=graph` tab draws the note↔symbol↔sector links. P0 was read-only
+ * (docs/adr/0020); P1 lets the reader edit the same files the agent writes, so
+ * the page and the sandbox never disagree about what a note says.
  *
  * The open note lives in the address bar (`?note=entities/x.md`) rather than in
  * state, so a note is a link somebody can send, Back walks the notes read, and a
@@ -14,24 +13,34 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router';
-import { useQuery } from '@tanstack/react-query';
-import { LibraryBig, RefreshCw, Search } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { LibraryBig, Network, Plus, RefreshCw, Search } from 'lucide-react';
 
 import { queryKeys } from '@/lib/queryKeys';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { EmptyState } from '@/pages/Plugins/components/EmptyState';
-import { VAULT_DEPTH, listVaultNotes } from './utils/api';
+import { VAULT_DEPTH, listVaultNotes, writeVaultNote } from './utils/api';
 import { buildVaultTree, findNote } from './utils/vaultTree';
 import VaultTree from './components/VaultTree';
 import NotePane from './components/NotePane';
 import SearchPalette from './components/SearchPalette';
+import GraphPane from './components/KnowledgeGraph';
 import './Knowledge.css';
+
+/** The skeleton a brand-new note starts from; the editor owns the rest. */
+function newNoteTemplate(path: string): string {
+  const name = (path.split('/').pop() ?? path).replace(/\.md$/i, '');
+  const today = new Date().toISOString().slice(0, 10);
+  return `---\ntitle: ${name}\ntype: note\ncreated: ${today}\nupdated: ${today}\n---\n\n`;
+}
 
 export default function Knowledge() {
   const { t } = useTranslation();
   const isMobile = useIsMobile();
+  const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedPath = searchParams.get('note');
+  const graphView = searchParams.get('view') === 'graph';
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -47,19 +56,43 @@ export default function Knowledge() {
     (path: string) => {
       const next = new URLSearchParams(searchParams);
       next.set('note', path);
+      next.delete('view');
       setSearchParams(next);
       setPaletteOpen(false);
     },
     [searchParams, setSearchParams],
   );
 
+  const toggleGraph = useCallback(() => {
+    const next = new URLSearchParams(searchParams);
+    if (graphView) next.delete('view');
+    else next.set('view', 'graph');
+    setSearchParams(next);
+  }, [graphView, searchParams, setSearchParams]);
+
   // Closing a note leaves the address that has nothing open, rather than a
   // `?note=` pointing at nothing.
   const closeNote = useCallback(() => {
     const next = new URLSearchParams(searchParams);
     next.delete('note');
+    next.delete('view');
     setSearchParams(next);
   }, [searchParams, setSearchParams]);
+
+  const createNote = useMutation({
+    mutationFn: (path: string) => writeVaultNote(path, newNoteTemplate(path)),
+    onSuccess: async (_data, path) => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.knowledge.all });
+      openNote(path);
+    },
+  });
+
+  const askNewNote = () => {
+    const path = window.prompt(t('knowledge.newNote.prompt'), 'notes/untitled.md');
+    const clean = path?.trim().replace(/^\/+/, '');
+    if (!clean) return;
+    createNote.mutate(/\.md$/i.test(clean) ? clean : `${clean}.md`);
+  };
 
   const toggleFolder = useCallback((path: string) => {
     setCollapsed((prev) => {
@@ -85,11 +118,12 @@ export default function Knowledge() {
   }, []);
 
   const isEmpty = !isPending && !isError && tree.length === 0;
-  // On a phone one pane at a time: opening a note takes the screen, and Back
-  // returns to the tree. A desktop keeps both, so a note is read beside its
-  // neighbours.
-  const showTree = !isMobile || !selectedPath;
-  const showNote = !isMobile || !!selectedPath;
+  // On a phone one pane at a time: opening a note or the graph takes the
+  // screen, and Back returns to the tree. A desktop keeps both, so a note is
+  // read beside its neighbours.
+  const showTree = !isMobile || (!selectedPath && !graphView);
+  const showNote = !graphView && (!isMobile || !!selectedPath);
+  const showGraph = graphView;
 
   return (
     <div className="knowledge-page">
@@ -113,6 +147,26 @@ export default function Knowledge() {
               <span>{t('knowledge.search.trigger')}</span>
               <kbd>⌘K</kbd>
             </button>
+            <div className="knowledge-tree-actions">
+              <button
+                type="button"
+                className={`knowledge-tree-action tap-target${graphView ? ' is-active' : ''}`}
+                onClick={toggleGraph}
+                aria-pressed={graphView}
+              >
+                <Network size={13} aria-hidden="true" />
+                {t('knowledge.graph.title')}
+              </button>
+              <button
+                type="button"
+                className="knowledge-tree-action tap-target"
+                onClick={askNewNote}
+                disabled={createNote.isPending}
+              >
+                <Plus size={13} aria-hidden="true" />
+                {t('knowledge.newNote.action')}
+              </button>
+            </div>
           </div>
 
           <div className="knowledge-tree-scroll">
@@ -143,13 +197,23 @@ export default function Knowledge() {
         </aside>
       ) : null}
 
+      {showGraph ? (
+        <div className="knowledge-note-pane">
+          <GraphPane onOpenNote={openNote} />
+        </div>
+      ) : null}
+
       {showNote ? (
         <div className="knowledge-note-pane">
           {selectedPath ? (
             <NotePane
+              key={selectedPath}
               path={selectedPath}
               node={selected}
               onBack={closeNote}
+              onOpenNote={openNote}
+              onPathChange={openNote}
+              onDeleted={closeNote}
             />
           ) : (
             <div className="knowledge-welcome">
