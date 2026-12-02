@@ -392,6 +392,14 @@ fn tool_error(err: CodingError) -> ToolError {
             ToolError::InvalidArgs(message)
         }
         CodingError::NotFound => ToolError::NotFound("GitHub 仓库 / PR 不存在".to_owned()),
+        CodingError::Conflict(message) => ToolError::Coded {
+            code: "coding_conflict".to_owned(),
+            message,
+        },
+        CodingError::NotConnected => ToolError::Coded {
+            code: "github_not_connected".to_owned(),
+            message: "这个工作区还没有连接 GitHub".to_owned(),
+        },
         CodingError::Unauthorized => ToolError::Coded {
             code: "github_unauthorized".to_owned(),
             message: "GitHub token 无效或已过期".to_owned(),
@@ -407,6 +415,12 @@ fn tool_error(err: CodingError) -> ToolError {
         CodingError::Unavailable(message) | CodingError::InvalidResponse(message) => {
             ToolError::Coded {
                 code: "github_unavailable".to_owned(),
+                message,
+            }
+        }
+        CodingError::LocalUnavailable(message) | CodingError::LocalInternal(message) => {
+            ToolError::Coded {
+                code: "coding_local_unavailable".to_owned(),
                 message,
             }
         }

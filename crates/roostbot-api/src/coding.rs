@@ -15,7 +15,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use roostbot_agent::tool::ToolRegistry;
-use roostbot_coding::{GitHubApi, GitHubCommentTool, GitHubPullRequestTool, Viewer};
+use roostbot_coding::{
+    CodingError, GitHubApi, GitHubCommentTool, GitHubPullRequestTool, GitHubTokenProvider,
+    RepoSlug, Viewer,
+};
 use roostbot_core::WorkspaceId;
 use roostbot_store::NewIntegrationAccount;
 use serde_json::{Value, json};
@@ -60,15 +63,60 @@ fn account_ref(workspace_id: WorkspaceId) -> String {
     workspace_id.to_string()
 }
 
+/// 当前实现：工作区级 PAT（`integration_accounts` 解封）。
+///
+/// 写闭环只依赖 [`GitHubTokenProvider`]，后续 GitHub App 安装 token 只要替换这个
+/// 实现（按 repo 粒度取/刷新安装 token），clone / push 代码不用改。
+pub struct WorkspaceTokenProvider {
+    state: AppState,
+    user_id: String,
+    workspace_id: WorkspaceId,
+}
+
+impl WorkspaceTokenProvider {
+    #[must_use]
+    pub fn new(state: &AppState, user_id: &str, workspace_id: WorkspaceId) -> Self {
+        Self {
+            state: state.clone(),
+            user_id: user_id.to_owned(),
+            workspace_id,
+        }
+    }
+}
+
+impl fmt::Debug for WorkspaceTokenProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceTokenProvider")
+            .field("state", &"<app>")
+            .field("user_id", &self.user_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[async_trait::async_trait]
+impl GitHubTokenProvider for WorkspaceTokenProvider {
+    async fn token(&self, _repo: &RepoSlug) -> Result<String, CodingError> {
+        // 本地存储 / 解封失败保持为 LocalUnavailable / LocalInternal，不能折叠成
+        // 上游 502；没有连接才是 409 `github_not_connected`。
+        let connection = connection(&self.state, &self.user_id, self.workspace_id).await?;
+        connection
+            .map(|connection| connection.token().to_owned())
+            .ok_or(CodingError::NotConnected)
+    }
+}
+
 /// 读连接；没有行 / 状态不是 `connected` 时返回 `None`。
 ///
 /// 状态是 `pending` / `expired` 时**当作没连**：不拿可能失效的 token 去打上游，
-/// 前端会引导用户重新连接。
+/// 前端会引导用户重新连接。存储 / 解封失败保留为本地错误（503 / 500），不要
+/// 让写闭环把它当成 GitHub 上游故障。
 pub async fn connection(
     state: &AppState,
     user_id: &str,
     workspace_id: WorkspaceId,
-) -> Result<Option<StoredConnection>, ApiError> {
+) -> Result<Option<StoredConnection>, CodingError> {
     let row = state
         .stores
         .integrations
@@ -76,7 +124,7 @@ pub async fn connection(
         .await
         .map_err(|err| {
             tracing::error!(error = %err, "读 GitHub 连接失败");
-            ApiError::ServiceUnavailable("集成账号存储不可用".to_owned())
+            CodingError::LocalUnavailable("集成账号存储不可用".to_owned())
         })?;
     let Some(row) = row else {
         return Ok(None);
@@ -86,7 +134,7 @@ pub async fn connection(
     }
     let token = state.secrets.open(&row.ciphertext).map_err(|err| {
         tracing::error!(error = %err, "GitHub token 解封失败");
-        ApiError::Internal("GitHub token 解封失败".to_owned())
+        CodingError::LocalInternal("GitHub token 解封失败".to_owned())
     })?;
     let login = row
         .meta
