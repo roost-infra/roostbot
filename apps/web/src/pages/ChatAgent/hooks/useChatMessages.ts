@@ -16,7 +16,7 @@ import { holdReload } from '@/lib/reloadHolds';
 import { useHomeTimezone } from '@/hooks/useHomeTimezone';
 import { useStableHandler } from '@/hooks/useStableHandler';
 import { useUser } from '@/hooks/useUser';
-import { sendChatMessageStream, sendRetryStream, getWorkflowStatus, sendHitlResponse, sendApprovalAnswer, fetchThreadTurns, cancelWorkflow } from '../utils/api';
+import { sendChatMessageStream, sendRetryStream, getWorkflowStatus, sendHitlResponse, sendApprovalAnswer, fetchThreadTurns, cancelWorkflow, watchThread } from '../utils/api';
 import { useLocalRunPublisher } from '@/lib/threadLifecycle/useLocalRunPublisher';
 import { peekThreadMux } from '../session/stream/threadStreamMux';
 import type { NextSummary, WorkflowStatusResponse } from '../utils/api';
@@ -1151,6 +1151,37 @@ export function useChatMessages(
 
   const attemptReconnectAfterDisconnect = (assistantMessageId: string, options?: RetryOptions) =>
     attemptReconnectImpl(runtime, recoveryDeps, assistantMessageId, options);
+
+  /**
+   * A send the inbox took (`steered` / `queued`) has no run of its own, so the
+   * POST carries no Content-Location. Follow `/watch` until the run that
+   * consumes it starts, then attach to that run. Without this the caller
+   * finalized an empty bubble and the server's eventual answer was invisible.
+   */
+  const followQueuedSend = (threadId: string, assistantMessageId: string, signal: AbortSignal): void => {
+    if (!threadId || threadId === '__default__') return;
+    const baseline = currentRunIdRef.current;
+    let watch: { abort: AbortController } | null = null;
+    const stop = () => watch?.abort.abort();
+    signal.addEventListener('abort', stop, { once: true });
+    watch = watchThread(
+      threadId,
+      async (payload) => {
+        const runId = payload?.run_id ?? null;
+        if (!runId || runId === baseline || wasStoppedRef.current) return;
+        try {
+          const status = await getWorkflowStatus(threadId);
+          if (!status.can_reconnect || status.run_id !== runId) return;
+          stop();
+          latchRun(runId);
+          await attemptReconnectAfterDisconnect(assistantMessageId, { rendered: false });
+        } catch {
+          // /watch already retries transient closes; a status read that fails
+          // here leaves the watch armed for the next run.
+        }
+      },
+    );
+  };
 
   /**
    * v4 request_key dedup: a 409 `duplicate_request` means an earlier copy of
@@ -2710,6 +2741,16 @@ export function useChatMessages(
       const resumed = result?.aborted && backgroundReconnectRef.current && !wasStoppedRef.current;
       if (resumed) backgroundReconnectRef.current = false;
       else if (result?.aborted || wasStoppedRef.current) return;
+
+      // The inbox took this send: it has no run of its own. If a stream is
+      // already live it will deliver the message; otherwise wait for the run
+      // that consumes it. Either way this send must not finalize an empty
+      // assistant bubble — the reconnect owns settlement.
+      if (result?.queued) {
+        wasDisconnected = true;
+        if (!isStreamingRef.current) followQueuedSend(effectiveThreadId, assistantMessageId, abortController.signal);
+        return;
+      }
 
       // A drop with no run on screen goes again rather than look for one to
       // resume. See DROPPED_BEFORE_RUN.

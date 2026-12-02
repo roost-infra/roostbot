@@ -1138,6 +1138,11 @@ pub async fn get_status(
         "thread_id": thread_id,
         "status": if running_run_id.is_some() { "running" } else { "idle" },
         "running_run_id": running_run_id,
+        // 与前端 /status 合同对齐：断线/排队后 reconnect 读这两个字段。
+        // `run_id` 是可重新订阅的 run；没有在飞 run 时明确为 null。
+        "can_reconnect": running_run_id.is_some(),
+        "run_id": running_run_id,
+        "active_tasks": [],
         "item_count": thread_stats.item_count,
         "last_activity_at": thread_stats
             .last_activity_at
