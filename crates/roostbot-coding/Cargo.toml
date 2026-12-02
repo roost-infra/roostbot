@@ -19,6 +19,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { workspace = true }
+# GitHub App JWT（RS256）。与 roostbot-identity 用同一个版本 / 后端；
+# `use_pem` 是解析部署里私钥 PEM 所需（默认 feature，identity 走 JWK 不需要）。
+# 密钥只从部署配置读，不进日志。
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+# installation token 的 `expires_at`（RFC3339）解析与缓存过期判断。
+chrono = { workspace = true }
 
 [dev-dependencies]
 roostbot-core = { workspace = true }

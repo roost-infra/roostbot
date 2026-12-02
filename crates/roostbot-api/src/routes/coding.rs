@@ -4,6 +4,8 @@
 //! 形状：
 //!
 //! - `GET|PUT|DELETE /coding/github/connection`：连接状态 / 连接 / 断开；
+//!   `PUT` 的 `token` 是 PAT fallback，`mode=app` + `installation_id` / `repo`
+//!   走 GitHub App 安装（#340）；
 //! - `GET  /coding/github/repos/{owner}/{repo}/pull-requests`：列 PR；
 //! - `GET  .../pull-requests/{number}`：PR 详情 + diff 文件 + review 评论 + CI；
 //! - `POST .../pull-requests/{number}/comments`：评论写回 GitHub；
@@ -80,7 +82,17 @@ const MAX_LIMIT: usize = 100;
 #[derive(Deserialize)]
 pub struct ConnectBody {
     /// GitHub token（fine-grained PAT / OAuth / 安装 token）。
-    pub token: String,
+    #[serde(default)]
+    pub token: Option<String>,
+    /// `pat`（默认，兼容旧请求）或 `app`。
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// App 模式：installation id。与 `repo` 至少给一个。
+    #[serde(default)]
+    pub installation_id: Option<u64>,
+    /// App 模式：`owner/repo`；给了就校验 installation 对该仓库的权限并记范围。
+    #[serde(default)]
+    pub repo: Option<String>,
 }
 
 /// 手写 `Debug`：token 是凭据，不能进日志。
@@ -88,6 +100,9 @@ impl std::fmt::Debug for ConnectBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectBody")
             .field("token", &"<redacted>")
+            .field("mode", &self.mode)
+            .field("installation_id", &self.installation_id)
+            .field("repo", &self.repo)
             .finish()
     }
 }
@@ -126,6 +141,9 @@ pub struct ConnectionView {
     pub workspace_id: WorkspaceId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+    /// `pat` / `app`；未连接时不返回。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -180,11 +198,13 @@ fn connection_view(
     workspace_id: WorkspaceId,
     connected: bool,
     login: Option<String>,
+    mode: Option<&str>,
 ) -> ConnectionView {
     ConnectionView {
         connected,
         workspace_id,
         login,
+        mode: mode.map(str::to_owned),
     }
 }
 
@@ -199,7 +219,15 @@ pub async fn get_connection(
     let login = connection
         .as_ref()
         .and_then(|connection| connection.login().map(str::to_owned));
-    Ok(Json(connection_view(ws.id, connection.is_some(), login)))
+    let mode = connection
+        .as_ref()
+        .map(|connection| connection.mode().as_str());
+    Ok(Json(connection_view(
+        ws.id,
+        connection.is_some(),
+        login,
+        mode,
+    )))
 }
 
 /// `PUT /api/v1/workspaces/{workspace_id}/coding/github/connection`
@@ -210,8 +238,50 @@ pub async fn put_connection(
     Json(body): Json<ConnectBody>,
 ) -> Result<Json<ConnectionView>, ApiError> {
     let ws = workspace_for(&state, &principal, &raw_ws).await?;
-    let viewer = coding::connect(&state, &principal.user_id, ws.id, &body.token).await?;
-    Ok(Json(connection_view(ws.id, true, Some(viewer.login))))
+    let mode = body.mode.as_deref();
+    let app_requested = mode == Some("app")
+        || (mode.is_none() && (body.installation_id.is_some() || body.repo.is_some()));
+    if app_requested {
+        let repo = body
+            .repo
+            .as_deref()
+            .map(RepoSlug::parse)
+            .transpose()
+            .map_err(ApiError::from)?;
+        let viewer = coding::connect_app(
+            &state,
+            &principal.user_id,
+            ws.id,
+            body.installation_id,
+            repo.as_ref(),
+        )
+        .await?;
+        return Ok(Json(connection_view(
+            ws.id,
+            true,
+            Some(viewer.login),
+            Some("app"),
+        )));
+    }
+    if mode.is_some_and(|mode| mode != "pat") {
+        return Err(ApiError::BadRequest("mode 只能是 pat 或 app".to_owned()));
+    }
+    let token = body
+        .token
+        .as_deref()
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "pat 模式需要 token（或改用 mode=app + installation_id/repo）".to_owned(),
+            )
+        })?;
+    let viewer = coding::connect(&state, &principal.user_id, ws.id, token).await?;
+    Ok(Json(connection_view(
+        ws.id,
+        true,
+        Some(viewer.login),
+        Some("pat"),
+    )))
 }
 
 /// `DELETE /api/v1/workspaces/{workspace_id}/coding/github/connection`
@@ -222,7 +292,7 @@ pub async fn delete_connection(
 ) -> Result<Json<ConnectionView>, ApiError> {
     let ws = workspace_for(&state, &principal, &raw_ws).await?;
     coding::disconnect(&state, &principal.user_id, ws.id).await?;
-    Ok(Json(connection_view(ws.id, false, None)))
+    Ok(Json(connection_view(ws.id, false, None, None)))
 }
 
 /// `GET .../repos/{owner}/{repo}/pull-requests`
@@ -236,7 +306,8 @@ pub async fn list_pull_requests(
     let repo = repo(&owner, &name)?;
     let pr_state = parse_state(query.state.as_deref())?;
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let connection = coding::require_connection(&state, &principal.user_id, ws.id).await?;
+    let connection =
+        coding::require_connection_for_repo(&state, &principal.user_id, ws.id, &repo).await?;
     let pull_requests = state
         .github_api
         .list_pull_requests(connection.token(), &repo, pr_state, limit)
@@ -257,7 +328,8 @@ pub async fn get_pull_request(
     let ws = workspace_for(&state, &principal, &raw_ws).await?;
     let repo = repo(&owner, &name)?;
     let number = number(&raw_number)?;
-    let connection = coding::require_connection(&state, &principal.user_id, ws.id).await?;
+    let connection =
+        coding::require_connection_for_repo(&state, &principal.user_id, ws.id, &repo).await?;
     let token = connection.token();
 
     let pull_request = state.github_api.pull_request(token, &repo, number).await?;
@@ -293,7 +365,8 @@ pub async fn create_comment(
     if body.body.trim().is_empty() {
         return Err(ApiError::BadRequest("评论不能为空".to_owned()));
     }
-    let connection = coding::require_connection(&state, &principal.user_id, ws.id).await?;
+    let connection =
+        coding::require_connection_for_repo(&state, &principal.user_id, ws.id, &repo).await?;
     let posted = state
         .github_api
         .create_comment(
@@ -358,7 +431,8 @@ pub async fn start_task(
         return Err(ApiError::BadRequest("线程不属于这个工作区".to_owned()));
     }
 
-    let connection = coding::require_connection(&state, &principal.user_id, ws.id).await?;
+    let connection =
+        coding::require_connection_for_repo(&state, &principal.user_id, ws.id, &repo).await?;
     let token = connection.token();
     let (pull_request, comments) = tokio::try_join!(
         state.github_api.pull_request(token, &repo, number),

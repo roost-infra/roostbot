@@ -404,12 +404,12 @@ fn tool_error(err: CodingError) -> ToolError {
             code: "github_rate_limited".to_owned(),
             message: format!("GitHub 上游限流，{retry_after_secs} 秒后重试"),
         },
-        CodingError::Unavailable(message) | CodingError::InvalidResponse(message) => {
-            ToolError::Coded {
-                code: "github_unavailable".to_owned(),
-                message,
-            }
-        }
+        CodingError::Unavailable(message)
+        | CodingError::InvalidResponse(message)
+        | CodingError::AppConfig(message) => ToolError::Coded {
+            code: "github_unavailable".to_owned(),
+            message,
+        },
     }
 }
 

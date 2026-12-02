@@ -11,6 +11,7 @@
 //! | `InvalidRepo` / `InvalidRequest` | 400 | （字符串 detail） |
 //! | `Unavailable` | 502 | `github_unavailable` |
 //! | `InvalidResponse` | 502 | `github_invalid_response` |
+//! | `AppConfig` | 503 | `github_app_unconfigured` |
 //!
 //! 502 而不是 500：上游坏了不是本服务的 bug，客户端可以重试。
 
@@ -43,6 +44,11 @@ impl From<CodingError> for ApiError {
                 status: StatusCode::BAD_GATEWAY,
                 message: "GitHub 回包无法解析".to_owned(),
                 detail: json!({"code": "github_invalid_response", "message": message}),
+            },
+            CodingError::AppConfig(message) => Self::Structured {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "GitHub App 未配置或配置无效".to_owned(),
+                detail: json!({"code": "github_app_unconfigured", "message": message}),
             },
         }
     }

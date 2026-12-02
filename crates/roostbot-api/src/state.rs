@@ -364,6 +364,11 @@ pub struct AppState {
     /// GitHub 连接器（issue #181）。默认按 `ROOSTBOT_GITHUB_API_BASE_URL` 构造；
     /// 契约测试注入假传输，离网断言 PR / diff / 评论路径。
     pub github_api: Arc<dyn roostbot_coding::GitHubApi>,
+    /// GitHub App 安装式授权（issue #340）。
+    ///
+    /// `None` = 部署没有配 `ROOSTBOT_GITHUB_APP_ID` / 私钥：PAT 连接仍可用，
+    /// app 安装入口返回 503 `github_app_unconfigured`。
+    pub github_app: Option<Arc<roostbot_coding::GitHubAppAuth>>,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
     ///
     /// `None` = 显式禁用（`ROOSTBOT_MARKET_DISABLED=1`）。未配置
@@ -420,6 +425,8 @@ pub struct AppStateBuilder {
     sec_fetcher: Option<Arc<dyn SecFetcher>>,
     /// GitHub 连接器；默认真实 REST，测试可注入假传输。
     github_api: Option<Arc<dyn roostbot_coding::GitHubApi>>,
+    /// GitHub App 授权；默认从环境构造，测试可注入假传输 / 固定时钟。
+    github_app: Option<Arc<roostbot_coding::GitHubAppAuth>>,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
@@ -605,6 +612,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_github_api(mut self, api: Arc<dyn roostbot_coding::GitHubApi>) -> Self {
         self.github_api = Some(api);
+        self
+    }
+
+    /// 显式注入 GitHub App 授权（契约测试离网跑安装式授权路径）。
+    #[must_use]
+    pub fn with_github_app(mut self, app: Arc<roostbot_coding::GitHubAppAuth>) -> Self {
+        self.github_app = Some(app);
         self
     }
 
@@ -1030,6 +1044,16 @@ impl AppStateBuilder {
             github_api: self
                 .github_api
                 .unwrap_or_else(|| Arc::new(roostbot_coding::HttpGitHubApi::from_env())),
+            github_app: self.github_app.or_else(|| {
+                match roostbot_coding::GitHubAppAuth::from_env() {
+                    Ok(app) => app.map(Arc::new),
+                    Err(err) => {
+                        // 配置非法只关掉 app 模式，不拦启动：PAT / 只读连接器仍可用。
+                        tracing::warn!(error = %err, "GitHub App 配置无效；app 安装入口关闭");
+                        None
+                    }
+                }
+            }),
             market_provider,
             // 推送层由入口 / 测试在 `build()` 之后注入（连 Redis 是异步的）。
             market_stream: None,
@@ -1188,6 +1212,7 @@ impl AppState {
             tiers: None,
             sec_fetcher: None,
             github_api: None,
+            github_app: None,
             memory: None,
             skills: None,
             catalog: None,

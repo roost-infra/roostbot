@@ -15,6 +15,7 @@
 //! - [`HttpGitHubApi`]：真实 REST 实现；
 //! - [`GitHubPullRequestTool`] / [`GitHubCommentTool`]：注册进 agent 的两个工具。
 
+pub mod app;
 pub mod github;
 pub mod tool;
 
@@ -23,6 +24,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use app::{
+    Clock, GitHubAppAuth, GitHubAppConfig, GitHubAppTransport, HttpGitHubAppTransport,
+    Installation, InstallationToken, SystemClock,
+};
 pub use github::HttpGitHubApi;
 pub use tool::{
     GITHUB_COMMENT_TOOL, GITHUB_PULL_REQUEST_TOOL, GitHubCommentTool, GitHubPullRequestTool,
@@ -126,6 +131,8 @@ pub enum CodingError {
     Unavailable(String),
     #[error("GitHub 回包无法解析: {0}")]
     InvalidResponse(String),
+    #[error("GitHub App 配置无效: {0}")]
+    AppConfig(String),
 }
 
 /// `GET /user` 的最小形状。

@@ -129,7 +129,7 @@ impl HttpGitHubApi {
     }
 }
 
-fn error_message(text: &str) -> String {
+pub(crate) fn error_message(text: &str) -> String {
     let parsed = serde_json::from_str::<Value>(text).ok();
     let message = parsed
         .as_ref()
@@ -144,14 +144,14 @@ fn error_message(text: &str) -> String {
     message
 }
 
-fn is_rate_limited(headers: &HeaderMap) -> bool {
+pub(crate) fn is_rate_limited(headers: &HeaderMap) -> bool {
     headers
         .get("x-ratelimit-remaining")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.trim() == "0")
 }
 
-fn retry_after_secs(headers: &HeaderMap) -> u64 {
+pub(crate) fn retry_after_secs(headers: &HeaderMap) -> u64 {
     headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
