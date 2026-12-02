@@ -64,7 +64,11 @@ impl Integrations {
 
 /// 基地址：未配置返回 `None`；配了就必须是 `http(s)://`，并去掉尾部 `/`。
 fn base_url(key: &str) -> CoreResult<Option<String>> {
-    let Some(raw) = non_empty(key) else {
+    base_url_value(key, non_empty(key))
+}
+
+fn base_url_value(key: &str, raw: Option<String>) -> CoreResult<Option<String>> {
+    let Some(raw) = raw else {
         return Ok(None);
     };
     let base = raw.trim_end_matches('/').to_owned();
@@ -74,6 +78,10 @@ fn base_url(key: &str) -> CoreResult<Option<String>> {
             reason: "必须是 http(s):// 开头的绝对地址".to_owned(),
         });
     }
+    crate::transport::validate_base_url(&base).map_err(|err| crate::error::CoreError::Config {
+        key: key.to_owned(),
+        reason: err.to_string(),
+    })?;
     Ok(Some(base))
 }
 
@@ -95,6 +103,36 @@ mod tests {
         assert_eq!(
             integrations.marketplace_file,
             PathBuf::from(DEFAULT_MARKETPLACE_FILE)
+        );
+    }
+
+    #[test]
+    fn remote_http_is_rejected_and_loopback_http_is_allowed() {
+        match base_url_value(
+            CONSOLE_BASE_URL_ENV,
+            Some("http://console.example".to_owned()),
+        ) {
+            Err(crate::error::CoreError::Config { key, reason }) => {
+                assert_eq!(key, CONSOLE_BASE_URL_ENV);
+                assert!(reason.contains("HTTPS"), "{reason}");
+            }
+            other => panic!("应拒绝非回环 HTTP: {other:?}"),
+        }
+        assert_eq!(
+            base_url_value(
+                CONSOLE_BASE_URL_ENV,
+                Some("http://127.0.0.1:8080/".to_owned())
+            )
+            .unwrap(),
+            Some("http://127.0.0.1:8080".to_owned())
+        );
+        assert_eq!(
+            base_url_value(
+                CONSOLE_BASE_URL_ENV,
+                Some("https://console.example/".to_owned())
+            )
+            .unwrap(),
+            Some("https://console.example".to_owned())
         );
     }
 

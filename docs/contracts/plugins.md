@@ -375,6 +375,8 @@ topic, clip}`、默认风格 `style-default`；`revision` 从 0 起，成功写�
 |---|---|---|
 | `GET` | `/api/v1/billing/roost` | 调用 `{ROOSTBOT_CONSOLE_BASE_URL}/api/auth/validate`（#234 Console validate） |
 
+- 传输安全：`https://`，或回环 HTTP（`localhost` / `127.0.0.1` / `::1`）；
+  非回环 `http://` 在启动期直接拒绝（公网部署不接受明文凭据）；
 - 未配置 → **503 `console_unconfigured`**（不回空账单、不回 0）；
 - 配了 → 把上游的**状态码与响应体原样**返回（上游 4xx/5xx 也是原样：
   那是上游对这次查询的回答，不是本服务的故障）；

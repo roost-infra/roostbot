@@ -43,6 +43,11 @@ pub enum ConfigError {
     /// 环境变量不是 UTF-8。`NotUnicode` 不能当成“没配置”，否则会静默进入 OSS。
     #[error("环境变量 {0} 不是合法的 UTF-8")]
     NotUnicode(&'static str),
+    /// 公网地址用了明文 HTTP；只有 loopback 允许。
+    #[error(
+        "ROOSTBOT_CONSOLE_URL 的非回环地址必须使用 HTTPS（只有 localhost / 127.0.0.1 / ::1 允许 HTTP）"
+    )]
+    InsecureTransport,
 }
 
 /// Console 服务间调用配置。构造后只读；secret 不会出现在 `Debug` 输出里。
@@ -176,6 +181,10 @@ fn normalize_base_url(raw: &str) -> Result<String, ConfigError> {
     {
         return Err(ConfigError::InvalidUrl);
     }
+    roostbot_core::transport::validate_base_url(raw).map_err(|err| match err {
+        roostbot_core::transport::TransportError::Insecure => ConfigError::InsecureTransport,
+        roostbot_core::transport::TransportError::InvalidUrl => ConfigError::InvalidUrl,
+    })?;
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
@@ -281,10 +290,26 @@ mod tests {
             "https://console.example?x=1",
             "https://console.example#frag",
             "https://user:pass@console.example",
+            "http://console.example",
+            "http://10.0.0.1:8080",
             "",
         ] {
             assert!(
                 ConsoleConfig::from_parts(raw, "roostbot", "secret").is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_http_is_allowed() {
+        for raw in [
+            "http://127.0.0.1:8080",
+            "http://localhost:9000/console",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                ConsoleConfig::from_parts(raw, "roostbot", "secret").is_ok(),
                 "{raw}"
             );
         }
