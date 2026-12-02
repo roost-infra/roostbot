@@ -29,6 +29,18 @@ struct PostedPr {
 #[derive(Debug, Default)]
 struct FakeGitHub {
     created: Mutex<Vec<PostedPr>>,
+    created_pull_requests: Mutex<Vec<PullRequest>>,
+}
+
+fn assert_json(headers: &axum::http::HeaderMap, body: &Value) {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        content_type.starts_with("application/json"),
+        "响应必须有 JSON Content-Type: {content_type:?}；body={body}"
+    );
 }
 
 fn pull_request(number: u64, input: &NewPullRequest<'_>) -> PullRequest {
@@ -75,9 +87,15 @@ impl GitHubApi for FakeGitHub {
         &self,
         _token: &str,
         _repo: &RepoSlug,
-        _number: u64,
+        number: u64,
     ) -> Result<PullRequest, CodingError> {
-        Err(CodingError::NotFound)
+        self.created_pull_requests
+            .lock()
+            .expect("锁")
+            .iter()
+            .find(|pull| pull.number == number)
+            .cloned()
+            .ok_or(CodingError::NotFound)
     }
 
     async fn pull_request_files(
@@ -129,7 +147,12 @@ impl GitHubApi for FakeGitHub {
             base: input.base.to_owned(),
             head: input.head.to_owned(),
         });
-        Ok(pull_request(42, &input))
+        let pull = pull_request(42, &input);
+        self.created_pull_requests
+            .lock()
+            .expect("锁")
+            .push(pull.clone());
+        Ok(pull)
     }
 }
 
@@ -202,10 +225,6 @@ async fn connect(harness: &Harness, workspace_id: &str) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-fn workspace_root(workspace: &Value) -> PathBuf {
-    PathBuf::from(workspace["root_path"].as_str().expect("root_path"))
-}
-
 #[tokio::test]
 async fn clone_worktree_commit_push_pr_and_cleanup() {
     let upstream = Upstream::new();
@@ -216,10 +235,11 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
     connect(&harness, &workspace_id).await;
 
     // 还没 clone。
-    let (status, _, body) = harness
+    let (status, headers, body) = harness
         .send("GET", &coding_url(&workspace_id, "/status"), ALICE, None)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_json(&headers, &body);
     assert_eq!(body["cloned"], false);
 
     // clone → repos/acme/app。
@@ -227,6 +247,7 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
         .send("POST", &coding_url(&workspace_id, "/clone"), ALICE, None)
         .await;
     assert_eq!(status, StatusCode::CREATED, "{cloned}");
+    assert_json(&headers, &cloned);
     assert_eq!(cloned["repo"], "acme/app");
     assert_eq!(cloned["relative_path"], "repos/acme/app");
     assert_eq!(cloned["branch"], "main");
@@ -236,14 +257,15 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
     );
 
     // 再 clone 一次：不覆盖已有目录。
-    let (status, _, body) = harness
+    let (status, headers, body) = harness
         .send("POST", &coding_url(&workspace_id, "/clone"), ALICE, None)
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_json(&headers, &body);
     assert_eq!(code_of(&body), "coding_conflict");
 
     // 建任务 worktree：独立 roostbot/<task>/<short-id> 分支。
-    let (status, _, worktree) = harness
+    let (status, headers, worktree) = harness
         .send(
             "POST",
             &coding_url(&workspace_id, "/worktrees"),
@@ -252,6 +274,7 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{worktree}");
+    assert_json(&headers, &worktree);
     let branch = worktree["branch"].as_str().expect("branch").to_owned();
     assert!(branch.starts_with("roostbot/task-1/"), "{branch}");
     let worktree_path = PathBuf::from(worktree["path"].as_str().expect("path"));
@@ -268,7 +291,7 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
 
     // agent 改代码 → commit。
     std::fs::write(worktree_path.join("NOTES.md"), "changed by agent\n").expect("写改动");
-    let (status, _, committed) = harness
+    let (status, headers, committed) = harness
         .send(
             "POST",
             &coding_url(&workspace_id, "/commit"),
@@ -281,6 +304,7 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_json(&headers, &committed);
     assert_eq!(committed["branch"], branch);
     assert_eq!(
         committed["commit"].as_str().expect("commit").len(),
@@ -303,7 +327,7 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     // push → 本地裸仓库真的出现该分支。
-    let (status, _, pushed) = harness
+    let (status, headers, pushed) = harness
         .send(
             "POST",
             &coding_url(&workspace_id, "/push"),
@@ -312,6 +336,7 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{pushed}");
+    assert_json(&headers, &pushed);
     assert_eq!(pushed["branch"], branch);
     let output = Command::new("git")
         .args([
@@ -343,13 +368,19 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{pr}");
+    assert_json(&headers, &pr);
     assert_eq!(pr["number"], 42);
     assert_eq!(pr["url"], "https://github.com/acme/app/pull/42");
     assert_eq!(pr["head"], branch);
-    assert_eq!(
-        headers[header::CONTENT_LOCATION],
-        format!("/api/v1/workspaces/{workspace_id}/coding/repos/acme/app/pull-requests/42")
-    );
+    let pr_location =
+        format!("/api/v1/workspaces/{workspace_id}/coding/github/repos/acme/app/pull-requests/42");
+    assert_eq!(headers[header::CONTENT_LOCATION], pr_location);
+    // Content-Location 必须指向已注册、可读回刚创建 PR 的详情路由。
+    let (status, headers, detail) = harness.send("GET", &pr_location, ALICE, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_json(&headers, &detail);
+    assert_eq!(detail["repo"], "acme/app");
+    assert_eq!(detail["pull_request"]["number"], 42);
     {
         let posted = api.created.lock().expect("锁");
         assert_eq!(posted.len(), 1);
@@ -360,7 +391,7 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
     }
 
     // 清理 worktree + 本地分支；远端分支保留（不 force push / 不删远端）。
-    let (status, _, cleaned) = harness
+    let (status, headers, cleaned) = harness
         .send(
             "DELETE",
             &coding_url(&workspace_id, "/worktrees"),
@@ -369,9 +400,24 @@ async fn clone_worktree_commit_push_pr_and_cleanup() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{cleaned}");
+    assert_json(&headers, &cleaned);
     assert_eq!(cleaned["worktree_removed"], true);
     assert_eq!(cleaned["branch_deleted"], true);
     assert!(!worktree_path.exists(), "worktree 目录应被删除");
+
+    // 清理可以重试收敛：目录已不存在时仍继续删本地分支。
+    let (status, headers, retried) = harness
+        .send(
+            "DELETE",
+            &coding_url(&workspace_id, "/worktrees"),
+            ALICE,
+            Some(json!({ "worktree": worktree_path.to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_json(&headers, &retried);
+    assert_eq!(retried["worktree_removed"], false);
+    assert_eq!(retried["branch_deleted"], false);
 
     let (status, _, body) = harness
         .send("GET", &coding_url(&workspace_id, "/status"), ALICE, None)
@@ -400,22 +446,31 @@ async fn push_rejects_main_branch() {
         .send("POST", &coding_url(&workspace_id, "/clone"), ALICE, None)
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    let root = workspace_root(&workspace);
 
-    // 手工造一个位于受管目录、但分支是 main 的工作树：push 必须在跑 git 前拒绝。
-    let worktree = root.join(".roostbot").join("worktrees").join("main-wt");
-    std::fs::create_dir_all(&worktree).expect("建目录");
-    git(&worktree, &["init", "-b", "main"]);
+    // 受管 worktree 的 HEAD 指向 main：push 必须在跑 git 前拒绝。
+    let (status, _, worktree) = harness
+        .send(
+            "POST",
+            &coding_url(&workspace_id, "/worktrees"),
+            ALICE,
+            Some(json!({ "task_id": "main-wt", "base_ref": "main" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{worktree}");
+    let worktree_path = PathBuf::from(worktree["path"].as_str().expect("path"));
+    // 直接写 HEAD（不需要真的 checkout，主工作树还占着 main）。
+    git(&worktree_path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
-    let (status, _, body) = harness
+    let (status, headers, body) = harness
         .send(
             "POST",
             &coding_url(&workspace_id, "/push"),
             ALICE,
-            Some(json!({ "worktree": worktree.to_string_lossy() })),
+            Some(json!({ "worktree": worktree_path.to_string_lossy() })),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_json(&headers, &body);
     let detail = body["detail"]["message"]
         .as_str()
         .or_else(|| body["detail"].as_str())
@@ -433,9 +488,149 @@ async fn clone_requires_connection() {
     let workspace = harness.create_workspace(ALICE, "coding-git", None).await;
     let workspace_id = id_of(&workspace);
 
-    let (status, _, body) = harness
+    let (status, headers, body) = harness
         .send("POST", &coding_url(&workspace_id, "/clone"), ALICE, None)
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_json(&headers, &body);
     assert_eq!(code_of(&body), "github_not_connected");
+}
+
+#[tokio::test]
+async fn commit_paths_do_not_include_other_staged_changes() {
+    let upstream = Upstream::new();
+    let harness = Harness::with_github_git(Arc::new(FakeGitHub::default()), upstream.base_url());
+    let workspace = harness.create_workspace(ALICE, "coding-git", None).await;
+    let workspace_id = id_of(&workspace);
+    connect(&harness, &workspace_id).await;
+    let (status, _, body) = harness
+        .send("POST", &coding_url(&workspace_id, "/clone"), ALICE, None)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _, worktree) = harness
+        .send(
+            "POST",
+            &coding_url(&workspace_id, "/worktrees"),
+            ALICE,
+            Some(json!({ "task_id": "paths-1", "base_ref": "main" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{worktree}");
+    let worktree_path = PathBuf::from(worktree["path"].as_str().expect("path"));
+
+    std::fs::write(worktree_path.join("NOTES.md"), "only paths\n").expect("写 NOTES");
+    std::fs::write(worktree_path.join("OTHER.md"), "staged earlier\n").expect("写 OTHER");
+    // 模拟上一次请求留下的暂存内容：OTHER.md 已在 index 里。
+    git(&worktree_path, &["add", "--", "OTHER.md"]);
+
+    let (status, _, committed) = harness
+        .send(
+            "POST",
+            &coding_url(&workspace_id, "/commit"),
+            ALICE,
+            Some(json!({
+                "worktree": worktree_path.to_string_lossy(),
+                "message": "only NOTES",
+                "paths": ["NOTES.md"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    let commit = committed["commit"].as_str().expect("commit").to_owned();
+    let output = Command::new("git")
+        .current_dir(&worktree_path)
+        .args(["show", "--name-only", "--format=", commit.as_str()])
+        .output()
+        .expect("git 可执行");
+    assert!(output.status.success(), "{output:?}");
+    let files = String::from_utf8_lossy(&output.stdout);
+    assert!(files.contains("NOTES.md"), "提交应包含 NOTES.md: {files}");
+    assert!(
+        !files.contains("OTHER.md"),
+        "显式 paths 不能带走其他已暂存文件: {files}"
+    );
+    // 其他暂存内容仍留在 index，留给下一次提交。
+    let output = Command::new("git")
+        .current_dir(&worktree_path)
+        .args(["diff", "--cached", "--name-only"])
+        .output()
+        .expect("git 可执行");
+    let staged = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        staged.contains("OTHER.md"),
+        "OTHER.md 应仍在暂存区: {staged}"
+    );
+}
+
+#[tokio::test]
+async fn invalid_task_id_cannot_generate_invalid_branch() {
+    let upstream = Upstream::new();
+    let harness = Harness::with_github_git(Arc::new(FakeGitHub::default()), upstream.base_url());
+    let workspace = harness.create_workspace(ALICE, "coding-git", None).await;
+    let workspace_id = id_of(&workspace);
+    connect(&harness, &workspace_id).await;
+    let (status, _, body) = harness
+        .send("POST", &coding_url(&workspace_id, "/clone"), ALICE, None)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // 字符集合法，但生成的分支含 `..`：必须在建目录前返回 400。
+    let (status, _, body) = harness
+        .send(
+            "POST",
+            &coding_url(&workspace_id, "/worktrees"),
+            ALICE,
+            Some(json!({ "task_id": "build..docs", "base_ref": "main" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // 单点仍然是合法 task_id。
+    let (status, _, body) = harness
+        .send(
+            "POST",
+            &coding_url(&workspace_id, "/worktrees"),
+            ALICE,
+            Some(json!({ "task_id": "build.docs", "base_ref": "main" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn worktree_from_another_repo_is_rejected() {
+    let upstream = Upstream::new();
+    let harness = Harness::with_github_git(Arc::new(FakeGitHub::default()), upstream.base_url());
+    let workspace = harness.create_workspace(ALICE, "coding-git", None).await;
+    let workspace_id = id_of(&workspace);
+    connect(&harness, &workspace_id).await;
+    let (status, _, body) = harness
+        .send("POST", &coding_url(&workspace_id, "/clone"), ALICE, None)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _, worktree) = harness
+        .send(
+            "POST",
+            &coding_url(&workspace_id, "/worktrees"),
+            ALICE,
+            Some(json!({ "task_id": "repo-binding", "base_ref": "main" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{worktree}");
+    let worktree_path = PathBuf::from(worktree["path"].as_str().expect("path"));
+
+    // 同一个 worktree 拿到另一个仓库的接口上操作 → 400，而不是操作 acme/app。
+    let other = format!("/api/v1/workspaces/{workspace_id}/coding/repos/acme/other");
+    let (status, _, body) = harness
+        .send(
+            "POST",
+            &format!("{other}/commit"),
+            ALICE,
+            Some(json!({
+                "worktree": worktree_path.to_string_lossy(),
+                "message": "wrong repo",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }

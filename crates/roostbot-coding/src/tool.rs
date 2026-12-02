@@ -418,6 +418,12 @@ fn tool_error(err: CodingError) -> ToolError {
                 message,
             }
         }
+        CodingError::LocalUnavailable(message) | CodingError::LocalInternal(message) => {
+            ToolError::Coded {
+                code: "coding_local_unavailable".to_owned(),
+                message,
+            }
+        }
     }
 }
 

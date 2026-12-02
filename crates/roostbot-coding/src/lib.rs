@@ -132,6 +132,12 @@ pub enum CodingError {
     Unavailable(String),
     #[error("GitHub 回包无法解析: {0}")]
     InvalidResponse(String),
+    /// 本地凭据存储读失败（不是上游故障，不能伪装成 502）。
+    #[error("本地凭据存储不可用: {0}")]
+    LocalUnavailable(String),
+    /// 本地凭据解封 / 处理失败（不是上游故障）。
+    #[error("本地凭据处理失败: {0}")]
+    LocalInternal(String),
 }
 
 /// `GET /user` 的最小形状。

@@ -98,9 +98,9 @@ impl fmt::Debug for WorkspaceTokenProvider {
 #[async_trait::async_trait]
 impl GitHubTokenProvider for WorkspaceTokenProvider {
     async fn token(&self, _repo: &RepoSlug) -> Result<String, CodingError> {
-        let connection = connection(&self.state, &self.user_id, self.workspace_id)
-            .await
-            .map_err(|err| CodingError::Unavailable(format!("读 GitHub 连接失败: {err}")))?;
+        // 本地存储 / 解封失败保持为 LocalUnavailable / LocalInternal，不能折叠成
+        // 上游 502；没有连接才是 409 `github_not_connected`。
+        let connection = connection(&self.state, &self.user_id, self.workspace_id).await?;
         connection
             .map(|connection| connection.token().to_owned())
             .ok_or(CodingError::NotConnected)
@@ -110,12 +110,13 @@ impl GitHubTokenProvider for WorkspaceTokenProvider {
 /// 读连接；没有行 / 状态不是 `connected` 时返回 `None`。
 ///
 /// 状态是 `pending` / `expired` 时**当作没连**：不拿可能失效的 token 去打上游，
-/// 前端会引导用户重新连接。
+/// 前端会引导用户重新连接。存储 / 解封失败保留为本地错误（503 / 500），不要
+/// 让写闭环把它当成 GitHub 上游故障。
 pub async fn connection(
     state: &AppState,
     user_id: &str,
     workspace_id: WorkspaceId,
-) -> Result<Option<StoredConnection>, ApiError> {
+) -> Result<Option<StoredConnection>, CodingError> {
     let row = state
         .stores
         .integrations
@@ -123,7 +124,7 @@ pub async fn connection(
         .await
         .map_err(|err| {
             tracing::error!(error = %err, "读 GitHub 连接失败");
-            ApiError::ServiceUnavailable("集成账号存储不可用".to_owned())
+            CodingError::LocalUnavailable("集成账号存储不可用".to_owned())
         })?;
     let Some(row) = row else {
         return Ok(None);
@@ -133,7 +134,7 @@ pub async fn connection(
     }
     let token = state.secrets.open(&row.ciphertext).map_err(|err| {
         tracing::error!(error = %err, "GitHub token 解封失败");
-        ApiError::Internal("GitHub token 解封失败".to_owned())
+        CodingError::LocalInternal("GitHub token 解封失败".to_owned())
     })?;
     let login = row
         .meta

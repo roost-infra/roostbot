@@ -18,7 +18,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -31,6 +31,10 @@ pub const DEFAULT_GIT_BASE_URL: &str = "https://github.com";
 
 /// 单条 git 命令的 stdout / stderr 上限。
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// 单条 git 命令的总时限：clone / push 可以慢，但不能无限占住 blocking worker。
+const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+/// 等待子进程退出时的轮询间隔。
+const GIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// commit message 上限（字符）。
 const MAX_COMMIT_MESSAGE_CHARS: usize = 10_000;
 /// 任务工作树 / agent 分支前缀。
@@ -142,11 +146,19 @@ impl GitWorkspace {
         &self.base_url
     }
 
+    /// `owner/repo` 在本部署 git 上游的 clone 地址。
+    #[must_use]
+    pub fn repo_url(&self, repo: &RepoSlug) -> String {
+        format!("{}/{}/{}.git", self.base_url, repo.owner(), repo.name())
+    }
+
     /// clone `owner/repo` 到 `<workspace>/repos/<owner>/<repo>`。
     ///
-    /// 目标已存在（不论空不空）一律拒绝，避免覆盖 agent 的工作。失败时只清理
-    /// 本次 clone 出来的目录，不碰已有内容。`--no-recurse-submodules` 保证不会
-    /// 拉取子模块（子模块是额外的代码执行面）。
+    /// 目标已存在（不论空不空）一律拒绝，避免覆盖 agent 的工作。目录用
+    /// `create_dir` **原子抢占**：并发 clone 只有一个请求能创建目标，失败方直接
+    /// 409，绝不会在失败清理时删掉另一个请求的 clone 结果。
+    ///
+    /// `--no-recurse-submodules` 保证不会拉取子模块（子模块是额外的代码执行面）。
     pub fn clone_repo(
         &self,
         workspace_root: &Path,
@@ -157,9 +169,10 @@ impl GitWorkspace {
             return Err(CodingError::Unauthorized);
         }
         let root = canonical_root(workspace_root)?;
+        let url = self.repo_url(repo);
+        let credential = credential_for(&url, token)?;
         let parent = root.join("repos").join(repo.owner());
-        std::fs::create_dir_all(&parent)
-            .map_err(|_| CodingError::Unavailable("无法创建工作区仓库目录".to_owned()))?;
+        create_dir_all_within(&root, &parent)?;
         // `repos/` 可能是用户放的符号链接；canonicalize 后再落到根内。
         let parent = std::fs::canonicalize(&parent)
             .map_err(|_| CodingError::Unavailable("工作区仓库目录不可用".to_owned()))?;
@@ -169,23 +182,34 @@ impl GitWorkspace {
             ));
         }
         let dest = parent.join(repo.name());
-        if dest.exists() {
-            return Err(CodingError::Conflict(format!(
-                "{} 已存在，拒绝覆盖",
-                dest.display()
-            )));
+        match std::fs::create_dir(&dest) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(CodingError::Conflict(format!(
+                    "{} 已存在，拒绝覆盖",
+                    dest.display()
+                )));
+            }
+            Err(_) => {
+                return Err(CodingError::Unavailable("无法创建仓库目录".to_owned()));
+            }
         }
 
-        let url = format!("{}/{}/{}.git", self.base_url, repo.owner(), repo.name());
         let dest_arg = dest.to_string_lossy().into_owned();
-        let output = run_git(
+        let output = match run_git(
             &root,
             &["clone", "--no-recurse-submodules", "--", &url, &dest_arg],
-            Some(token),
+            credential,
             MAX_OUTPUT_BYTES,
-        )?;
+        ) {
+            Ok(output) => output,
+            Err(err) => {
+                // 目标是本请求用 create_dir 独占创建的，失败清理不会误伤并发请求。
+                let _ = std::fs::remove_dir_all(&dest);
+                return Err(err);
+            }
+        };
         if !output.success {
-            // 只删本次 clone 的半成品；dest 在 clone 前不存在。
             let _ = std::fs::remove_dir_all(&dest);
             return Err(git_failure("git clone 失败", &output));
         }
@@ -228,13 +252,12 @@ pub fn create_worktree(
     validate_branch_name(base_ref)?;
 
     let branch = match branch {
-        Some(branch) => {
-            let branch = branch.trim();
-            ensure_agent_branch(branch)?;
-            branch.to_owned()
-        }
+        Some(branch) => branch.trim().to_owned(),
         None => generated_branch(task_id),
     };
+    // 生成的分支名也要过同一套 ref 规则：`build..docs` 这类 task_id 会在分支里
+    // 留下 `..`，必须在这里返回 400，而不是把 git 的失败伪装成上游故障。
+    ensure_agent_branch(&branch)?;
 
     let resolved = run_git(
         &repo_path,
@@ -259,8 +282,9 @@ pub fn create_worktree(
         .join(WORKTREES_DIR)
         .join(&branch);
     if let Some(parent) = worktree_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|_| CodingError::Unavailable("无法创建 worktree 目录".to_owned()))?;
+        // 逐级确认每个已存在的祖先仍在工作区内再创建缺失目录；仓库内容可以把
+        // `.roostbot` 做成指向仓库外的符号链接，不能经由它越界建目录。
+        create_dir_all_within(&root, parent)?;
         let parent = std::fs::canonicalize(parent)
             .map_err(|_| CodingError::Unavailable("worktree 目录不可用".to_owned()))?;
         if !parent.starts_with(&repo_path) {
@@ -307,16 +331,20 @@ pub fn create_worktree(
     })
 }
 
-/// 在任务 worktree 内提交：显式 `paths` 用 `git add -- <paths>`，否则 `git add -A`。
-/// 空提交直接拒绝，让调用方能安全重试。
+/// 在任务 worktree 内提交。
+///
+/// 显式 `paths` 时用 `git add -- <paths>` 暂存，再用 `git commit -- <paths>`
+/// **只提交这些路径**：已暂存的其他文件会留在暂存区，不会被顺手带走。省略
+/// `paths` 才表示提交全部改动。空提交直接拒绝，让调用方能安全重试。
 pub fn commit(
     workspace_root: &Path,
+    repo: &RepoSlug,
     worktree: &str,
     message: &str,
     paths: Option<&[String]>,
 ) -> Result<CommitResult, CodingError> {
     let root = canonical_root(workspace_root)?;
-    let worktree = resolve_worktree(&root, worktree)?;
+    let worktree = resolve_worktree(&root, repo, worktree)?;
     let message = message.trim();
     if message.is_empty() {
         return Err(CodingError::InvalidRequest(
@@ -348,44 +376,67 @@ pub fn commit(
             if !output.success {
                 return Err(git_failure("git add 失败", &output));
             }
+            // 只对显式路径做空检查，别的已暂存改动不参与本次提交。
+            let mut diff = vec![
+                "diff",
+                "--cached",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+            ];
+            diff.extend(paths.iter().map(String::as_str));
+            let staged = run_git(&worktree, &diff, None, MAX_OUTPUT_BYTES)?;
+            if staged.success {
+                return Err(CodingError::InvalidRequest("没有可提交的改动".to_owned()));
+            }
+            if staged.code != Some(1) {
+                return Err(git_failure("git diff --cached 失败", &staged));
+            }
+            // `git commit -- <paths>` 是 --only 语义：不带上暂存区里的其他文件。
+            let mut args = vec!["commit", "--no-verify", "-m", message, "--"];
+            args.extend(paths.iter().map(String::as_str));
+            let output = run_git(&worktree, &args, None, MAX_OUTPUT_BYTES)?;
+            if !output.success {
+                return Err(git_failure("git commit 失败", &output));
+            }
         }
         None => {
             let output = run_git(&worktree, &["add", "-A", "--", "."], None, MAX_OUTPUT_BYTES)?;
             if !output.success {
                 return Err(git_failure("git add 失败", &output));
             }
+            // --quiet：有差异时退出码 1，没有差异时 0。别把 git 的 1 当故障。
+            let staged = run_git(
+                &worktree,
+                &[
+                    "diff",
+                    "--cached",
+                    "--quiet",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                ],
+                None,
+                MAX_OUTPUT_BYTES,
+            )?;
+            if staged.success {
+                return Err(CodingError::InvalidRequest("没有可提交的改动".to_owned()));
+            }
+            if staged.code != Some(1) {
+                return Err(git_failure("git diff --cached 失败", &staged));
+            }
+            let output = run_git(
+                &worktree,
+                &["commit", "--no-verify", "-m", message],
+                None,
+                MAX_OUTPUT_BYTES,
+            )?;
+            if !output.success {
+                return Err(git_failure("git commit 失败", &output));
+            }
         }
     }
 
-    // --quiet：有差异时退出码 1，没有差异时 0。别把 git 的 1 当故障。
-    let staged = run_git(
-        &worktree,
-        &[
-            "diff",
-            "--cached",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-        ],
-        None,
-        MAX_OUTPUT_BYTES,
-    )?;
-    if staged.success {
-        return Err(CodingError::InvalidRequest("没有可提交的改动".to_owned()));
-    }
-    if staged.code != Some(1) {
-        return Err(git_failure("git diff --cached 失败", &staged));
-    }
-
-    let output = run_git(
-        &worktree,
-        &["commit", "--no-verify", "-m", message],
-        None,
-        MAX_OUTPUT_BYTES,
-    )?;
-    if !output.success {
-        return Err(git_failure("git commit 失败", &output));
-    }
     let head = run_git(&worktree, &["rev-parse", "HEAD"], None, MAX_OUTPUT_BYTES)?;
     if !head.success {
         return Err(git_failure("读取 commit 失败", &head));
@@ -396,113 +447,171 @@ pub fn commit(
     })
 }
 
-/// push 当前 worktree 的 HEAD 到 `origin` 的同名分支。
-///
-/// 只允许 `roostbot/` 前缀，main / master 一律拒绝；不提供 force 选项。
-pub fn push(workspace_root: &Path, worktree: &str, token: &str) -> Result<PushResult, CodingError> {
-    if token.trim().is_empty() {
-        return Err(CodingError::Unauthorized);
-    }
-    let root = canonical_root(workspace_root)?;
-    let worktree = resolve_worktree(&root, worktree)?;
-    let branch = symbolic_branch(&worktree)?
-        .ok_or_else(|| CodingError::InvalidRequest("worktree 处于 detached HEAD".to_owned()))?;
-    ensure_push_branch(&branch)?;
+impl GitWorkspace {
+    /// push 当前 worktree 的 HEAD 到 `origin` 的同名分支。
+    ///
+    /// 只允许 `roostbot/` 前缀，main / master 一律拒绝；不提供 force 选项。
+    ///
+    /// `origin` 必须正好是本部署 git 上游里的 `<owner>/<repo>.git`：远程地址
+    /// 存在工作区文件里，agent 可以改它；不校验就等于把工作区 token 和代码发到
+    /// 任意主机。凭据也只注入给 HTTPS 的该地址（`http.<url>.extraHeader`）。
+    pub fn push(
+        &self,
+        workspace_root: &Path,
+        repo: &RepoSlug,
+        worktree: &str,
+        token: &str,
+    ) -> Result<PushResult, CodingError> {
+        if token.trim().is_empty() {
+            return Err(CodingError::Unauthorized);
+        }
+        let root = canonical_root(workspace_root)?;
+        let worktree = resolve_worktree(&root, repo, worktree)?;
+        let branch = symbolic_branch(&worktree)?
+            .ok_or_else(|| CodingError::InvalidRequest("worktree 处于 detached HEAD".to_owned()))?;
+        ensure_push_branch(&branch)?;
 
-    let origin = run_git(
-        &worktree,
-        &["remote", "get-url", "origin"],
-        None,
-        MAX_OUTPUT_BYTES,
-    )?;
-    if !origin.success || origin.stdout.trim().is_empty() {
-        return Err(CodingError::InvalidRequest(
-            "仓库没有 origin 远程，无法 push".to_owned(),
-        ));
-    }
-
-    let refspec = format!("HEAD:refs/heads/{branch}");
-    let output = run_git(
-        &worktree,
-        &["push", "--no-verify", "origin", &refspec],
-        Some(token),
-        MAX_OUTPUT_BYTES,
-    )?;
-    if !output.success {
-        return Err(git_failure("git push 失败", &output));
-    }
-    Ok(PushResult {
-        branch,
-        remote: "origin".to_owned(),
-    })
-}
-
-/// 清理任务 worktree + 本地 branch（不删远端，不 force push）。
-pub fn cleanup_worktree(
-    workspace_root: &Path,
-    worktree: &str,
-) -> Result<CleanupResult, CodingError> {
-    let root = canonical_root(workspace_root)?;
-    let worktree = resolve_worktree(&root, worktree)?;
-    let branch = symbolic_branch(&worktree)?;
-    if let Some(branch) = branch.as_deref() {
-        ensure_agent_branch(branch)?;
-    }
-
-    let list = run_git(
-        &worktree,
-        &["worktree", "list", "--porcelain"],
-        None,
-        MAX_OUTPUT_BYTES,
-    )?;
-    if !list.success {
-        return Err(git_failure("git worktree list 失败", &list));
-    }
-    let repo_root = parse_main_worktree(&list.stdout)
-        .ok_or_else(|| CodingError::Unavailable("找不到主工作树".to_owned()))?;
-    let repo_root = std::fs::canonicalize(&repo_root)
-        .map_err(|_| CodingError::Unavailable("主工作树不可用".to_owned()))?;
-    if !repo_root.starts_with(&root) {
-        return Err(CodingError::InvalidRequest(
-            "主工作树必须落在工作区内".to_owned(),
-        ));
-    }
-
-    let path_arg = worktree.to_string_lossy().into_owned();
-    let removed = run_git(
-        &repo_root,
-        &["worktree", "remove", "--force", &path_arg],
-        None,
-        MAX_OUTPUT_BYTES,
-    )?;
-    if !removed.success {
-        return Err(git_failure("git worktree remove 失败", &removed));
-    }
-    let mut branch_deleted = false;
-    if let Some(branch) = branch {
-        let deleted = run_git(
-            &repo_root,
-            &["branch", "-D", &branch],
+        let origin = run_git(
+            &worktree,
+            &["remote", "get-url", "origin"],
             None,
             MAX_OUTPUT_BYTES,
         )?;
-        branch_deleted = deleted.success;
+        if !origin.success || origin.stdout.trim().is_empty() {
+            return Err(CodingError::InvalidRequest(
+                "仓库没有 origin 远程，无法 push".to_owned(),
+            ));
+        }
+        let origin = origin.stdout.trim().to_owned();
+        let expected = self.repo_url(repo);
+        if !same_remote(&origin, &expected) {
+            return Err(CodingError::InvalidRequest(format!(
+                "origin `{origin}` 不是目标仓库 `{expected}`，拒绝 push"
+            )));
+        }
+        let credential = credential_for(&origin, token)?;
+
+        let refspec = format!("HEAD:refs/heads/{branch}");
+        let output = run_git(
+            &worktree,
+            &["push", "--no-verify", "origin", &refspec],
+            credential,
+            MAX_OUTPUT_BYTES,
+        )?;
+        if !output.success {
+            return Err(git_failure("git push 失败", &output));
+        }
+        Ok(PushResult {
+            branch,
+            remote: "origin".to_owned(),
+        })
     }
+}
+
+/// 清理任务 worktree + 本地 branch（不删远端，不 force push）。
+///
+/// worktree 必须属于 URL 指定的仓库。目录已被删掉时仍从受管路径推导分支并继续
+/// 删本地分支，所以清理中途失败后可以重试收敛（不会卡在「worktree 不存在」）。
+pub fn cleanup_worktree(
+    workspace_root: &Path,
+    repo: &RepoSlug,
+    worktree: &str,
+) -> Result<CleanupResult, CodingError> {
+    let root = canonical_root(workspace_root)?;
+    let repo_path = repo_dir(&root, repo)?;
+    let worktrees_root = repo_path.join(MANAGED_DIR).join(WORKTREES_DIR);
+
+    let raw = worktree.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(CodingError::InvalidRequest("worktree 不能为空".to_owned()));
+    }
+    let candidate = Path::new(raw);
+    let candidate = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+
+    if candidate.exists() {
+        let worktree = resolve_worktree(&root, repo, raw)?;
+        let branch = symbolic_branch(&worktree)?;
+        if let Some(branch) = branch.as_deref() {
+            ensure_agent_branch(branch)?;
+        }
+        let list = run_git(
+            &repo_path,
+            &["worktree", "list", "--porcelain"],
+            None,
+            MAX_OUTPUT_BYTES,
+        )?;
+        if !list.success {
+            return Err(git_failure("git worktree list 失败", &list));
+        }
+        let path_arg = worktree.to_string_lossy().into_owned();
+        let removed = run_git(
+            &repo_path,
+            &["worktree", "remove", "--force", &path_arg],
+            None,
+            MAX_OUTPUT_BYTES,
+        )?;
+        if !removed.success {
+            return Err(git_failure("git worktree remove 失败", &removed));
+        }
+        let mut branch_deleted = false;
+        if let Some(branch) = branch {
+            let deleted = run_git(
+                &repo_path,
+                &["branch", "-D", &branch],
+                None,
+                MAX_OUTPUT_BYTES,
+            )?;
+            branch_deleted = deleted.success;
+        }
+        return Ok(CleanupResult {
+            worktree_removed: true,
+            branch_deleted,
+        });
+    }
+
+    // worktree 目录已不存在：从受管路径推导分支名，继续删除本地分支。
+    let branch = candidate.strip_prefix(&worktrees_root).map_err(|_| {
+        CodingError::InvalidRequest("只允许清理 .roostbot/worktrees/ 下的任务工作树".to_owned())
+    })?;
+    let branch = branch.to_string_lossy().trim_matches('/').to_owned();
+    if branch.is_empty() {
+        return Err(CodingError::InvalidRequest("worktree 不能为空".to_owned()));
+    }
+    ensure_agent_branch(&branch)?;
+    // 清掉可能残留的 worktree 元数据，再删本地分支。
+    let _ = run_git(&repo_path, &["worktree", "prune"], None, MAX_OUTPUT_BYTES);
+    let deleted = run_git(
+        &repo_path,
+        &["branch", "-D", &branch],
+        None,
+        MAX_OUTPUT_BYTES,
+    )?;
     Ok(CleanupResult {
-        worktree_removed: true,
-        branch_deleted,
+        worktree_removed: false,
+        branch_deleted: deleted.success,
     })
 }
 
 /// 读取任务 worktree 的当前分支（开 PR 时没显式给 `head` 用它）。
-pub fn worktree_branch(workspace_root: &Path, worktree: &str) -> Result<String, CodingError> {
+pub fn worktree_branch(
+    workspace_root: &Path,
+    repo: &RepoSlug,
+    worktree: &str,
+) -> Result<String, CodingError> {
     let root = canonical_root(workspace_root)?;
-    let worktree = resolve_worktree(&root, worktree)?;
+    let worktree = resolve_worktree(&root, repo, worktree)?;
     symbolic_branch(&worktree)?
         .ok_or_else(|| CodingError::InvalidRequest("worktree 处于 detached HEAD".to_owned()))
 }
 
 /// 当前 clone / worktree 状态。纯本地读取，不需要 token。
+///
+/// 只有目录确实是 Git 工作树的根时才报 `cloned: true`；普通目录 / 空目录不算。
+/// `worktree list` 失败是错误，不再伪装成「已 clone 且没有 worktree」。
 pub fn status(workspace_root: &Path, repo: &RepoSlug) -> Result<RepoStatus, CodingError> {
     let root = canonical_root(workspace_root)?;
     let repo_path = root.join("repos").join(repo.owner()).join(repo.name());
@@ -521,6 +630,19 @@ pub fn status(workspace_root: &Path, repo: &RepoSlug) -> Result<RepoStatus, Codi
             "仓库目录必须落在工作区内".to_owned(),
         ));
     }
+    match ensure_git_toplevel(&repo_path) {
+        Ok(()) => {}
+        // 普通目录不是 git 工作树根：如实报告没 clone。
+        Err(CodingError::InvalidRequest(_)) => {
+            return Ok(RepoStatus {
+                cloned: false,
+                repo_path: None,
+                branch: None,
+                worktrees: Vec::new(),
+            });
+        }
+        Err(err) => return Err(err),
+    }
     let branch = symbolic_branch(&repo_path)?;
     let list = run_git(
         &repo_path,
@@ -528,16 +650,14 @@ pub fn status(workspace_root: &Path, repo: &RepoSlug) -> Result<RepoStatus, Codi
         None,
         MAX_OUTPUT_BYTES,
     )?;
-    let worktrees = if list.success {
-        parse_worktrees(&list.stdout, &root)
-    } else {
-        Vec::new()
-    };
+    if !list.success {
+        return Err(git_failure("git worktree list 失败", &list));
+    }
     Ok(RepoStatus {
         cloned: true,
         repo_path: Some(relative_to(&root, &repo_path)),
         branch,
-        worktrees,
+        worktrees: parse_worktrees(&list.stdout, &root),
     })
 }
 
@@ -665,8 +785,9 @@ fn repo_dir(root: &Path, repo: &RepoSlug) -> Result<PathBuf, CodingError> {
 }
 
 /// 解析并校验 `worktree` 参数：相对路径按 workspace 根解释，canonicalize 后必须
-/// 在 workspace 内、位于 `.roostbot/worktrees/` 下，并且确实是 git 工作树根。
-fn resolve_worktree(root: &Path, raw: &str) -> Result<PathBuf, CodingError> {
+/// 在 workspace 内、位于 `.roostbot/worktrees/` 下、是 git 工作树根，且属于 URL
+/// 指定的仓库（防止把仓库 B 的 worktree 拿到仓库 A 的接口上操作）。
+fn resolve_worktree(root: &Path, repo: &RepoSlug, raw: &str) -> Result<PathBuf, CodingError> {
     let raw = raw.trim();
     if raw.is_empty() || raw.contains('\0') {
         return Err(CodingError::InvalidRequest("worktree 不能为空".to_owned()));
@@ -693,7 +814,116 @@ fn resolve_worktree(root: &Path, raw: &str) -> Result<PathBuf, CodingError> {
         ));
     }
     ensure_git_toplevel(&canonical)?;
+    ensure_worktree_belongs_to(root, repo, &canonical)?;
     Ok(canonical)
+}
+
+/// worktree 的 git 公共目录必须正好是 URL 指定仓库的 `.git`。
+fn ensure_worktree_belongs_to(
+    root: &Path,
+    repo: &RepoSlug,
+    worktree: &Path,
+) -> Result<(), CodingError> {
+    let expected_repo = repo_dir(root, repo)?;
+    let expected_git = std::fs::canonicalize(expected_repo.join(".git"))
+        .map_err(|_| CodingError::Unavailable("仓库 .git 目录不可用".to_owned()))?;
+    let common = run_git(
+        worktree,
+        &["rev-parse", "--git-common-dir"],
+        None,
+        MAX_OUTPUT_BYTES,
+    )?;
+    if !common.success || common.stdout.trim().is_empty() {
+        return Err(CodingError::InvalidRequest(
+            "worktree 不是 git 工作树".to_owned(),
+        ));
+    }
+    let raw = common.stdout.trim();
+    let path = Path::new(raw);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        worktree.join(path)
+    };
+    let common = std::fs::canonicalize(&path)
+        .map_err(|_| CodingError::Unavailable("worktree 的 git 元数据不可用".to_owned()))?;
+    if common != expected_git {
+        return Err(CodingError::InvalidRequest(format!(
+            "worktree 不属于仓库 {}",
+            repo.as_string()
+        )));
+    }
+    Ok(())
+}
+
+/// 从可信根逐级解析 `target`：每个已存在的祖先 canonicalize 后必须仍在 `root`
+/// 内，缺失的目录才逐级创建。避免 `create_dir_all` 先创建、后检查，被仓库里
+/// 指向外部的符号链接（如受版本控制的 `.roostbot`）借道越界建目录。
+fn create_dir_all_within(root: &Path, target: &Path) -> Result<(), CodingError> {
+    let relative = target
+        .strip_prefix(root)
+        .map_err(|_| CodingError::InvalidRequest("目录必须落在工作区内".to_owned()))?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(CodingError::InvalidRequest(
+                "目录必须落在工作区内".to_owned(),
+            ));
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(_) => {
+                let canonical = std::fs::canonicalize(&current)
+                    .map_err(|_| CodingError::Unavailable("工作区目录不可用".to_owned()))?;
+                if !canonical.starts_with(root) || !canonical.is_dir() {
+                    return Err(CodingError::InvalidRequest(
+                        "目录必须落在工作区内".to_owned(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)
+                    .map_err(|_| CodingError::Unavailable("无法创建工作区目录".to_owned()))?;
+                // 创建后再解析一次：并发替换成指向外部的符号链接时仍会失败。
+                let canonical = std::fs::canonicalize(&current)
+                    .map_err(|_| CodingError::Unavailable("工作区目录不可用".to_owned()))?;
+                if !canonical.starts_with(root) {
+                    return Err(CodingError::InvalidRequest(
+                        "目录必须落在工作区内".to_owned(),
+                    ));
+                }
+            }
+            Err(_) => {
+                return Err(CodingError::Unavailable("工作区目录不可用".to_owned()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// origin 是否正好是本部署上游里的目标仓库地址（允许末尾 `/`）。
+fn same_remote(origin: &str, expected: &str) -> bool {
+    origin.trim().trim_end_matches('/') == expected.trim().trim_end_matches('/')
+}
+
+/// 凭据只发给 HTTPS 上游；`file://`（离线测试）允许访问但**不注入**凭据。
+fn credential_for<'a>(url: &'a str, token: &'a str) -> Result<Option<GitAuth<'a>>, CodingError> {
+    if token.trim().is_empty() {
+        return Err(CodingError::Unauthorized);
+    }
+    if url.starts_with("https://") {
+        Ok(Some(GitAuth { url, token }))
+    } else if url.starts_with("file://") {
+        Ok(None)
+    } else if url.starts_with("http://") {
+        Err(CodingError::InvalidRequest(
+            "Git 上游必须是 HTTPS，拒绝向明文 HTTP 发送凭据".to_owned(),
+        ))
+    } else {
+        Err(CodingError::InvalidRequest(format!(
+            "不支持的 Git 上游协议: {url}"
+        )))
+    }
 }
 
 fn ensure_git_toplevel(path: &Path) -> Result<(), CodingError> {
@@ -774,13 +1004,6 @@ fn relative_to(root: &Path, path: &Path) -> String {
     )
 }
 
-fn parse_main_worktree(porcelain: &str) -> Option<PathBuf> {
-    porcelain
-        .lines()
-        .find_map(|line| line.strip_prefix("worktree "))
-        .map(PathBuf::from)
-}
-
 fn parse_worktrees(porcelain: &str, root: &Path) -> Vec<WorktreeInfo> {
     let mut worktrees = Vec::new();
     for block in porcelain.split("\n\n") {
@@ -823,11 +1046,18 @@ struct GitOutput {
     stderr: String,
 }
 
+/// 一次 git 调用允许注入的凭据，以及它只应发往的 URL。
+#[derive(Debug, Clone, Copy)]
+struct GitAuth<'a> {
+    url: &'a str,
+    token: &'a str,
+}
+
 /// 有界执行 git。参数逐项传递，子进程环境从零开始构造。
 fn run_git(
     cwd: &Path,
     args: &[&str],
-    token: Option<&str>,
+    auth: Option<GitAuth<'_>>,
     cap: usize,
 ) -> Result<GitOutput, CodingError> {
     let mut command = Command::new("git");
@@ -866,15 +1096,23 @@ fn run_git(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(token) = token {
-        if token.trim().is_empty() {
+    // 自己的进程组：超时时要连 git 拉起的远端 helper 一起回收。
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    if let Some(auth) = auth {
+        if auth.token.trim().is_empty() {
             return Err(CodingError::Unauthorized);
         }
         // 凭据放环境变量而不是 argv：进程列表里看不到 token，.git/config 也不落盘。
-        let credential = base64_encode(format!("x-access-token:{token}").as_bytes());
+        // 配置 key 带 URL subsection：Git 只会把这个 header 发给该上游，重定向到
+        // 其他主机时不会带上。
+        let credential = base64_encode(format!("x-access-token:{}", auth.token).as_bytes());
         command
             .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env("GIT_CONFIG_KEY_0", format!("http.{}.extraHeader", auth.url))
             .env(
                 "GIT_CONFIG_VALUE_0",
                 format!("Authorization: Basic {credential}"),
@@ -894,12 +1132,17 @@ fn run_git(
         .ok_or_else(|| CodingError::Unavailable("git stderr 不可用".to_owned()))?;
     let stdout_thread = thread::spawn(move || read_bounded(stdout, cap));
     let stderr_thread = thread::spawn(move || read_bounded(stderr, cap));
-    let status = child
-        .wait()
-        .map_err(|err| CodingError::Unavailable(format!("git 等待失败: {err}")))?;
+    let status = wait_with_timeout(&mut child)?;
+    // kill 进程组后管道关闭，读线程拿到 EOF 退出；再回收线程。
     let (stdout, _) = stdout_thread.join().unwrap_or_default();
     let (stderr, _) = stderr_thread.join().unwrap_or_default();
-    let stderr = redact(stderr, token);
+    let Some(status) = status else {
+        return Err(CodingError::Unavailable(format!(
+            "git 命令超过 {} 秒，已终止",
+            GIT_TIMEOUT.as_secs()
+        )));
+    };
+    let stderr = redact(stderr, auth.map(|auth| auth.token));
     Ok(GitOutput {
         success: status.success(),
         code: status.code(),
@@ -907,6 +1150,45 @@ fn run_git(
         stderr,
     })
 }
+
+/// 在总时限内等待子进程；超时则杀掉进程组、回收子进程并返回 `None`。
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+) -> Result<Option<std::process::ExitStatus>, CodingError> {
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => {}
+            Err(err) => {
+                return Err(CodingError::Unavailable(format!("git 等待失败: {err}")));
+            }
+        }
+        if Instant::now() >= deadline {
+            let pid = child.id();
+            let _ = child.kill();
+            kill_process_group(pid);
+            let _ = child.wait();
+            return Ok(None);
+        }
+        thread::sleep(GIT_POLL_INTERVAL);
+    }
+}
+
+/// 杀掉 git 的整个进程组：`git-remote-https` 等 helper 也持有 stdout/stderr，
+/// 只杀父进程会让读线程一直等不到 EOF。
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
 
 fn read_bounded(mut pipe: impl Read, cap: usize) -> (String, bool) {
     let mut kept = Vec::new();
@@ -1046,5 +1328,61 @@ mod tests {
         assert!(!is_managed_path(Path::new(
             "repos/acme/app/.roostbot/elsewhere"
         )));
+    }
+
+    #[test]
+    fn generated_branch_rejects_double_dot_task_ids() {
+        // `build..docs` 能通过 task_id 字符校验，但生成的分支含 `..`，必须 400。
+        assert!(validate_task_id("build..docs").is_ok());
+        assert!(ensure_agent_branch(&generated_branch("build..docs")).is_err());
+        assert!(ensure_agent_branch(&generated_branch("build.docs")).is_ok());
+    }
+
+    #[test]
+    fn credentials_only_go_to_https_upstreams() {
+        assert!(credential_for("https://github.com/acme/app.git", "t").is_ok());
+        let offline = credential_for("file:///tmp/upstream/acme/app.git", "t").expect("file 允许");
+        assert!(offline.is_none(), "file:// 不注入凭据");
+        assert!(credential_for("http://github.com/acme/app.git", "t").is_err());
+        assert!(credential_for("ssh://github.com/acme/app.git", "t").is_err());
+    }
+
+    #[test]
+    fn push_origin_must_match_expected_remote() {
+        let expected = "https://github.com/acme/app.git";
+        assert!(same_remote(expected, expected));
+        assert!(same_remote("https://github.com/acme/app.git/", expected));
+        assert!(!same_remote("https://evil.example/acme/app.git", expected));
+        assert!(!same_remote("https://github.com/acme/other.git", expected));
+        assert!(!same_remote("git@github.com:acme/app.git", expected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_creation_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        let root_path = std::fs::canonicalize(root.path()).expect("root canonical");
+        let outside_path = std::fs::canonicalize(outside.path()).expect("outside canonical");
+        symlink(&outside_path, root_path.join("repos")).expect("symlink");
+        let target = root_path.join("repos").join("acme");
+        assert!(create_dir_all_within(&root_path, &target).is_err());
+        assert!(!outside_path.join("acme").exists(), "不能越界建目录");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_creation_allows_symlinks_inside_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("root");
+        let root_path = std::fs::canonicalize(root.path()).expect("root canonical");
+        std::fs::create_dir_all(root_path.join("real")).expect("real");
+        symlink(root_path.join("real"), root_path.join("repos")).expect("symlink");
+        let target = root_path.join("repos").join("acme");
+        create_dir_all_within(&root_path, &target).expect("根内符号链接可用");
+        assert!(root_path.join("real").join("acme").is_dir());
     }
 }

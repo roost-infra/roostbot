@@ -13,8 +13,11 @@
 //! | `InvalidRepo` / `InvalidRequest` | 400 | （字符串 detail） |
 //! | `Unavailable` | 502 | `github_unavailable` |
 //! | `InvalidResponse` | 502 | `github_invalid_response` |
+//! | `LocalUnavailable` | 503 | （字符串 detail；本地存储故障） |
+//! | `LocalInternal` | 500 | （字符串 detail；本地凭据故障） |
 //!
-//! 502 而不是 500：上游坏了不是本服务的 bug，客户端可以重试。
+//! 502 而不是 500：上游坏了不是本服务的 bug，客户端可以重试。本地存储 / 凭据
+//! 故障（503 / 500）不能伪装成上游 502，否则调用方会误判成 GitHub 不可用。
 
 use axum::http::StatusCode;
 use roostbot_coding::CodingError;
@@ -53,6 +56,9 @@ impl From<CodingError> for ApiError {
                 message: "GitHub 回包无法解析".to_owned(),
                 detail: json!({"code": "github_invalid_response", "message": message}),
             },
+            // 这两类是本地存储 / 凭据故障，不是上游坏了：沿用读取接口原来的 503 / 500。
+            CodingError::LocalUnavailable(message) => Self::ServiceUnavailable(message),
+            CodingError::LocalInternal(message) => Self::Internal(message),
         }
     }
 }

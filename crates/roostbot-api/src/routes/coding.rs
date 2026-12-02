@@ -667,8 +667,11 @@ pub async fn cleanup_worktree(
     let root = PathBuf::from(&ws.root_path);
     let worktree = body.worktree;
     let task_worktree = worktree.clone();
-    let result =
-        run_git_task(move || roostbot_coding::git::cleanup_worktree(&root, &task_worktree)).await?;
+    let task_repo = repo.clone();
+    let result = run_git_task(move || {
+        roostbot_coding::git::cleanup_worktree(&root, &task_repo, &task_worktree)
+    })
+    .await?;
     Ok(Json(CleanupView {
         repo: repo.as_string(),
         worktree,
@@ -688,10 +691,17 @@ pub async fn commit(
     let root = PathBuf::from(&ws.root_path);
     let worktree = body.worktree;
     let task_worktree = worktree.clone();
+    let task_repo = repo.clone();
     let message = body.message;
     let paths = body.paths;
     let result = run_git_task(move || {
-        roostbot_coding::git::commit(&root, &task_worktree, &message, paths.as_deref())
+        roostbot_coding::git::commit(
+            &root,
+            &task_repo,
+            &task_worktree,
+            &message,
+            paths.as_deref(),
+        )
     })
     .await?;
     Ok(Json(CommitView {
@@ -715,8 +725,9 @@ pub async fn push(
     let root = PathBuf::from(&ws.root_path);
     let worktree = body.worktree;
     let task_worktree = worktree.clone();
-    let result =
-        run_git_task(move || roostbot_coding::git::push(&root, &task_worktree, &token)).await?;
+    let task_repo = repo.clone();
+    let git = GitWorkspace::new(state.github_git_base.clone());
+    let result = run_git_task(move || git.push(&root, &task_repo, &task_worktree, &token)).await?;
     Ok(Json(PushView {
         repo: repo.as_string(),
         worktree,
@@ -741,7 +752,13 @@ pub async fn open_pull_request(
             let worktree = body.worktree.clone().ok_or_else(|| {
                 ApiError::BadRequest("需要 head 或 worktree 来确定 PR 分支".to_owned())
             })?;
-            run_git_task(move || roostbot_coding::git::worktree_branch(&root, &worktree)).await?
+            // 只在从本地 worktree 推导 head 时要求它属于 URL 指定的仓库；显式
+            // 给了 head 的调用方不需要本地 worktree。
+            let task_repo = repo.clone();
+            run_git_task(move || {
+                roostbot_coding::git::worktree_branch(&root, &task_repo, &worktree)
+            })
+            .await?
         }
     };
     // main / master 与非 roostbot/ 分支一律拒绝（PR 只能来自任务分支）。
@@ -770,7 +787,7 @@ pub async fn open_pull_request(
         )
         .await?;
     let location = content_location(&format!(
-        "/api/v1/workspaces/{}/coding/repos/{}/{}/pull-requests/{}",
+        "/api/v1/workspaces/{}/coding/github/repos/{}/{}/pull-requests/{}",
         ws.id,
         repo.owner(),
         repo.name(),

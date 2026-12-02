@@ -114,11 +114,20 @@ impl HttpGitHubApi {
         let message = error_message(&text);
         match status.as_u16() {
             401 => Err(CodingError::Unauthorized),
-            403 if is_rate_limited(&headers) => Err(CodingError::RateLimited {
-                retry_after_secs: retry_after_secs(&headers),
-            }),
+            403 if is_rate_limited(&headers) || is_abuse_or_secondary_limit(&text) => {
+                Err(CodingError::RateLimited {
+                    retry_after_secs: retry_after_secs(&headers),
+                })
+            }
             403 => Err(CodingError::Forbidden(message)),
             404 => Err(CodingError::NotFound),
+            409 => Err(CodingError::Conflict(message)),
+            // 422 是 GitHub 的请求校验失败（如 PR 的 base 分支不存在）；少数是
+            // 反滥用限制，不能当成参数错误让调用方改请求。
+            422 if is_abuse_or_secondary_limit(&text) => Err(CodingError::RateLimited {
+                retry_after_secs: retry_after_secs(&headers),
+            }),
+            422 => Err(CodingError::InvalidRequest(message)),
             429 => Err(CodingError::RateLimited {
                 retry_after_secs: retry_after_secs(&headers),
             }),
@@ -153,6 +162,12 @@ fn is_rate_limited(headers: &HeaderMap) -> bool {
         .get("x-ratelimit-remaining")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.trim() == "0")
+}
+
+/// GitHub 把二级限流 / 反滥用也可能放在 403 / 422 的 message 里（没有限流头）。
+fn is_abuse_or_secondary_limit(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("secondary rate limit") || lower.contains("abuse") || lower.contains("spam")
 }
 
 fn retry_after_secs(headers: &HeaderMap) -> u64 {
@@ -604,5 +619,18 @@ mod tests {
         assert!(validate_path("src/lib.rs").is_ok());
         assert!(validate_path("../secret").is_err());
         assert!(validate_path("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn secondary_rate_limit_is_not_a_validation_error() {
+        assert!(is_abuse_or_secondary_limit(
+            r#"{"message":"You have exceeded a secondary rate limit"}"#
+        ));
+        assert!(is_abuse_or_secondary_limit(
+            r#"{"message":"abuse detection mechanism"}"#
+        ));
+        assert!(!is_abuse_or_secondary_limit(
+            r#"{"message":"Validation Failed","errors":[{"resource":"PullRequest"}]}"#
+        ));
     }
 }

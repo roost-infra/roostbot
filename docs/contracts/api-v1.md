@@ -388,6 +388,51 @@ server 的配置原名（例如 `gh`）。含 `__` 的条目按具体工具名�
 
 ---
 
+## 5.3 Coding 写闭环（issue #340，已实现 7 条）
+
+设计、请求字段与安全边界见 `docs/design/coding-write-loop.md`；路由清单见
+`contract/implemented-routes.json`。全部挂在
+`/v1/workspaces/{id}/coding/repos/{owner}/{repo}` 下，工作区是授权边界。
+
+| 方法 | 路径 | 请求 | 响应 | 说明 |
+|---|---|---|---|---|
+| POST | `/clone` | — | 201 `{repo, path, relative_path, branch}` + `Content-Location: .../status` | 目标已存在（含空目录）→ 409 |
+| POST | `/worktrees` | `{task_id, base_ref?, branch?}` | `{repo, path, relative_path, branch, base_ref}` | 任务级 worktree + `roostbot/` 分支 |
+| DELETE | `/worktrees` | `{worktree}` | `{repo, worktree, worktree_removed, branch_deleted}` | 只删本地 worktree/分支；可重试收敛 |
+| POST | `/commit` | `{worktree, message, paths?}` | `{repo, worktree, commit, branch}` | 显式 `paths` 只提交这些路径，保留其他暂存改动；省略才提交全部 |
+| POST | `/push` | `{worktree}` | `{repo, worktree, branch, remote}` | `origin` 必须是目标仓库；禁止 main/master；不 force push |
+| POST | `/pull-requests` | `{title, body?, base?, head?, worktree?}` | 201 `{repo, number, url, title, base, head}` + `Content-Location: .../coding/github/repos/{owner}/{repo}/pull-requests/{number}` | `head` 缺省从 worktree 推导 |
+| GET | `/status` | — | `{repo, cloned, repo_path?, branch?, worktrees[]}` | 普通目录不算已 clone |
+
+请求体校验（实现见 `crates/roostbot-coding/src/git.rs` / `github.rs`）：
+
+| 字段 | 规则 |
+|---|---|
+| `task_id` | 1..=64，只允许 `A-Za-z0-9._-`；生成的分支名还要通过分支规则（`build..docs` → 400） |
+| `branch` / `base_ref` / `base` / `head` | 合法 git ref；agent 分支必须 `roostbot/` 前缀；push / PR 的 head 不能是 main/master；`base != head` |
+| `message` | trim 后非空，≤ 10,000 字符 |
+| `paths[]` | 相对路径，无绝对路径 / `..` / `\` / `-` 前缀；显式 paths 只提交这些路径 |
+| PR `title` | trim 后非空，≤ 256 字符 |
+| PR `body` | ≤ 30,000 字符 |
+| `worktree` | 必须在 `<repo>/.roostbot/worktrees/` 下，且属于 URL 指定的仓库 |
+
+错误码（`detail` 对象 form 带 `code`）：
+
+| 状态码 | `detail.code` | 何时 |
+|---|---|---|
+| 400 | （字符串） | 分支 / task_id / path / HEAD / PR 字段非法；空提交；`http://` 上游；push 目标不符 |
+| 401 | （字符串） | GitHub token 无效或过期 |
+| 403 | `github_forbidden` | token 权限不足 |
+| 409 | `coding_conflict` | 目标已存在（重复 clone / worktree 已存在） |
+| 409 | `github_not_connected` | 工作区未连接 GitHub（固定文案「这个工作区还没有连接 GitHub」） |
+| 429 | （字符串 + `Retry-After`） | 主限流 / 二级限流 / 反滥用 |
+| 502 | `github_unavailable` | 真正的 GitHub 上游故障 |
+| 502 | `github_invalid_response` | 上游回包无法解析 |
+| 503 | （字符串） | 本地集成账号存储不可用（不是上游故障） |
+| 500 | （字符串） | 本地凭据解封失败（不是上游故障） |
+
+---
+
 ## 6. 前端必须改的行为（汇总）
 
 1. **事件消费**：从"扁平事件 + 自己拼状态"改为"按 `item_id` upsert"；`item_delta` 追加文本。
