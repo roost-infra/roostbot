@@ -48,8 +48,10 @@ fixture）。路由清单见 `contract/implemented-routes.json`。
   subsection 生效；同时强制 `http.<url>.sslVerify=true`，仓库配置不能关证书校验。
   token 不进 argv，也不写 `.git/config`。
 - **仓库本地配置**：`repo_dir` 在写操作前读取 `git config --local --name-only`，
-  拒绝 `filter.*` / `url.*` / `credential.*` / `http.*` / `include.*` / `core.sshCommand`
-  等可执行、可改写传输或证书校验的键（含 `*.pushurl`、`extensions.worktreeConfig`）。
+  拒绝 `filter.*` / `url.*` / `credential.*` / `http.*` / `include.*` / `includeIf.*` /
+  `push.*` / `core.sshCommand` 等可执行、可改写传输、推送或证书校验的键（含
+  `*.pushurl`、`extensions.worktreeConfig`）。
+- **push 选项**：显式 `--no-follow-tags`，`push.followTags` 不会把附注标签一起发布。
 - **执行面**：逐项 argv、不经 shell；`core.hooksPath=/dev/null`、
   `core.fsmonitor=false`、`--no-verify`、`--no-ext-diff`/`--no-textconv`；
   clone 带 `--no-recurse-submodules`。
@@ -74,7 +76,7 @@ fixture）。路由清单见 `contract/implemented-routes.json`。
 
 | 状态码 | `detail.code` | 何时 |
 |---|---|---|
-| 400 | （字符串） | 仓库名 / 分支名 / task_id / path / HEAD、PR 字段非法；空提交；`http://` 上游；仓库本地配置含不允许的执行 / 传输键；cleanup 缺少所有权记录。 |
+| 400 | （字符串） | 仓库名 / 分支名 / task_id / path / HEAD、PR 字段非法；空提交；`http://` 上游；仓库本地配置含不允许的执行 / 传输键；cleanup 时本地分支仍存在但缺所有权记录（worktree / 记录 / 分支都不存在则 200 幂等）。 |
 | 401 | （字符串） | GitHub token 无效或过期。 |
 | 403 | `github_forbidden` | token 权限不足以操作目标仓库。 |
 | 404 | （字符串） | GitHub 资源不存在。 |
@@ -96,8 +98,18 @@ fixture）。路由清单见 `contract/implemented-routes.json`。
 （App id / private key / installation token 刷新）由 PR #342 实现，两条路径共用
 `GitHubTokenProvider`。因此本 PR 的标题与验收范围只覆盖写闭环，不宣称 App 授权。
 
+## 已知残余风险
+
+- 配置扫描与后续 git 命令是不同进程，仓库是 agent 可写状态；扫描后配置若被
+  并发改写，仍存在 TOCTOU。当前依赖「工作区同一时间只有一个写者」的部署假设，
+  彻底隔离需要把 Git 元数据移到 agent 不可写的位置（后续工作）。
+- 任务所有权记录存放在 `<repo>/.roostbot/tasks/`，能写工作区的 agent 也能改它；
+  它是「本 API 创建」的辅助证明，不是对抗恶意 workspace 写者的安全边界。
+- commit / push 没有把请求绑定到不可变 Git 对象：提交后重新读 HEAD、推送结果由
+  git 输出决定，并发写者仍可能改变最终观测值（不改变授权范围）。
+
 ## 测试
 
 契约测试在 `apps/server/tests/api_coding_git.rs`（临时裸仓库 + 假 GitHub，全离网），
 断言状态码 + 响应体 + 关键响应头（含 `Content-Type` / `Content-Location`）。
-`roostbot-coding` 另有纯函数单测（分支/路径/凭据/符号链接越界）。
+`roostbot-coding` 另有纯函数单测（分支/路径/凭据/符号链接越界/配置拒绝/所有权记录）。

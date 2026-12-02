@@ -14,7 +14,7 @@
 //! - **输出有界**：stdout / stderr 各自限制 64 KiB；
 //! - **不 force push**：refspec 固定 `HEAD:refs/heads/<branch>`，拒绝 main / master。
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -192,7 +192,7 @@ impl GitWorkspace {
         // 先 clone 到同一父目录下的独占暂存目录，成功后再原子 rename 发布。目标
         // 只在 clone 完整成功后才出现：进程中断不会留下一个「空目标」卡住后续
         // clone，并发请求也各自写自己的暂存目录，失败清理不会碰到别人的结果。
-        let staging = parent.join(format!(".clone-{}-{}", repo.name(), short_id(repo.name())));
+        let staging = create_staging_dir(&parent, repo.name())?;
         let staging_arg = staging.to_string_lossy().into_owned();
         let output = match run_git(
             &root,
@@ -340,6 +340,13 @@ pub fn create_worktree(
             None,
             MAX_OUTPUT_BYTES,
         );
+        // `-b` 已创建分支，回滚时一并删除（未合并也要删）。
+        let _ = run_git(
+            &repo_path,
+            &["branch", "-D", &branch],
+            None,
+            MAX_OUTPUT_BYTES,
+        );
         return Err(CodingError::InvalidRequest(
             "worktree 越出工作区".to_owned(),
         ));
@@ -350,6 +357,12 @@ pub fn create_worktree(
         let _ = run_git(
             &repo_path,
             &["worktree", "remove", "--force", &path_arg],
+            None,
+            MAX_OUTPUT_BYTES,
+        );
+        let _ = run_git(
+            &repo_path,
+            &["branch", "-D", &branch],
             None,
             MAX_OUTPUT_BYTES,
         );
@@ -509,7 +522,13 @@ impl GitWorkspace {
         let refspec = format!("HEAD:refs/heads/{branch}");
         let output = run_git(
             &worktree,
-            &["push", "--no-verify", &destination, &refspec],
+            &[
+                "push",
+                "--no-verify",
+                "--no-follow-tags",
+                &destination,
+                &refspec,
+            ],
             credential,
             MAX_OUTPUT_BYTES,
         )?;
@@ -553,20 +572,7 @@ pub fn cleanup_worktree(
         if let Some(branch) = branch.as_deref() {
             ensure_agent_branch(branch)?;
         }
-        let list = run_git(
-            &repo_path,
-            &["worktree", "list", "--porcelain"],
-            None,
-            MAX_OUTPUT_BYTES,
-        )?;
-        if !list.success {
-            return Err(git_failure("git worktree list 失败", &list));
-        }
-        if list.stdout_truncated {
-            return Err(CodingError::Unavailable(
-                "git worktree list 输出超过上限".to_owned(),
-            ));
-        }
+        // 清理不使用全仓库 worktree 列表，避免列表截断时误伤单个目标的清理。
         // 只有所有权记录（创建 worktree 时落盘）与分支/路径一致时才删本地分支。
         let recorded = match branch.as_deref() {
             Some(branch) => task_record_matches(&repo_path, branch, &worktree)?,
@@ -834,6 +840,28 @@ fn canonical_root(workspace_root: &Path) -> Result<PathBuf, CodingError> {
 }
 
 /// workspace 内的 `repos/<owner>/<repo>`，且必须是 git 工作树根。
+/// clone 的暂存目录必须由本请求独占创建：`create_dir` 原子抢占，名字冲突就换
+/// 一个重试；失败清理才只可能删到自己的目录。
+const STAGING_CREATE_ATTEMPTS: u32 = 8;
+
+fn create_staging_dir(parent: &Path, name: &str) -> Result<PathBuf, CodingError> {
+    for attempt in 0..STAGING_CREATE_ATTEMPTS {
+        let candidate = parent.join(format!(".clone-{name}-{}-{attempt}", short_id(name)));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => {
+                return Err(CodingError::Unavailable(
+                    "创建 clone 暂存目录失败".to_owned(),
+                ));
+            }
+        }
+    }
+    Err(CodingError::Unavailable(
+        "clone 暂存目录名称冲突".to_owned(),
+    ))
+}
+
 fn repo_dir(root: &Path, repo: &RepoSlug) -> Result<PathBuf, CodingError> {
     let path = root.join("repos").join(repo.owner()).join(repo.name());
     let path = std::fs::canonicalize(&path).map_err(|_| {
@@ -871,27 +899,32 @@ fn resolve_worktree(root: &Path, repo: &RepoSlug, raw: &str) -> Result<PathBuf, 
             "worktree 必须落在工作区内".to_owned(),
         ));
     }
-    let relative = canonical
-        .strip_prefix(root)
-        .map_err(|_| CodingError::InvalidRequest("worktree 必须落在工作区内".to_owned()))?;
-    if !is_managed_path(relative) {
+    let repo_path = repo_dir(root, repo)?;
+    let relative = canonical.strip_prefix(&repo_path).map_err(|_| {
+        CodingError::InvalidRequest(
+            "只允许操作该仓库 .roostbot/worktrees/ 下的任务工作树".to_owned(),
+        )
+    })?;
+    // 必须是 URL 仓库自己的 `<repo>/.roostbot/worktrees/` 后代，不能是工作区
+    // 其他位置同名目录里的 worktree。
+    let managed = Path::new(MANAGED_DIR).join(WORKTREES_DIR);
+    if !relative.starts_with(&managed) {
         return Err(CodingError::InvalidRequest(
-            "只允许操作 .roostbot/worktrees/ 下的任务工作树".to_owned(),
+            "只允许操作该仓库 .roostbot/worktrees/ 下的任务工作树".to_owned(),
         ));
     }
     ensure_git_toplevel(&canonical)?;
-    ensure_worktree_belongs_to(root, repo, &canonical)?;
+    ensure_worktree_belongs_to(&repo_path, repo, &canonical)?;
     Ok(canonical)
 }
 
 /// worktree 的 git 公共目录必须正好是 URL 指定仓库的 `.git`。
 fn ensure_worktree_belongs_to(
-    root: &Path,
+    repo_path: &Path,
     repo: &RepoSlug,
     worktree: &Path,
 ) -> Result<(), CodingError> {
-    let expected_repo = repo_dir(root, repo)?;
-    let expected_git = std::fs::canonicalize(expected_repo.join(".git"))
+    let expected_git = std::fs::canonicalize(repo_path.join(".git"))
         .map_err(|_| CodingError::Unavailable("仓库 .git 目录不可用".to_owned()))?;
     let common = run_git(
         worktree,
@@ -1035,6 +1068,8 @@ fn is_denied_config_key(key: &str) -> bool {
         "credential.",
         "http.",
         "include.",
+        "includeif.",
+        "push.",
         "gpg.",
         "merge.",
         "protocol.",
@@ -1169,9 +1204,28 @@ fn write_task_record(
     let payload = serde_json::json!({
         "branch": branch,
         "path": worktree.to_string_lossy(),
-    });
-    std::fs::write(&path, payload.to_string())
-        .map_err(|_| CodingError::Unavailable("无法记录任务 worktree".to_owned()))
+    })
+    .to_string();
+    // 独占创建（O_EXCL，不跟随末级符号链接）：仓库里的 `.roostbot/tasks/<hash>.json`
+    // 可能被换成指向工作区外的链接，不能顺着它写。已存在时先删链接/旧记录再重试。
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                return file
+                    .write_all(payload.as_bytes())
+                    .map_err(|_| CodingError::Unavailable("无法记录任务 worktree".to_owned()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(_) => break,
+        }
+    }
+    Err(CodingError::Unavailable("无法记录任务 worktree".to_owned()))
 }
 
 fn read_task_record(
@@ -1595,6 +1649,36 @@ mod tests {
     }
 
     #[test]
+    fn conditional_config_includes_are_rejected() {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let repo = root.join("repos").join("acme").join("app");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let status = Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .current_dir(&repo)
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        let status = Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "config",
+                "--local",
+                "includeIf.gitdir:/nonexistent/.path",
+                "/tmp/untrusted-git-config",
+            ])
+            .status()
+            .expect("git config");
+        assert!(status.success());
+        assert!(
+            ensure_safe_repo_config(&repo).is_err(),
+            "includeIf 必须被拒绝"
+        );
+    }
+
+    #[test]
     fn task_record_binds_branch_to_worktree() {
         let root = tempfile::tempdir().expect("root");
         let root = std::fs::canonicalize(root.path()).expect("canonical");
@@ -1619,6 +1703,36 @@ mod tests {
         );
         remove_task_record(&repo, "roostbot/t-1/abcd");
         assert!(!task_record_path(&repo, "roostbot/t-1/abcd").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_record_write_does_not_follow_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("root");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let repo = root.join("repos").join("acme").join("app");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, "keep").expect("outside");
+        let branch = "roostbot/t-1/abcd";
+        let record = task_record_path(&repo, branch);
+        std::fs::create_dir_all(record.parent().expect("parent")).expect("tasks");
+        symlink(&outside, &record).expect("symlink");
+        write_task_record(
+            &root,
+            &repo,
+            branch,
+            &repo.join(".roostbot/worktrees").join(branch),
+        )
+        .expect("写记录");
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("outside 未变"),
+            "keep",
+            "记录写入不能跟随符号链接覆盖外部文件"
+        );
+        assert!(record.is_file(), "记录应替换符号链接");
     }
 
     #[cfg(unix)]

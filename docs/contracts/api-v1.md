@@ -400,9 +400,10 @@ server 的配置原名（例如 `gh`）。含 `__` 的条目按具体工具名�
 | POST | `/worktrees` | `{task_id, base_ref?, branch?}` | `{repo, path, relative_path, branch, base_ref}` | 任务级 worktree + `roostbot/` 分支 |
 | DELETE | `/worktrees` | `{worktree}` | `{repo, worktree, worktree_removed, branch_deleted}` | 只删本地 worktree/分支；可重试收敛 |
 | POST | `/commit` | `{worktree, message, paths?}` | `{repo, worktree, commit, branch}` | 显式 `paths` 只提交这些路径，保留其他暂存改动；省略才提交全部 |
-| POST | `/push` | `{worktree}` | `{repo, worktree, branch, remote}` | `origin` 必须是目标仓库；禁止 main/master；不 force push |
+| POST | `/push` | `{worktree}` | `{repo, worktree, branch, remote}` | 推送目标由 Git 基地址 + URL 仓库标识构造；不读取本地 remote；禁止 main/master、不 force push、不自动推标签 |
 | POST | `/pull-requests` | `{title, body?, base?, head?, worktree?}` | 201 `{repo, number, url, title, base, head}` + `Content-Location: .../coding/github/repos/{owner}/{repo}/pull-requests/{number}` | `head` 缺省从 worktree 推导 |
 | GET | `/status` | — | `{repo, cloned, repo_path?, branch?, worktrees[]}` | 普通目录不算已 clone |
+| DELETE 说明 | `/worktrees` | — | — | worktree / 所有权记录 / 本地分支都不存在 → 200 且两个标志为 false；仅本地分支还在但缺记录 → 400 |
 
 请求体校验（实现见 `crates/roostbot-coding/src/git.rs` / `github.rs`）：
 
@@ -420,7 +421,7 @@ server 的配置原名（例如 `gh`）。含 `__` 的条目按具体工具名�
 
 | 状态码 | `detail.code` | 何时 |
 |---|---|---|
-| 400 | （字符串） | 分支 / task_id / path / HEAD / PR 字段非法；空提交；`http://` 上游；仓库本地配置含不允许的执行/传输键；cleanup 缺少所有权记录 |
+| 400 | （字符串） | 分支 / task_id / path / HEAD / PR 字段非法；空提交；`http://` 上游；仓库本地配置含不允许的执行/传输键；cleanup 时本地分支仍存在但缺所有权记录（三者都不存在则 200 幂等） |
 | 401 | （字符串） | GitHub token 无效或过期 |
 | 403 | `github_forbidden` | token 权限不足 |
 | 409 | `coding_conflict` | 目标已存在（重复 clone / worktree 已存在） |

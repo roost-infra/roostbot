@@ -723,6 +723,13 @@ async fn cleanup_without_task_record_refuses_unknown_branch() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("所有权记录"),
+        "拒绝原因应明确是缺少所有权记录，而不是通用 400: {body}"
+    );
     let output = Command::new("git")
         .args([
             "--git-dir",
