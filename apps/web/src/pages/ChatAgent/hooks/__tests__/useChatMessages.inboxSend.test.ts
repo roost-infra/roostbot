@@ -31,6 +31,7 @@ vi.mock('../../utils/api', async () => (await import('./chatHookHarness')).apiMo
 import {
   getWorkflowStatus,
   reconnectToWorkflowStream,
+  replayThreadHistory,
   sendChatMessageStream,
   watchThread,
 } from '../../utils/api';
@@ -38,6 +39,7 @@ import { useChatMessages } from '../useChatMessages';
 
 const mockStatus = getWorkflowStatus as Mock;
 const mockReconnect = reconnectToWorkflowStream as Mock;
+const mockReplay = replayThreadHistory as Mock;
 const mockSendStream = sendChatMessageStream as Mock;
 const mockWatch = watchThread as Mock;
 
@@ -150,5 +152,74 @@ describe('useChatMessages: a send the inbox took follows the run that consumes i
 
     expect(mockWatch).not.toHaveBeenCalled();
     await waitFor(() => expect(hook.result.current.isLoading).toBe(true));
+  });
+
+  it('settles a send whose run finished before the status could be confirmed', async () => {
+    const hook = await mount();
+    mockSendStream.mockResolvedValue(queuedResult('steered'));
+    const watchAbort = new AbortController();
+    mockWatch.mockImplementation(() => ({ abort: watchAbort }));
+    await act(async () => {
+      await hook.result.current.handleSendMessage('go on');
+    });
+    await waitFor(() => expect(mockWatch).toHaveBeenCalledTimes(1));
+    const onStarted = mockWatch.mock.calls[0][1] as (p: { run_id?: string }) => Promise<void>;
+    const replaysBefore = mockReplay.mock.calls.length;
+
+    // /watch announced the run, but by the time the view reads /status the
+    // run is over: nothing reconnectable, and no second wake is coming.
+    mockStatus.mockResolvedValue({
+      can_reconnect: false,
+      status: 'completed',
+      run_id: null,
+      active_tasks: [],
+    });
+    await act(async () => {
+      await onStarted({ run_id: 'run-done' });
+      await flush();
+    });
+
+    // The follow stops (no stale watch), does not attach, settles the loading
+    // state the queued branch left, and reloads the transcript that holds the
+    // run's reply in place of the optimistic bubbles.
+    await waitFor(() => expect(watchAbort.signal.aborted).toBe(true));
+    expect(mockReconnect).not.toHaveBeenCalled();
+    await waitFor(() => expect(hook.result.current.isLoading).toBe(false));
+    await waitFor(() => expect(mockReplay.mock.calls.length).toBeGreaterThan(replaysBefore));
+  });
+
+  it('retries a failed status read instead of waiting for another wake', async () => {
+    const hook = await mount();
+    mockSendStream.mockResolvedValue(queuedResult('steered'));
+    const watchAbort = new AbortController();
+    mockWatch.mockImplementation(() => ({ abort: watchAbort }));
+    await act(async () => {
+      await hook.result.current.handleSendMessage('go on');
+    });
+    await waitFor(() => expect(mockWatch).toHaveBeenCalledTimes(1));
+    const onStarted = mockWatch.mock.calls[0][1] as (p: { run_id?: string }) => Promise<void>;
+
+    // The wake named a live run; the first status read fails transiently.
+    // `/watch` will not announce that run again, so the follow itself must
+    // retry rather than leave the reply unshown.
+    mockStatus
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValue({
+        can_reconnect: true,
+        status: 'running',
+        run_id: 'run-live',
+        active_tasks: [],
+      });
+    mockReconnect.mockResolvedValue({ disconnected: false, aborted: false });
+
+    await act(async () => {
+      await onStarted({ run_id: 'run-live' });
+      await flush();
+    });
+
+    await waitFor(() => expect(mockReconnect).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    expect(mockReconnect.mock.calls[0][0]).toBe('th-1');
+    expect(mockReconnect.mock.calls[0][1]).toBe('run-live');
+    await waitFor(() => expect(hook.result.current.isLoading).toBe(false));
   });
 });

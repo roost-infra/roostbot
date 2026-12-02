@@ -1157,6 +1157,14 @@ export function useChatMessages(
    * POST carries no Content-Location. Follow `/watch` until the run that
    * consumes it starts, then attach to that run. Without this the caller
    * finalized an empty bubble and the server's eventual answer was invisible.
+   *
+   * The wake is handed straight to the reconnect loop rather than
+   * pre-validated here: that loop retries a `/status` read that fails (a
+   * transient failure must not lose the one wake `/watch` sends for a run),
+   * and when the run is already over (a very fast turn, or another run took
+   * the thread since) it settles this send by loading the persisted
+   * transcript. Returning here instead leaves the send pending with no reader
+   * and no further wake to recover it.
    */
   const followQueuedSend = (threadId: string, assistantMessageId: string, signal: AbortSignal): void => {
     if (!threadId || threadId === '__default__') return;
@@ -1169,16 +1177,9 @@ export function useChatMessages(
       async (payload) => {
         const runId = payload?.run_id ?? null;
         if (!runId || runId === baseline || wasStoppedRef.current) return;
-        try {
-          const status = await getWorkflowStatus(threadId);
-          if (!status.can_reconnect || status.run_id !== runId) return;
-          stop();
-          latchRun(runId);
-          await attemptReconnectAfterDisconnect(assistantMessageId, { rendered: false });
-        } catch {
-          // /watch already retries transient closes; a status read that fails
-          // here leaves the watch armed for the next run.
-        }
+        stop();
+        latchRun(runId);
+        await attemptReconnectAfterDisconnect(assistantMessageId, { rendered: false });
       },
     );
   };
