@@ -10,8 +10,19 @@
 //!   `iss = app_id`；每次换 token 时现签。
 //! - **installation token 缓存**：按 installation id 缓存，过期前 5 分钟刷新。
 //!   缓存只在进程内，进程重启后重新签发是预期行为。
-//! - **repo 级校验**：连接时用 installation token 调 `GET /repos/{owner}/{repo}`，
-//!   403 表示这个安装没有该仓库的权限；不把"安装存在"当成"仓库可访问"。
+//! - **installation 归属**：连接时用 `GET /repos/{owner}/{repo}/installation`
+//!   反查仓库所属 installation 并比较 id。**不能**用 installation token 的
+//!   `GET /repos/{owner}/{repo}` 成功当归属证明——公开仓库即使不在安装范围
+//!   也能读成功；该调用只用来区分"有读权限"与 403。仓库权限用 PR 列表接口
+//!   确认（`Pull requests: read`，只有 metadata 读权限不够）。
+//! - **受信 installation**：App 凭据是部署级的，连接只接受部署配置里列出的
+//!   installation（默认拒绝），否则任意登录用户都能把别的租户的 installation
+//!   绑到自己的工作区。
+//! - **凭据不走明文**：`ROOSTBOT_GITHUB_API_BASE_URL` 是明文 `http://` 且
+//!   主机不是回环 IP 字面量时拒绝发送 App JWT / installation token（契约测试
+//!   的本地假上游只用 `127.0.0.1` / `::1`；需要解析的主机名一律拒绝）。该规则
+//!   与只读 PR / 评论客户端共用（PAT / installation token 一视同仁）。回环
+//!   明文客户端 `.no_proxy()` 强制直连，客户端构造失败按配置错误处理。
 //!
 //! 传输层是 trait（[`GitHubAppTransport`]）：契约测试注入假实现，离网断言
 //! JWT 头/claims、缓存刷新与权限错误；生产实现是 [`HttpGitHubAppTransport`]。
@@ -31,7 +42,9 @@ use serde_json::Value;
 use crate::CodingError;
 use crate::RepoSlug;
 use crate::github::{
-    API_BASE_URL_ENV, DEFAULT_API_BASE_URL, error_message, is_rate_limited, retry_after_secs,
+    API_BASE_URL_ENV, DEFAULT_API_BASE_URL, base_url_allows_credentials, error_message,
+    is_loopback_http_base, is_rate_limited, is_secondary_rate_limited,
+    looks_like_secondary_rate_limit, retry_after_secs,
 };
 
 /// GitHub App id（部署配置）。
@@ -40,6 +53,12 @@ pub const APP_ID_ENV: &str = "ROOSTBOT_GITHUB_APP_ID";
 pub const APP_PRIVATE_KEY_ENV: &str = "ROOSTBOT_GITHUB_APP_PRIVATE_KEY";
 /// GitHub App 私钥 PEM 文件路径（与 [`APP_PRIVATE_KEY_ENV`] 二选一）。
 pub const APP_PRIVATE_KEY_PATH_ENV: &str = "ROOSTBOT_GITHUB_APP_PRIVATE_KEY_PATH";
+/// 部署信任的 installation id 列表（逗号分隔）。
+///
+/// App 凭据是部署级的：连接只接受这个列表里的 installation，未配置 = 关闭
+/// App 连接入口（[`CodingError::AppConfig`] → 503 `github_app_unconfigured`）。
+/// 这是单受信租户的代码约束，不能只靠部署约定。
+pub const INSTALLATION_IDS_ENV: &str = "ROOSTBOT_GITHUB_APP_INSTALLATION_IDS";
 
 /// JWT 回拨：防本机时钟略快导致 GitHub 认为 `iat` 在未来。
 const JWT_BACKDATE_SECS: i64 = 60;
@@ -102,10 +121,12 @@ pub trait GitHubAppTransport: Send + Sync + fmt::Debug {
         repo: &RepoSlug,
     ) -> Result<Installation, CodingError>;
 
-    /// `GET /repos/{owner}/{repo}`（Authorization: Bearer installation token）。
+    /// `GET /repos/{owner}/{repo}/pulls?per_page=1`（Bearer installation token）。
     ///
-    /// 成功即代表该 installation 至少能读这个仓库；403 表示安装里没有该仓库
-    /// 或权限不足。
+    /// 用 PR 列表验证**产品真正需要的** `Pull requests: read` 权限：只有
+    /// `Metadata: read` 的 installation 读 `GET /repos/{owner}/{repo}` 也会成功，
+    /// 但 PR 列表会 403。该调用同样**不能**证明仓库归属——归属证明用
+    /// [`Self::installation_for_repo`] 反查并比较 installation id。
     async fn check_repository(&self, token: &str, repo: &RepoSlug) -> Result<(), CodingError>;
 }
 
@@ -116,6 +137,8 @@ pub trait GitHubAppTransport: Send + Sync + fmt::Debug {
 pub struct GitHubAppConfig {
     pub app_id: u64,
     private_key_pem: String,
+    /// 部署信任的 installation id；空 = 不开放 app 连接（默认拒绝）。
+    installation_ids: Vec<u64>,
 }
 
 impl fmt::Debug for GitHubAppConfig {
@@ -123,13 +146,20 @@ impl fmt::Debug for GitHubAppConfig {
         f.debug_struct("GitHubAppConfig")
             .field("app_id", &self.app_id)
             .field("private_key_pem", &"<redacted>")
+            .field("installation_ids", &self.installation_ids)
             .finish()
     }
 }
 
 impl GitHubAppConfig {
     /// 校验私钥形状后构造。错误消息不含私钥内容。
+    ///
+    /// 默认没有受信 installation（app 连接入口关闭）；部署配置用
+    /// [`Self::with_installation_ids`] 或 [`Self::from_env`] 设置。
     pub fn new(app_id: u64, private_key_pem: impl Into<String>) -> Result<Self, CodingError> {
+        if app_id == 0 {
+            return Err(CodingError::AppConfig(format!("{APP_ID_ENV} 必须是正整数")));
+        }
         let private_key_pem = normalize_pem(&private_key_pem.into());
         EncodingKey::from_rsa_pem(private_key_pem.as_bytes()).map_err(|_| {
             CodingError::AppConfig("GitHub App 私钥无效（需要 PEM 编码的 RSA 私钥）".to_owned())
@@ -137,10 +167,23 @@ impl GitHubAppConfig {
         Ok(Self {
             app_id,
             private_key_pem,
+            installation_ids: Vec::new(),
         })
     }
 
-    /// 从环境读取。两项都缺失返回 `None`；只配一半是配置错误。
+    /// 指定部署信任的 installation id（去重、保持顺序）。
+    #[must_use]
+    pub fn with_installation_ids(mut self, ids: impl IntoIterator<Item = u64>) -> Self {
+        self.installation_ids.clear();
+        for id in ids {
+            if id > 0 && !self.installation_ids.contains(&id) {
+                self.installation_ids.push(id);
+            }
+        }
+        self
+    }
+
+    /// 从环境读取。三项 App 凭据都缺失返回 `None`；只配一半是配置错误。
     pub fn from_env() -> Result<Option<Self>, CodingError> {
         let app_id = non_empty_env(APP_ID_ENV);
         let direct_key = non_empty_env(APP_PRIVATE_KEY_ENV);
@@ -154,6 +197,10 @@ impl GitHubAppConfig {
         let app_id = raw_app_id
             .parse::<u64>()
             .map_err(|_| CodingError::AppConfig(format!("{APP_ID_ENV} 必须是正整数")))?;
+        let installation_ids = match non_empty_env(INSTALLATION_IDS_ENV) {
+            Some(raw) => parse_installation_ids(&raw)?,
+            None => Vec::new(),
+        };
 
         let private_key = match (direct_key, key_path) {
             (Some(key), _) => key,
@@ -169,8 +216,34 @@ impl GitHubAppConfig {
                 )));
             }
         };
-        Self::new(app_id, private_key).map(Some)
+        Self::new(app_id, private_key)
+            .map(|config| config.with_installation_ids(installation_ids))
+            .map(Some)
     }
+}
+
+/// 解析 `ROOSTBOT_GITHUB_APP_INSTALLATION_IDS`：逗号分隔的正整数。
+fn parse_installation_ids(raw: &str) -> Result<Vec<u64>, CodingError> {
+    let mut ids = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let id = part
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| {
+                CodingError::AppConfig(format!(
+                    "{INSTALLATION_IDS_ENV} 必须是逗号分隔的正整数（installation id）"
+                ))
+            })?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -223,6 +296,8 @@ pub struct GitHubAppAuth {
     transport: Arc<dyn GitHubAppTransport>,
     cache: Mutex<HashMap<u64, CachedToken>>,
     clock: Arc<dyn Clock>,
+    /// 部署信任的 installation id；空 = 不开放 app 连接（默认拒绝）。
+    installation_ids: Vec<u64>,
 }
 
 impl fmt::Debug for GitHubAppAuth {
@@ -234,6 +309,7 @@ impl fmt::Debug for GitHubAppAuth {
             .field("transport", &self.transport)
             .field("cached_installations", &cached)
             .field("clock", &self.clock)
+            .field("installation_ids", &self.installation_ids)
             .finish()
     }
 }
@@ -248,6 +324,7 @@ impl GitHubAppAuth {
         let GitHubAppConfig {
             app_id,
             private_key_pem,
+            installation_ids,
         } = config;
         let key = EncodingKey::from_rsa_pem(private_key_pem.as_bytes()).map_err(|_| {
             CodingError::AppConfig("GitHub App 私钥无效（需要 PEM 编码的 RSA 私钥）".to_owned())
@@ -258,6 +335,7 @@ impl GitHubAppAuth {
             transport,
             cache: Mutex::new(HashMap::new()),
             clock,
+            installation_ids,
         })
     }
 
@@ -273,6 +351,18 @@ impl GitHubAppAuth {
     #[must_use]
     pub fn app_id(&self) -> u64 {
         self.app_id
+    }
+
+    /// 部署是否配置了受信 installation；空 = app 连接入口关闭。
+    #[must_use]
+    pub fn has_trusted_installations(&self) -> bool {
+        !self.installation_ids.is_empty()
+    }
+
+    /// 该 installation 是否在部署受信列表里。
+    #[must_use]
+    pub fn is_installation_trusted(&self, installation_id: u64) -> bool {
+        self.installation_ids.contains(&installation_id)
     }
 
     /// 签发 App JWT（RS256）。仅供换 token / 查 installation 使用。
@@ -333,14 +423,32 @@ impl GitHubAppAuth {
         self.transport.installation_for_repo(&jwt, repo).await
     }
 
-    /// 用 installation token 校验仓库可访问性（403 = 安装没有该仓库权限）。
+    /// 用 installation token 校验 PR 读取能力（调 PR 列表接口，403 = 权限不足）。
+    ///
+    /// 401 表示 token 已被 GitHub 撤销：清掉缓存条目，下一次重新签发
+    /// （installation 仍有效时 GitHub 会给出新 token，不能让旧 token 卡住）。
     pub async fn check_repository(
         &self,
         installation_id: u64,
         repo: &RepoSlug,
     ) -> Result<(), CodingError> {
         let token = self.installation_token(installation_id).await?;
-        self.transport.check_repository(&token, repo).await
+        match self.transport.check_repository(&token, repo).await {
+            Ok(()) => Ok(()),
+            Err(CodingError::Unauthorized) => {
+                let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+                // 只删本次被拒的 token：并发请求可能已经换并缓存了新 token，
+                // 按 installation_id 无条件删除会把新 token 也丢掉。
+                if cache
+                    .get(&installation_id)
+                    .is_some_and(|entry| entry.token == token)
+                {
+                    cache.remove(&installation_id);
+                }
+                Err(CodingError::Unauthorized)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -356,7 +464,9 @@ struct AppClaims {
 /// 真实 GitHub App HTTP 客户端。`Debug` 只有基地址。
 #[derive(Debug, Clone)]
 pub struct HttpGitHubAppTransport {
-    client: reqwest::Client,
+    /// 构建失败时为 `None`：`call` 返回配置错误，不回退到默认客户端
+    /// （默认客户端会继承远程代理，可能把凭据发到代理）。
+    client: Option<reqwest::Client>,
     base_url: String,
 }
 
@@ -374,11 +484,14 @@ impl HttpGitHubAppTransport {
         } else {
             base_url
         };
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .timeout(TIMEOUT)
-            .user_agent("roostbot-coding")
-            .build()
-            .unwrap_or_default();
+            .user_agent("roostbot-coding");
+        if is_loopback_http_base(&base_url) {
+            // 明文回环上游必须直连：远程代理会把 Bearer 凭据转发出去。
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().ok();
         Self { client, base_url }
     }
 
@@ -401,8 +514,18 @@ impl HttpGitHubAppTransport {
         if bearer.trim().is_empty() {
             return Err(CodingError::Unauthorized);
         }
-        let response = self
-            .client
+        if !base_url_allows_credentials(&self.base_url) {
+            let base_url = &self.base_url;
+            return Err(CodingError::AppConfig(format!(
+                "{API_BASE_URL_ENV} 必须使用 HTTPS；明文 HTTP 只允许回环 IP 字面量（当前 {base_url}）"
+            )));
+        }
+        let Some(client) = self.client.as_ref() else {
+            return Err(CodingError::AppConfig(
+                "GitHub App HTTP 客户端构造失败".to_owned(),
+            ));
+        };
+        let response = client
             .request(method, format!("{}{}", self.base_url, path))
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {bearer}"))
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -430,9 +553,14 @@ impl HttpGitHubAppTransport {
         let message = error_message(&text);
         match status.as_u16() {
             401 => Err(CodingError::Unauthorized),
-            403 if is_rate_limited(&headers) => Err(CodingError::RateLimited {
-                retry_after_secs: retry_after_secs(&headers),
-            }),
+            403 if is_rate_limited(&headers)
+                || is_secondary_rate_limited(&headers)
+                || looks_like_secondary_rate_limit(&message) =>
+            {
+                Err(CodingError::RateLimited {
+                    retry_after_secs: retry_after_secs(&headers),
+                })
+            }
             403 => Err(CodingError::Forbidden(message)),
             404 => Err(CodingError::NotFound),
             429 => Err(CodingError::RateLimited {
@@ -542,11 +670,12 @@ impl GitHubAppTransport for HttpGitHubAppTransport {
     }
 
     async fn check_repository(&self, token: &str, repo: &RepoSlug) -> Result<(), CodingError> {
+        // 用 PR 列表确认 Pull requests: read；只读仓库元数据不够。
         let _ = self
             .call(
                 token,
                 Method::GET,
-                &format!("/repos/{}/{}", repo.owner(), repo.name()),
+                &format!("/repos/{}/{}/pulls?per_page=1", repo.owner(), repo.name()),
             )
             .await?;
         Ok(())
@@ -763,6 +892,28 @@ D9B8bE0R/MR+PF+jLPf2Tlc=
         assert!(matches!(err, CodingError::NotFound));
     }
 
+    #[tokio::test]
+    async fn unauthorized_check_invalidates_cached_token() {
+        let transport = FakeTransport::with_ttl(3_600);
+        let clock = FixedClock::new(1_700_000_000);
+        let app = auth(clock, Arc::clone(&transport));
+        let repo = RepoSlug::parse("acme/private").expect("repo");
+        *transport
+            .repo_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(CodingError::Unauthorized);
+
+        let err = app
+            .check_repository(42, &repo)
+            .await
+            .expect_err("401 必须报错");
+        assert!(matches!(err, CodingError::Unauthorized));
+
+        // 缓存条目应已清掉：下一次换 token 必须重新请求 GitHub。
+        let _ = app.installation_token(42).await.expect("重新换 token");
+        assert_eq!(transport.token_calls.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn config_debug_redacts_private_key() {
         let config = GitHubAppConfig::new(7, TEST_RSA_KEY).expect("配置");
@@ -779,5 +930,89 @@ D9B8bE0R/MR+PF+jLPf2Tlc=
             "-----BEGIN\nKEY-----"
         );
         assert!(GitHubAppConfig::new(7, "not a pem").is_err());
+    }
+
+    #[test]
+    fn app_id_zero_is_rejected() {
+        assert!(GitHubAppConfig::new(0, TEST_RSA_KEY).is_err());
+    }
+
+    #[test]
+    fn installation_ids_env_parser_accepts_comma_separated_positive_integers() {
+        assert_eq!(
+            parse_installation_ids("42, 7,,42").expect("解析"),
+            vec![42, 7]
+        );
+        assert!(parse_installation_ids("42,x").is_err());
+        assert!(parse_installation_ids("0").is_err());
+        assert!(parse_installation_ids("").expect("空 = 未配置").is_empty());
+    }
+
+    #[test]
+    fn trusted_installations_default_to_deny_and_are_configurable() {
+        let clock: Arc<dyn Clock> = FixedClock::new(1_700_000_000);
+        let config = GitHubAppConfig::new(7, TEST_RSA_KEY).expect("配置");
+        let app = GitHubAppAuth::new(config, FakeTransport::with_ttl(3_600), Arc::clone(&clock))
+            .expect("授权");
+        assert!(
+            !app.has_trusted_installations(),
+            "默认不信任任何 installation"
+        );
+        assert!(!app.is_installation_trusted(42));
+
+        let config = GitHubAppConfig::new(7, TEST_RSA_KEY)
+            .expect("配置")
+            .with_installation_ids([42, 42, 7]);
+        let app = GitHubAppAuth::new(config, FakeTransport::with_ttl(3_600), Arc::clone(&clock))
+            .expect("授权");
+        assert!(app.has_trusted_installations());
+        assert!(app.is_installation_trusted(42));
+        assert!(app.is_installation_trusted(7));
+        assert!(!app.is_installation_trusted(9));
+    }
+
+    #[test]
+    fn app_credentials_are_only_sent_to_https_or_loopback_ip_literal_http() {
+        assert!(base_url_allows_credentials("https://api.github.com"));
+        assert!(base_url_allows_credentials(
+            "https://ghe.example.com/api/v3"
+        ));
+        assert!(base_url_allows_credentials("http://127.0.0.1:18080"));
+        assert!(base_url_allows_credentials("http://[::1]:18080"));
+        // 需要解析的主机名不接受：hosts / DNS 可能把它指到非回环地址。
+        assert!(!base_url_allows_credentials("http://localhost:18080"));
+        assert!(!base_url_allows_credentials("http://foo.localhost:18080"));
+        assert!(!base_url_allows_credentials(
+            "http://127.0.0.1.nip.io:18080"
+        ));
+        assert!(!base_url_allows_credentials(
+            "http://ghe.example.com/api/v3"
+        ));
+        assert!(!base_url_allows_credentials("http://10.0.0.8"));
+        assert!(!base_url_allows_credentials("ftp://127.0.0.1"));
+        assert!(!base_url_allows_credentials("not a url"));
+    }
+
+    #[test]
+    fn loopback_plaintext_upstream_is_detected_for_no_proxy() {
+        assert!(is_loopback_http_base("http://127.0.0.1:18080"));
+        assert!(is_loopback_http_base("http://[::1]:18080"));
+        assert!(!is_loopback_http_base("https://127.0.0.1:18080"));
+        assert!(!is_loopback_http_base("http://localhost:18080"));
+        assert!(!is_loopback_http_base("http://ghe.example.com/api/v3"));
+    }
+
+    #[tokio::test]
+    async fn call_refuses_plaintext_non_loopback_before_sending_credentials() {
+        let transport = HttpGitHubAppTransport::new("http://ghe.example.com/api/v3");
+        let err = transport
+            .call("app-jwt", Method::GET, "/app/installations/1")
+            .await
+            .expect_err("明文非回环必须拒绝");
+        assert!(matches!(err, CodingError::AppConfig(_)));
+        assert!(
+            !format!("{err}").contains("app-jwt"),
+            "错误消息不能泄露凭据"
+        );
     }
 }

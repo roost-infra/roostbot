@@ -114,6 +114,52 @@ pub enum IntegrationStoreError {
     Unavailable(String),
 }
 
+/// 合并 app 连接的 `meta.repos`（[`IntegrationStore::upsert_app_connection`]
+/// 在存储层原子写入时用；纯函数，两种实现共用同一语义）。
+///
+/// - 既有行不是同 installation 的 app 连接 → 直接用 `incoming`（换 installation
+///   或从 PAT 切 app）。
+/// - 同 installation 且 `add_repo = Some(repo)`：既有范围为空（全仓）保持空；
+///   否则把 `repo` 并进范围（大小写不敏感、去重）。
+/// - 同 installation 且 `add_repo = None`：显式连接整个 installation，范围清空。
+///
+/// `incoming` 是调用方按"新连接"算好的 meta（`repos` = `[repo]` 或 `[]`）。
+fn merge_app_meta(existing: Option<&Value>, incoming: &Value, add_repo: Option<&str>) -> Value {
+    let mut merged = incoming.clone();
+    let Some(existing) = existing else {
+        return merged;
+    };
+    let same_app = existing.get("mode").and_then(Value::as_str) == Some("app")
+        && incoming.get("mode").and_then(Value::as_str) == Some("app");
+    let same_installation = existing.get("installation_id").and_then(Value::as_u64)
+        == incoming.get("installation_id").and_then(Value::as_u64);
+    if !same_app || !same_installation {
+        return merged;
+    }
+    let existing_repos: Vec<&str> = existing
+        .get("repos")
+        .and_then(Value::as_array)
+        .map(|repos| repos.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let repos: Vec<String> = match add_repo {
+        // 显式连接整个 installation：范围清空（空 = 全仓）。
+        None => Vec::new(),
+        // 已有连接是「全仓」：再加指定仓库不能把范围收窄成单仓。
+        Some(_) if existing_repos.is_empty() => Vec::new(),
+        Some(repo) => {
+            let mut repos: Vec<String> = existing_repos.iter().map(|r| (*r).to_owned()).collect();
+            if !repos.iter().any(|known| known.eq_ignore_ascii_case(repo)) {
+                repos.push(repo.to_owned());
+            }
+            repos
+        }
+    };
+    if let Some(meta) = merged.as_object_mut() {
+        meta.insert("repos".to_owned(), serde_json::json!(repos));
+    }
+    merged
+}
+
 /// 集成账号存储接口。实现见 [`MemoryIntegrationStore`] 与 [`PgIntegrationStore`]。
 #[async_trait]
 pub trait IntegrationStore: Send + Sync + std::fmt::Debug {
@@ -136,6 +182,18 @@ pub trait IntegrationStore: Send + Sync + std::fmt::Debug {
     async fn upsert(
         &self,
         account: NewIntegrationAccount,
+    ) -> Result<IntegrationAccount, IntegrationStoreError>;
+
+    /// app 连接写入：同一 installation 的仓库范围在存储层**原子合并**。
+    ///
+    /// `add_repo` 是本次要追加的仓库；`None` 表示显式连接整个 installation
+    /// （范围清空）。不同 installation / 非 app 行按覆盖处理。合并语义见
+    /// [`merge_app_meta`]；实现必须在数据库事务 / 锁内完成"读 → 合并 → 写"，
+    /// 不能在应用层先读旧范围再整体 upsert（并发会互相覆盖）。
+    async fn upsert_app_connection(
+        &self,
+        account: NewIntegrationAccount,
+        add_repo: Option<&str>,
     ) -> Result<IntegrationAccount, IntegrationStoreError>;
 
     /// 删一条；返回是否真的删到了。
@@ -167,6 +225,24 @@ pub trait IntegrationStore: Send + Sync + std::fmt::Debug {
 mod tests {
     use super::*;
 
+    fn app_account(installation_id: u64, repos: &[&str]) -> NewIntegrationAccount {
+        NewIntegrationAccount {
+            user_id: "user-a".to_owned(),
+            provider: "github".to_owned(),
+            account_ref: "ws-1".to_owned(),
+            ciphertext: Vec::new(),
+            fingerprint: "fp-app".to_owned(),
+            status: "connected".to_owned(),
+            meta: serde_json::json!({
+                "mode": "app",
+                "installation_id": installation_id,
+                "login": "acme-bot",
+                "repos": repos,
+            }),
+            expires_at: None,
+        }
+    }
+
     fn account() -> NewIntegrationAccount {
         NewIntegrationAccount {
             user_id: "user-a".to_owned(),
@@ -186,6 +262,69 @@ mod tests {
         let debug = format!("{account:?}");
         assert!(!debug.contains("v0:c2VjcmV0"));
         assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn memory_app_connection_merges_repo_scope() {
+        let runtime = tokio::runtime::Runtime::new().expect("构造测试运行时");
+        runtime.block_on(async {
+            let store = MemoryIntegrationStore::new();
+            let read_repos = || async {
+                store
+                    .get("user-a", "github", "ws-1")
+                    .await
+                    .expect("读取")
+                    .expect("已连接")
+                    .meta
+                    .get("repos")
+                    .cloned()
+                    .unwrap_or_default()
+            };
+
+            store
+                .upsert_app_connection(app_account(42, &["acme/a"]), Some("acme/a"))
+                .await
+                .expect("首连");
+            store
+                .upsert_app_connection(app_account(42, &["acme/b"]), Some("acme/b"))
+                .await
+                .expect("追加 b");
+            store
+                .upsert_app_connection(app_account(42, &["acme/c"]), Some("acme/c"))
+                .await
+                .expect("追加 c");
+            assert_eq!(
+                read_repos().await,
+                serde_json::json!(["acme/a", "acme/b", "acme/c"])
+            );
+
+            // 显式连接整个 installation：范围清空（空 = 全仓）。
+            store
+                .upsert_app_connection(app_account(42, &[]), None)
+                .await
+                .expect("全仓");
+            assert_eq!(read_repos().await, serde_json::json!([]));
+
+            // 全仓连接再加指定仓库仍保持全仓，不能收窄。
+            store
+                .upsert_app_connection(app_account(42, &["acme/d"]), Some("acme/d"))
+                .await
+                .expect("全仓下追加");
+            assert_eq!(read_repos().await, serde_json::json!([]));
+
+            // 换 installation：按新连接处理，范围重置。
+            store
+                .upsert_app_connection(app_account(7, &["acme/x"]), Some("acme/x"))
+                .await
+                .expect("换 installation");
+            let row = store
+                .get("user-a", "github", "ws-1")
+                .await
+                .expect("读取")
+                .expect("已连接");
+            assert_eq!(row.meta["installation_id"], 7);
+            assert_eq!(row.meta["repos"], serde_json::json!(["acme/x"]));
+        });
     }
 
     #[test]

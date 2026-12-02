@@ -26,10 +26,47 @@ const MAX_COMMENT_CHARS: usize = 10_000;
 /// HTTP 超时。连接器是交互式路径，宁可快速失败。
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// GitHub 凭据（App / PAT / installation token）允许发往的基地址。
+///
+/// HTTPS 一律允许；明文 HTTP **只允许回环 IP 字面量**（`127.0.0.0/8` / `::1`，
+/// 契约测试 / 本地假上游）。不接受 `localhost` 等需要解析的主机名（hosts /
+/// 解析器可能把它指到非回环地址）。App 传输与只读 PR / 评论客户端共用这一条
+/// 规则，避免两处协议检查分叉。
+pub(crate) fn base_url_allows_credentials(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => url.host_str().is_some_and(is_loopback_ip_literal),
+        _ => false,
+    }
+}
+
+/// 基地址是明文 `http://` 且主机是回环 IP 字面量（契约测试 / 本地假上游）。
+///
+/// 这类上游必须直连、不能继承远程代理：代理会把带 `Authorization` 的明文
+/// 首跳请求转发到远端。只认 IP 字面量，不接受 `localhost` 等需要解析的主机名。
+pub(crate) fn is_loopback_http_base(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    url.scheme() == "http" && url.host_str().is_some_and(is_loopback_ip_literal)
+}
+
+/// 只认回环 IP 字面量；不做任何 DNS 解析，避免 `localhost` 被 hosts 劫持。
+pub(crate) fn is_loopback_ip_literal(host: &str) -> bool {
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|addr| addr.is_loopback())
+}
+
 /// 真实 GitHub REST 客户端。
 #[derive(Debug, Clone)]
 pub struct HttpGitHubApi {
-    client: reqwest::Client,
+    /// 构建失败时为 `None`：`call` 返回错误，不回退到默认客户端（默认客户端
+    /// 会继承远程代理，可能把 Bearer 凭据发给代理）。
+    client: Option<reqwest::Client>,
     base_url: String,
 }
 
@@ -47,11 +84,14 @@ impl HttpGitHubApi {
         } else {
             base_url
         };
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .timeout(TIMEOUT)
-            .user_agent("roostbot-coding")
-            .build()
-            .unwrap_or_default();
+            .user_agent("roostbot-coding");
+        if is_loopback_http_base(&base_url) {
+            // 明文回环上游必须直连：远程代理会把 Bearer 凭据转发出去。
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().ok();
         Self { client, base_url }
     }
 
@@ -80,8 +120,18 @@ impl HttpGitHubApi {
         if token.trim().is_empty() {
             return Err(CodingError::Unauthorized);
         }
-        let mut request = self
-            .client
+        if !base_url_allows_credentials(&self.base_url) {
+            let base_url = &self.base_url;
+            return Err(CodingError::Unavailable(format!(
+                "{API_BASE_URL_ENV} 必须使用 HTTPS；明文 HTTP 只允许回环 IP 字面量（当前 {base_url}）"
+            )));
+        }
+        let Some(client) = self.client.as_ref() else {
+            return Err(CodingError::Unavailable(
+                "GitHub HTTP 客户端构造失败".to_owned(),
+            ));
+        };
+        let mut request = client
             .request(method, format!("{}{}", self.base_url, path))
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -110,9 +160,14 @@ impl HttpGitHubApi {
         let message = error_message(&text);
         match status.as_u16() {
             401 => Err(CodingError::Unauthorized),
-            403 if is_rate_limited(&headers) => Err(CodingError::RateLimited {
-                retry_after_secs: retry_after_secs(&headers),
-            }),
+            403 if is_rate_limited(&headers)
+                || is_secondary_rate_limited(&headers)
+                || looks_like_secondary_rate_limit(&message) =>
+            {
+                Err(CodingError::RateLimited {
+                    retry_after_secs: retry_after_secs(&headers),
+                })
+            }
             403 => Err(CodingError::Forbidden(message)),
             404 => Err(CodingError::NotFound),
             429 => Err(CodingError::RateLimited {
@@ -149,6 +204,17 @@ pub(crate) fn is_rate_limited(headers: &HeaderMap) -> bool {
         .get("x-ratelimit-remaining")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.trim() == "0")
+}
+
+/// 二级限流（abuse detection）可能返回 403 + `Retry-After`，而主额度不为 0。
+pub(crate) fn is_secondary_rate_limited(headers: &HeaderMap) -> bool {
+    headers.contains_key(reqwest::header::RETRY_AFTER)
+}
+
+/// 二级限流不保证带 `Retry-After`，有时只在 message 里写明。
+pub(crate) fn looks_like_secondary_rate_limit(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("secondary rate limit") || message.contains("abuse detection")
 }
 
 pub(crate) fn retry_after_secs(headers: &HeaderMap) -> u64 {
@@ -552,6 +618,42 @@ mod tests {
         headers.insert(reqwest::header::RETRY_AFTER, "17".parse().expect("头值"));
         assert!(is_rate_limited(&headers));
         assert_eq!(retry_after_secs(&headers), 17);
+
+        // 二级限流：主额度未耗尽，但带 Retry-After。
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-remaining", "42".parse().expect("头值"));
+        headers.insert(reqwest::header::RETRY_AFTER, "30".parse().expect("头值"));
+        assert!(!is_rate_limited(&headers));
+        assert!(is_secondary_rate_limited(&headers));
+
+        // 二级限流也可能不带 Retry-After，只在 message 里声明。
+        assert!(looks_like_secondary_rate_limit(
+            "You have exceeded a secondary rate limit. Please wait a few minutes."
+        ));
+        assert!(looks_like_secondary_rate_limit(
+            "You have triggered an abuse detection mechanism."
+        ));
+        assert!(!looks_like_secondary_rate_limit(
+            "Resource not accessible by integration"
+        ));
+    }
+
+    #[tokio::test]
+    async fn plaintext_non_loopback_base_is_rejected_before_sending_credentials() {
+        let api = HttpGitHubApi::new("http://ghe.example.com/api/v3");
+        let err = api
+            .call("secret-token", reqwest::Method::GET, "/user", None)
+            .await
+            .expect_err("明文非回环必须拒绝");
+        let message = err.to_string();
+        assert!(message.contains("HTTPS"), "{message}");
+        assert!(!message.contains("secret-token"), "错误消息不能泄露凭据");
+    }
+
+    #[test]
+    fn client_is_built_for_valid_configuration() {
+        let api = HttpGitHubApi::new(DEFAULT_API_BASE_URL);
+        assert!(api.client.is_some(), "有效基地址应能构造客户端");
     }
 
     #[test]

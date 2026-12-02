@@ -26,9 +26,15 @@ pub const BOB_ID: &str = "user-bob-token";
 pub struct Harness {
     pub app: axum::Router,
     pub data_dir: tempfile::TempDir,
+    state: AppState,
 }
 
 impl Harness {
+    /// 路由背后的状态（需要直接断言工具装配时使用）。
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
     pub fn new() -> Self {
         Self::with_limits(MemoryLimits::default())
     }
@@ -82,11 +88,16 @@ impl Harness {
         }
         if let Some(app) = app_auth {
             builder = builder.with_github_app(app);
+        } else {
+            // 未注入 App 的夹具显式关闭：否则开发机配了有效 App id/私钥时，
+            // `app_mode_without_deployment_config_is_503` 会走上真实 HTTP 传输。
+            builder = builder.without_github_app();
         }
         let state = builder.build();
         Self {
-            app: router(state),
+            app: router(state.clone()),
             data_dir,
+            state,
         }
     }
 

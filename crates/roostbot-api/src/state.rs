@@ -427,6 +427,8 @@ pub struct AppStateBuilder {
     github_api: Option<Arc<dyn roostbot_coding::GitHubApi>>,
     /// GitHub App 授权；默认从环境构造，测试可注入假传输 / 固定时钟。
     github_app: Option<Arc<roostbot_coding::GitHubAppAuth>>,
+    /// 显式关闭 GitHub App：测试要确定地命中 503，而不是碰运气看进程环境变量。
+    github_app_disabled: bool,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
@@ -619,6 +621,17 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_github_app(mut self, app: Arc<roostbot_coding::GitHubAppAuth>) -> Self {
         self.github_app = Some(app);
+        self
+    }
+
+    /// 显式关闭 GitHub App：不读环境变量。
+    ///
+    /// 测试要确定地断言 503 `github_app_unconfigured`，不能因为开发机恰好配了
+    /// 有效的 App id / 私钥就走上真实 HTTP 传输。
+    #[must_use]
+    pub fn without_github_app(mut self) -> Self {
+        self.github_app = None;
+        self.github_app_disabled = true;
         self
     }
 
@@ -1045,6 +1058,9 @@ impl AppStateBuilder {
                 .github_api
                 .unwrap_or_else(|| Arc::new(roostbot_coding::HttpGitHubApi::from_env())),
             github_app: self.github_app.or_else(|| {
+                if self.github_app_disabled {
+                    return None;
+                }
                 match roostbot_coding::GitHubAppAuth::from_env() {
                     Ok(app) => app.map(Arc::new),
                     Err(err) => {
@@ -1213,6 +1229,7 @@ impl AppState {
             sec_fetcher: None,
             github_api: None,
             github_app: None,
+            github_app_disabled: false,
             memory: None,
             skills: None,
             catalog: None,

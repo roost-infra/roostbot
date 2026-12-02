@@ -31,6 +31,7 @@ pub use app::{
 pub use github::HttpGitHubApi;
 pub use tool::{
     GITHUB_COMMENT_TOOL, GITHUB_PULL_REQUEST_TOOL, GitHubCommentTool, GitHubPullRequestTool,
+    RepoScope,
 };
 
 /// GitHub 仓库的稳定引用（`owner/repo`）。

@@ -5,8 +5,11 @@
 //! - [`GitHubCommentTool`]（`github_pr_comment`）：把评论写回 GitHub。
 //!   对外发送且不可撤回，声明 `IRREVERSIBLE`（审批门据此要求人工确认）。
 //!
-//! 两者都显式接收 `repo`：一个工作区可以连多个仓库，token 的可见范围由 GitHub
-//! 侧的安装/授权决定；平台不在这里再维护一份仓库白名单。
+//! 两者都显式接收 `repo`：一个工作区可以连多个仓库。PAT 连接的可见范围由
+//! GitHub token 决定；App 连接由部署的受信 installation + 工作区 `meta.repos`
+//! 收窄，工具调用与 REST 路径用**同一份 [`RepoScope`]**（空 = 不限制），
+//! 不能只靠"token 在 GitHub 侧的范围"——同一个 installation token 能看到该
+//! 安装下的全部仓库，模型必须不能绕过工作区的仓库范围。
 
 use std::fmt;
 use std::fmt::Write as _;
@@ -24,6 +27,65 @@ use crate::{CodingError, GitHubApi, NewComment, RepoSlug};
 pub const GITHUB_PULL_REQUEST_TOOL: &str = "github_pr_read";
 /// 写评论工具的注册名。
 pub const GITHUB_COMMENT_TOOL: &str = "github_pr_comment";
+
+/// 工作区 GitHub 连接的仓库范围。
+///
+/// 空 = 不限制（PAT，或 installation 装了全部仓库）；非空时只允许列出的
+/// `owner/repo`（大小写不敏感，与 GitHub 的仓库名口径一致）。REST 路径与
+/// agent 工具共用这一份规则：agent 不能通过 `repo` 参数绕出工作区范围。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoScope {
+    allowed: Vec<String>,
+}
+
+impl RepoScope {
+    #[must_use]
+    pub fn new(allowed: impl IntoIterator<Item = String>) -> Self {
+        let mut scope = Self::default();
+        for repo in allowed {
+            let repo = repo.trim();
+            if !repo.is_empty() && !scope.allows_slug(repo) {
+                scope.allowed.push(repo.to_owned());
+            }
+        }
+        scope
+    }
+
+    /// 空范围 = 不限制。
+    #[must_use]
+    pub fn is_unrestricted(&self) -> bool {
+        self.allowed.is_empty()
+    }
+
+    #[must_use]
+    pub fn allows(&self, repo: &RepoSlug) -> bool {
+        // 空范围 = 不限制（PAT / installation 全仓）：必须先短路，否则
+        // `allows_slug` 在空列表上恒为 false，会把正常连接全部拒掉。
+        self.is_unrestricted() || self.allows_slug(&repo.as_string())
+    }
+
+    fn allows_slug(&self, repo: &str) -> bool {
+        let repo = repo.trim();
+        self.allowed
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(repo))
+    }
+}
+
+/// `repo` 不在工作区连接范围内时拒绝，错误码与 REST 路径的 409
+/// `github_not_connected` 语义对齐（工具面不能直接回 HTTP，用 coded error）。
+fn ensure_repo_in_scope(scope: &RepoScope, repo: &RepoSlug) -> Result<(), ToolError> {
+    if scope.allows(repo) {
+        return Ok(());
+    }
+    Err(ToolError::Coded {
+        code: "github_repo_out_of_scope".to_owned(),
+        message: format!(
+            "仓库 {} 不在这个工作区的 GitHub 安装范围内",
+            repo.as_string()
+        ),
+    })
+}
 
 const READ_DESCRIPTION: &str = "\
 读取 GitHub 仓库的 Pull Request（只读）。
@@ -80,6 +142,7 @@ pub struct PullRequestArgs {
 pub struct GitHubPullRequestTool {
     api: Arc<dyn GitHubApi>,
     token: String,
+    repo_scope: RepoScope,
 }
 
 impl GitHubPullRequestTool {
@@ -88,7 +151,15 @@ impl GitHubPullRequestTool {
         Self {
             api,
             token: token.into(),
+            repo_scope: RepoScope::default(),
         }
+    }
+
+    /// 收窄到工作区连接允许的仓库；不调用 = 不限制（PAT / installation 全仓）。
+    #[must_use]
+    pub fn with_repo_scope(mut self, scope: RepoScope) -> Self {
+        self.repo_scope = scope;
+        self
     }
 }
 
@@ -97,6 +168,7 @@ impl fmt::Debug for GitHubPullRequestTool {
         f.debug_struct("GitHubPullRequestTool")
             .field("api", &self.api)
             .field("token", &"<redacted>")
+            .field("repo_scope", &self.repo_scope)
             .finish()
     }
 }
@@ -115,6 +187,7 @@ impl Tool for GitHubPullRequestTool {
         let args: PullRequestArgs = serde_json::from_value(args)
             .map_err(|err| ToolError::InvalidArgs(format!("参数不符合 schema: {err}")))?;
         let repo = RepoSlug::parse(&args.repo).map_err(tool_error)?;
+        ensure_repo_in_scope(&self.repo_scope, &repo)?;
         let token = self.token.as_str();
 
         match args.action {
@@ -302,6 +375,7 @@ pub struct CommentArgs {
 pub struct GitHubCommentTool {
     api: Arc<dyn GitHubApi>,
     token: String,
+    repo_scope: RepoScope,
 }
 
 impl GitHubCommentTool {
@@ -310,7 +384,15 @@ impl GitHubCommentTool {
         Self {
             api,
             token: token.into(),
+            repo_scope: RepoScope::default(),
         }
+    }
+
+    /// 收窄到工作区连接允许的仓库；不调用 = 不限制（PAT / installation 全仓）。
+    #[must_use]
+    pub fn with_repo_scope(mut self, scope: RepoScope) -> Self {
+        self.repo_scope = scope;
+        self
     }
 }
 
@@ -319,6 +401,7 @@ impl fmt::Debug for GitHubCommentTool {
         f.debug_struct("GitHubCommentTool")
             .field("api", &self.api)
             .field("token", &"<redacted>")
+            .field("repo_scope", &self.repo_scope)
             .finish()
     }
 }
@@ -340,6 +423,7 @@ impl Tool for GitHubCommentTool {
         let args: CommentArgs = serde_json::from_value(args)
             .map_err(|err| ToolError::InvalidArgs(format!("参数不符合 schema: {err}")))?;
         let repo = RepoSlug::parse(&args.repo).map_err(tool_error)?;
+        ensure_repo_in_scope(&self.repo_scope, &repo)?;
         let side = match args.side.as_deref() {
             None => None,
             Some("RIGHT" | "LEFT") => args.side.as_deref(),
@@ -580,6 +664,65 @@ mod tests {
         assert_eq!(
             output.artifact.expect("artifact")["comment"]["path"],
             "src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn repo_scope_is_case_insensitive_and_empty_is_unrestricted() {
+        let unrestricted = RepoScope::default();
+        assert!(unrestricted.is_unrestricted());
+        assert!(unrestricted.allows(&RepoSlug::parse("any/repo").expect("repo")));
+
+        let scope = RepoScope::new([
+            " Acme/App ".to_owned(),
+            "acme/app".to_owned(),
+            String::new(),
+        ]);
+        assert!(!scope.is_unrestricted());
+        assert!(scope.allows(&RepoSlug::parse("acme/app").expect("repo")));
+        assert!(scope.allows(&RepoSlug::parse("ACME/APP").expect("repo")));
+        assert!(!scope.allows(&RepoSlug::parse("acme/other").expect("repo")));
+    }
+
+    #[tokio::test]
+    async fn read_tool_rejects_repo_outside_workspace_scope() {
+        let tool = GitHubPullRequestTool::new(Arc::new(FakeApi::default()), "token")
+            .with_repo_scope(RepoScope::new(["o/r".to_owned()]));
+
+        tool.call(&ctx(), json!({"action": "list", "repo": "O/R"}))
+            .await
+            .expect("范围内（大小写不敏感）应成功");
+
+        let err = tool
+            .call(&ctx(), json!({"action": "list", "repo": "o/other"}))
+            .await
+            .expect_err("范围外的仓库必须拒绝");
+        match err {
+            ToolError::Coded { code, .. } => assert_eq!(code, "github_repo_out_of_scope"),
+            other => panic!("非预期的错误形状: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn comment_tool_rejects_repo_outside_workspace_scope() {
+        let api = Arc::new(FakeApi::default());
+        let api_dyn: Arc<dyn GitHubApi> = api.clone();
+        let tool = GitHubCommentTool::new(api_dyn, "token")
+            .with_repo_scope(RepoScope::new(["o/r".to_owned()]));
+        let err = tool
+            .call(
+                &ctx(),
+                json!({"repo": "o/other", "number": 7, "body": "不应发出"}),
+            )
+            .await
+            .expect_err("范围外的仓库必须拒绝");
+        match err {
+            ToolError::Coded { code, .. } => assert_eq!(code, "github_repo_out_of_scope"),
+            other => panic!("非预期的错误形状: {other:?}"),
+        }
+        assert!(
+            api.posted.lock().expect("锁").is_empty(),
+            "范围外不能把评论发到 GitHub"
         );
     }
 }

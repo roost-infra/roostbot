@@ -15,14 +15,16 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axum::http::{StatusCode, header};
 use chrono::{Duration, Utc};
-use common::{ALICE, BOB, Harness, code_of, id_of};
+use common::{ALICE, ALICE_ID, BOB, Harness, code_of, id_of};
+use roostbot_agent::tool::{ToolCtx, ToolError, ToolRegistry};
 use roostbot_coding::{
     CheckRun, CheckRuns, CodingError, GitHubApi, GitHubAppAuth, GitHubAppConfig,
     GitHubAppTransport, Installation, InstallationToken, NewComment, PostedComment, PullRequest,
     PullRequestFile, RepoSlug, ReviewComment, SystemClock, Viewer,
 };
+use roostbot_core::{RunId, ThreadId, WorkspaceId};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use uuid::Uuid;
 
 #[derive(Debug, Default)]
@@ -364,6 +366,99 @@ async fn missing_connection_is_conflict_and_disconnect_is_idempotent() {
 }
 
 #[tokio::test]
+async fn app_repo_lookup_404_is_forbidden() {
+    // GitHub 对"App 没装在该仓库"返回 404；契约统一成 403 github_forbidden，
+    // 不能把 404 直接透给客户端（否则和"仓库不存在"混淆）。
+    let app = Arc::new(FakeApp {
+        repo_lookup_not_found: true,
+        ..FakeApp::default()
+    });
+    let harness = Harness::with_github_app(Arc::new(FakeGitHub::default()), app_auth(app));
+    let workspace = harness
+        .create_workspace(ALICE, "coding-repo-404", None)
+        .await;
+    let workspace_id = id_of(&workspace);
+
+    let (status, _, body) = harness
+        .send(
+            "PUT",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            Some(json!({ "mode": "app", "installation_id": 42, "repo": "acme/public" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code_of(&body), "github_forbidden");
+
+    // repo-only 反查路径同样映射成 403。
+    let (status, _, body) = harness
+        .send(
+            "PUT",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            Some(json!({ "mode": "app", "repo": "acme/public" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code_of(&body), "github_forbidden");
+
+    let (_, _, body) = harness
+        .send(
+            "GET",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(body["connected"], false, "失败的连接不能落库");
+}
+
+#[tokio::test]
+async fn app_connection_merges_repo_scope_across_requests() {
+    let app = Arc::new(FakeApp::default());
+    let harness = Harness::with_github_app(Arc::new(FakeGitHub::default()), app_auth(app));
+    let workspace = harness
+        .create_workspace(ALICE, "coding-repo-merge", None)
+        .await;
+    let workspace_id = id_of(&workspace);
+
+    for repo in ["acme/app", "acme/other"] {
+        let (status, _, body) = harness
+            .send(
+                "PUT",
+                &coding_url(&workspace_id, "/connection"),
+                ALICE,
+                Some(json!({ "mode": "app", "installation_id": 42, "repo": repo })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    for repo in ["acme/app", "acme/other"] {
+        let (status, _, body) = harness
+            .send(
+                "GET",
+                &coding_url(&workspace_id, &format!("/repos/{repo}/pull-requests")),
+                ALICE,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{repo} 应合并在范围内: {body}");
+    }
+
+    let (status, _, body) = harness
+        .send(
+            "GET",
+            &coding_url(&workspace_id, "/repos/acme/third/pull-requests"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code_of(&body), "github_not_connected");
+}
+
+#[tokio::test]
 async fn other_users_cannot_use_alices_coding_workspace() {
     let harness = Harness::with_github_api(Arc::new(FakeGitHub::default()));
     let workspace = harness.create_workspace(ALICE, "coding", None).await;
@@ -441,11 +536,27 @@ LFFs8X5hNp2XSHSgk+rgnGQYrpRpdmIROSUQDZMU0IALzA1293huvrJUE3ZJ69xo
 D9B8bE0R/MR+PF+jLPf2Tlc=
 -----END PRIVATE KEY-----";
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FakeApp {
     token_calls: AtomicUsize,
     repo_checks: AtomicUsize,
     repo_forbidden: bool,
+    /// `GET /repos/{owner}/{repo}/installation` 返回的 installation id（默认 42）。
+    repo_installation_id: AtomicU64,
+    /// `GET /repos/{owner}/{repo}/installation` 返回 404（App 没装在该仓库）。
+    repo_lookup_not_found: bool,
+}
+
+impl Default for FakeApp {
+    fn default() -> Self {
+        Self {
+            token_calls: AtomicUsize::new(0),
+            repo_checks: AtomicUsize::new(0),
+            repo_forbidden: false,
+            repo_installation_id: AtomicU64::new(42),
+            repo_lookup_not_found: false,
+        }
+    }
 }
 
 #[async_trait]
@@ -479,8 +590,11 @@ impl GitHubAppTransport for FakeApp {
         _jwt: &str,
         _repo: &RepoSlug,
     ) -> Result<Installation, CodingError> {
+        if self.repo_lookup_not_found {
+            return Err(CodingError::NotFound);
+        }
         Ok(Installation {
-            id: 42,
+            id: self.repo_installation_id.load(Ordering::Relaxed),
             login: "acme-bot".to_owned(),
             repository_selection: Some("selected".to_owned()),
         })
@@ -497,11 +611,21 @@ impl GitHubAppTransport for FakeApp {
     }
 }
 
-fn app_auth(transport: Arc<FakeApp>) -> Arc<GitHubAppAuth> {
-    let config = GitHubAppConfig::new(7, TEST_RSA_KEY).expect("测试私钥");
+fn app_auth_for(
+    transport: Arc<FakeApp>,
+    installation_ids: impl IntoIterator<Item = u64>,
+) -> Arc<GitHubAppAuth> {
+    let config = GitHubAppConfig::new(7, TEST_RSA_KEY)
+        .expect("测试私钥")
+        .with_installation_ids(installation_ids);
     Arc::new(
         GitHubAppAuth::new(config, transport, Arc::new(SystemClock)).expect("构造 GitHub App 授权"),
     )
+}
+
+/// 默认只信任 installation 42（覆盖其它用例）；信任列表本身由专门用例覆盖。
+fn app_auth(transport: Arc<FakeApp>) -> Arc<GitHubAppAuth> {
+    app_auth_for(transport, [42])
 }
 
 #[tokio::test]
@@ -611,4 +735,296 @@ async fn app_mode_without_deployment_config_is_503() {
         !body.to_string().contains("PRIVATE KEY"),
         "错误体不能泄露私钥"
     );
+}
+
+#[tokio::test]
+async fn app_connection_is_503_without_trusted_installations() {
+    // App 凭据配了，但部署没有配置受信 installation：默认拒绝 app 连接。
+    let app = Arc::new(FakeApp::default());
+    let harness = Harness::with_github_app(
+        Arc::new(FakeGitHub::default()),
+        app_auth_for(app.clone(), []),
+    );
+    let workspace = harness
+        .create_workspace(ALICE, "coding-no-trusted", None)
+        .await;
+    let workspace_id = id_of(&workspace);
+
+    let (status, _, body) = harness
+        .send(
+            "PUT",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            Some(json!({ "mode": "app", "installation_id": 42 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(code_of(&body), "github_app_unconfigured");
+    assert_eq!(
+        app.token_calls.load(Ordering::Relaxed),
+        0,
+        "未配置受信 installation 时不应访问上游"
+    );
+}
+
+#[tokio::test]
+async fn app_untrusted_installation_is_forbidden_and_not_written() {
+    let app = Arc::new(FakeApp::default());
+    let harness = Harness::with_github_app(Arc::new(FakeGitHub::default()), app_auth(app.clone()));
+    let workspace = harness
+        .create_workspace(ALICE, "coding-untrusted", None)
+        .await;
+    let workspace_id = id_of(&workspace);
+
+    // 部署只信任 42，42 之外的 installation 必须拒绝（不能绑到工作区）。
+    let (status, _, body) = harness
+        .send(
+            "PUT",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            Some(json!({ "mode": "app", "installation_id": 7 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code_of(&body), "github_forbidden");
+
+    let (status, _, body) = harness
+        .send(
+            "GET",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["connected"], false, "被拒绝的连接不能落库");
+}
+
+#[tokio::test]
+async fn app_repo_must_belong_to_the_requested_installation() {
+    // 公开仓库用 installation token 读 GET /repos 也能 200，不能当归属证明；
+    // 这里反查到的 installation 与请求的 42 不同，必须拒绝。
+    let app = Arc::new(FakeApp {
+        repo_installation_id: AtomicU64::new(7),
+        ..FakeApp::default()
+    });
+    let harness = Harness::with_github_app(Arc::new(FakeGitHub::default()), app_auth(app.clone()));
+    let workspace = harness
+        .create_workspace(ALICE, "coding-repo-owner", None)
+        .await;
+    let workspace_id = id_of(&workspace);
+
+    let (status, _, body) = harness
+        .send(
+            "PUT",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            Some(json!({ "mode": "app", "installation_id": 42, "repo": "acme/app" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code_of(&body), "github_forbidden");
+    assert_eq!(
+        app.repo_checks.load(Ordering::Relaxed),
+        0,
+        "归属不成立时不应再校验仓库权限"
+    );
+
+    let (_, _, body) = harness
+        .send(
+            "GET",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(body["connected"], false, "归属不成立的连接不能落库");
+}
+
+#[tokio::test]
+async fn installation_wide_connection_keeps_all_repos_when_adding_one() {
+    let github = Arc::new(FakeGitHub::default());
+    let app = Arc::new(FakeApp::default());
+    let harness = Harness::with_github_app(github.clone(), app_auth(app));
+    let workspace = harness
+        .create_workspace(ALICE, "coding-wide-scope", None)
+        .await;
+    let workspace_id = id_of(&workspace);
+
+    // 先连整个 installation（repos = [] = 全部仓库）。
+    let (status, _, body) = harness
+        .send(
+            "PUT",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            Some(json!({ "mode": "app", "installation_id": 42 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 再加一个指定仓库：不能把「全仓」收窄成单仓。
+    let (status, _, body) = harness
+        .send(
+            "PUT",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            Some(json!({ "mode": "app", "installation_id": 42, "repo": "acme/app" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, body) = harness
+        .send(
+            "GET",
+            &coding_url(&workspace_id, "/repos/acme/other/pull-requests"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "全仓连接仍应允许同一安装下的其他仓库: {body}"
+    );
+}
+
+#[tokio::test]
+async fn specific_repo_connection_rejects_other_repos() {
+    let app = Arc::new(FakeApp::default());
+    let harness = Harness::with_github_app(Arc::new(FakeGitHub::default()), app_auth(app));
+    let workspace = harness
+        .create_workspace(ALICE, "coding-narrow-scope", None)
+        .await;
+    let workspace_id = id_of(&workspace);
+
+    let (status, _, body) = harness
+        .send(
+            "PUT",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            Some(json!({ "mode": "app", "installation_id": 42, "repo": "acme/app" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, body) = harness
+        .send(
+            "GET",
+            &coding_url(&workspace_id, "/repos/acme/other/pull-requests"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code_of(&body), "github_not_connected");
+}
+
+#[tokio::test]
+async fn attached_tools_enforce_workspace_repo_scope() {
+    let app = Arc::new(FakeApp::default());
+    let harness = Harness::with_github_app(Arc::new(FakeGitHub::default()), app_auth(app));
+    let workspace = harness
+        .create_workspace(ALICE, "coding-tool-scope", None)
+        .await;
+    let workspace_id = id_of(&workspace);
+
+    let (status, _, body) = harness
+        .send(
+            "PUT",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            Some(json!({ "mode": "app", "installation_id": 42, "repo": "acme/app" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let workspace_uuid: WorkspaceId = workspace_id.parse().expect("workspace id");
+    let registry = roostbot_api::coding::attach(
+        ToolRegistry::new(),
+        harness.state(),
+        ALICE_ID,
+        workspace_uuid,
+    )
+    .await;
+    let tool = registry
+        .get("github_pr_read")
+        .expect("app 连接后应注册 github_pr_read");
+    let ctx = ToolCtx {
+        thread_id: ThreadId::now(),
+        run_id: RunId::now(),
+        call_id: "call-1".to_owned(),
+        turn_id: None,
+        preapproved: false,
+    };
+
+    tool.call(&ctx, json!({"action": "list", "repo": "acme/app"}))
+        .await
+        .expect("范围内的仓库可用");
+
+    let err = tool
+        .call(&ctx, json!({"action": "list", "repo": "acme/other"}))
+        .await
+        .expect_err("工具调用不能越出工作区的仓库范围");
+    match err {
+        ToolError::Coded { code, .. } => assert_eq!(code, "github_repo_out_of_scope"),
+        other => panic!("非预期的错误形状: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn removing_installation_from_trusted_list_revokes_existing_connection() {
+    // 已有 app 连接（installation 42），但部署受信列表不再包含它：读路径必须
+    // 当没连，不能继续用 GitHub 侧仍存在的安装权限访问仓库。
+    let harness = Harness::with_github_app(
+        Arc::new(FakeGitHub::default()),
+        app_auth_for(Arc::new(FakeApp::default()), [7]),
+    );
+    let workspace = harness
+        .create_workspace(ALICE, "coding-revoked", None)
+        .await;
+    let workspace_id = id_of(&workspace);
+    harness
+        .state()
+        .stores
+        .integrations
+        .upsert(roostbot_store::NewIntegrationAccount {
+            user_id: ALICE_ID.to_owned(),
+            provider: roostbot_api::coding::GITHUB_PROVIDER.to_owned(),
+            account_ref: workspace_id.clone(),
+            ciphertext: Vec::new(),
+            fingerprint: "test".to_owned(),
+            status: "connected".to_owned(),
+            meta: json!({
+                "mode": "app",
+                "installation_id": 42u64,
+                "login": "acme-bot",
+                "workspace_id": workspace_id,
+                "repos": [],
+            }),
+            expires_at: None,
+        })
+        .await
+        .expect("写连接");
+
+    let (status, _, body) = harness
+        .send(
+            "GET",
+            &coding_url(&workspace_id, "/connection"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["connected"], false, "撤权后的连接必须当作未连接");
+
+    let (status, _, body) = harness
+        .send(
+            "GET",
+            &coding_url(&workspace_id, "/repos/acme/app/pull-requests"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code_of(&body), "github_not_connected");
 }
