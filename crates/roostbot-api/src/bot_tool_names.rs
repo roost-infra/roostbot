@@ -84,6 +84,8 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     "manage_threads",
     "create_room",
     "TodoWrite",
+    "reply_to_comment",
+    "watch_market",
     // 行情 / 公司数据
     "get_quote",
     "get_daily_prices",
@@ -96,6 +98,7 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     "manage_chart_annotations",
     // 研究（issue #176）
     "web_search",
+    "web_fetch",
     "news",
     "portfolio",
     "knowledge_search",
@@ -120,6 +123,7 @@ pub const LEGACY_TOOL_ALIASES: &[(&str, &str)] = &[
     ("GetPreviewUrl", "get_preview_url"),
     // issue #176 之后本部署有了网页搜索工具，存量 Bot 的 `WebSearch` allow 可以生效。
     ("WebSearch", "web_search"),
+    ("WebFetch", "web_fetch"),
 ];
 
 /// 本部署**没有实现**的 dsalpha 旧名：不映射到近似工具，直接丢弃并报告。
@@ -129,7 +133,7 @@ pub const LEGACY_TOOL_ALIASES: &[(&str, &str)] = &[
 /// 只会让模型拿到语义错误的签名，所以宁可不给。
 ///
 /// `get_company_overview` 在 issue #310 之后是真实工具（同名），不再列在这里。
-pub const LEGACY_UNMAPPED_TOOLS: &[&str] = &["get_market_movers", "screen_stocks", "WebFetch"];
+pub const LEGACY_UNMAPPED_TOOLS: &[&str] = &["get_market_movers", "screen_stocks"];
 
 /// 一次映射的结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -279,7 +283,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 60, "全量工具面是 57 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 63, "全量工具面是 57 个");
     }
 
     #[test]
@@ -290,6 +294,7 @@ mod tests {
             "get_company_overview",
             "get_market_movers",
             "WebSearch",
+            "WebFetch",
             "agent_output",
         ]);
         let mapped = map_catalog_tools(&raw);
@@ -300,6 +305,7 @@ mod tests {
                 "get_daily_prices",
                 "get_company_overview",
                 "web_search",
+                "web_fetch",
                 "publish_artifact"
             ])
         );
@@ -322,10 +328,10 @@ mod tests {
 
     #[test]
     fn an_all_unknown_catalog_list_falls_back_to_everything() {
-        let mapped = map_catalog_tools(&strings(&["WebFetch", "no_such_tool"]));
+        let mapped = map_catalog_tools(&strings(&["screen_stocks", "no_such_tool"]));
         assert!(mapped.tools.is_empty());
         assert!(mapped.fallback_all);
-        assert_eq!(mapped.dropped, strings(&["WebFetch", "no_such_tool"]));
+        assert_eq!(mapped.dropped, strings(&["screen_stocks", "no_such_tool"]));
     }
 
     #[test]
@@ -358,7 +364,7 @@ mod tests {
 
     #[test]
     fn repair_of_only_unmappable_names_falls_back_to_everything() {
-        let mapped = repair_tools(&strings(&["WebFetch", "screen_stocks"]));
+        let mapped = repair_tools(&strings(&["get_market_movers", "screen_stocks"]));
         assert!(mapped.tools.is_empty());
         assert!(mapped.fallback_all);
     }
@@ -470,7 +476,7 @@ mod tests {
         let fallback = state
             .stores
             .bots
-            .create_bot(bot_with_tools("user-b", strings(&["WebFetch"])))
+            .create_bot(bot_with_tools("user-b", strings(&["screen_stocks"])))
             .await
             .expect("建 bot");
 

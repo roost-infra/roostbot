@@ -81,6 +81,7 @@ pub mod knowledge_frontmatter;
 pub mod knowledge_index;
 pub mod market;
 pub mod market_tools;
+pub mod market_watch_middleware;
 pub mod mcp_args;
 pub mod mcp_direct;
 pub mod mcp_oauth;

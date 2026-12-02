@@ -971,8 +971,10 @@ mod tests {
                 "manage_workspaces",
                 "read_own_chat",
                 "reply_guest_message",
+                "reply_to_comment",
                 "report_to",
-                "send_bot_message"
+                "send_bot_message",
+                "watch_market"
             ]
         );
     }

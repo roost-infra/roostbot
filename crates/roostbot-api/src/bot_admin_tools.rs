@@ -32,6 +32,8 @@ pub const MANAGE_WORKSPACES_TOOL: &str = "manage_workspaces";
 pub const MANAGE_THREADS_TOOL: &str = "manage_threads";
 pub const CREATE_ROOM_TOOL: &str = "create_room";
 pub const TODO_WRITE_TOOL: &str = "TodoWrite";
+pub const REPLY_TO_COMMENT_TOOL: &str = "reply_to_comment";
+pub const WATCH_MARKET_TOOL: &str = "watch_market";
 
 pub(crate) fn attach(
     registry: roostbot_agent::ToolRegistry,
@@ -68,6 +70,14 @@ pub(crate) fn attach(
         actor: actor.clone(),
     }));
     registry.register(Arc::new(TodoWrite));
+    registry.register(Arc::new(ReplyToComment {
+        state: state.clone(),
+        actor: actor.clone(),
+    }));
+    registry.register(Arc::new(WatchMarket {
+        state,
+        actor: actor.clone(),
+    }));
     registry
 }
 
@@ -748,5 +758,188 @@ impl Tool for TodoWrite {
             }],
             artifact: None,
         })
+    }
+}
+
+// ------------------------------------------------------- reply_to_comment
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReplyToCommentArgs {
+    /// Artifact comment id.
+    pub comment_id: String,
+    /// Optional artifact id; when omitted the workspace's artifacts are scanned.
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug)]
+struct ReplyToComment {
+    state: AppState,
+    actor: BotActor,
+}
+
+#[async_trait]
+impl Tool for ReplyToComment {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<ReplyToCommentArgs>(
+            REPLY_TO_COMMENT_TOOL,
+            "回复用户留在文件 / artifact 上的一条评论。comment_id 是评论 id；artifact_id 可省略（会在当前工作区扫描）。回复显示在文件评论线程里。",
+        )
+    }
+
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let args: ReplyToCommentArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let comment_id = Uuid::parse_str(args.comment_id.trim())
+            .map_err(|_| ToolError::InvalidArgs("comment_id 不是 UUID".to_owned()))?;
+        let workspace_id = self
+            .actor
+            .workspace_id
+            .ok_or_else(|| ToolError::Refused("当前回合没有工作区，不能回复文件评论".to_owned()))?;
+        let artifact_id = if let Some(raw) = args.artifact_id.as_deref() {
+            Uuid::parse_str(raw)
+                .map_err(|_| ToolError::InvalidArgs("artifact_id 不是 UUID".to_owned()))?
+        } else {
+            let artifacts = self
+                .state
+                .stores
+                .artifact
+                .list_by_workspace(workspace_id.as_uuid())
+                .await
+                .map_err(|e| ToolError::Failed(format!("列制品失败: {e}")))?;
+            let mut found = None;
+            for artifact in artifacts {
+                if let Ok(comments) = self.state.stores.artifact.comments(artifact.id).await
+                    && comments.iter().any(|comment| comment.id == comment_id)
+                {
+                    found = Some(artifact.id);
+                    break;
+                }
+            }
+            found.ok_or_else(|| ToolError::NotFound("当前工作区没有这条评论".to_owned()))?
+        };
+        let response = crate::routes::artifacts::add_comment_message(
+            State(self.state.clone()),
+            Principal::new(self.actor.user_id.clone()),
+            axum::extract::Path((artifact_id.to_string(), comment_id.to_string())),
+            Json(crate::routes::artifacts::CommentMessageBody {
+                body: Some(args.text),
+                delivery: None,
+                thread_id: None,
+            }),
+        )
+        .await
+        .map_err(|e| ToolError::Failed(format!("{e:?}")))?;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .map_err(|e| ToolError::Failed(e.to_string()))?;
+        let body: Value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({"status": status.as_u16()}));
+        Ok(out(body, "已回复评论"))
+    }
+}
+
+// ------------------------------------------------------------- watch_market
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WatchMarketArgs {
+    /// Ticker symbols to watch/unwatch. Omit with action=watch to see status.
+    #[serde(default)]
+    pub symbols: Option<Vec<String>>,
+    /// watch | unwatch
+    #[serde(default = "default_watch_action")]
+    pub action: String,
+}
+
+fn default_watch_action() -> String {
+    "watch".to_owned()
+}
+
+#[derive(Debug)]
+struct WatchMarket {
+    state: AppState,
+    actor: BotActor,
+}
+
+const MAX_WATCH_SYMBOLS: usize = 10;
+
+#[async_trait]
+impl Tool for WatchMarket {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<WatchMarketArgs>(
+            WATCH_MARKET_TOOL,
+            "为一个会话登记/取消实时行情观察列表（最多 10 个 symbol）。watch 后行情会以 <market-watch> 形式进入后续上下文；unwatch 省略 symbols 清空。",
+        )
+    }
+
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let args: WatchMarketArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let mut current = self
+            .state
+            .stores
+            .thread_meta
+            .market_watch(self.actor.thread_id, &self.actor.user_id)
+            .await
+            .map_err(|e| ToolError::Failed(format!("读 watch 列表失败: {e}")))?;
+        let symbols: Vec<String> = args
+            .symbols
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty() && s.len() <= 20)
+            .collect();
+        match args.action.as_str() {
+            "unwatch" => {
+                if symbols.is_empty() {
+                    current.clear();
+                } else {
+                    current.retain(|s| !symbols.contains(s));
+                }
+            }
+            "watch" => {
+                if symbols.is_empty() {
+                    return Ok(out(
+                        json!({"symbols": current}),
+                        if current.is_empty() {
+                            "没有在观察的 symbol".to_owned()
+                        } else {
+                            format!("正在观察: {}", current.join(", "))
+                        },
+                    ));
+                }
+                for symbol in symbols {
+                    if !current.contains(&symbol) {
+                        current.push(symbol);
+                    }
+                }
+                current.truncate(MAX_WATCH_SYMBOLS);
+            }
+            other => return Err(ToolError::InvalidArgs(format!("未知 action: {other}"))),
+        }
+        self.state
+            .stores
+            .thread_meta
+            .set_market_watch(self.actor.thread_id, &self.actor.user_id, &current)
+            .await
+            .map_err(|e| ToolError::Failed(format!("写 watch 列表失败: {e}")))?;
+        Ok(out(
+            json!({"symbols": current, "max_symbols": MAX_WATCH_SYMBOLS}),
+            if current.is_empty() {
+                "已清空 watch".to_owned()
+            } else {
+                format!("观察: {}", current.join(", "))
+            },
+        ))
     }
 }
