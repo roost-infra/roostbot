@@ -1497,7 +1497,14 @@ mod tests {
         assert_eq!(tool_names(narrowed), tool_names(full.clone()));
         assert_eq!(
             tool_names(full),
-            vec!["edit_file", "grep", "list_dir", "read_file", "write_file"]
+            vec![
+                "edit_file",
+                "glob",
+                "grep",
+                "list_dir",
+                "read_file",
+                "write_file"
+            ]
         );
         // 而投影确实被收窄了（脚本经控制面读同一个 SkillFs，因此同样看不到 b）。
         let narrowed = workspace_composite_fs(&state, &principal, &workspace, &[], Some(&allow))

@@ -961,10 +961,18 @@ mod tests {
         assert_eq!(
             names,
             [
+                "TodoWrite",
                 "create_bot",
+                "create_room",
                 "delegate_to_analyst",
+                "list_assignments",
                 "list_bots",
-                "report_to"
+                "manage_threads",
+                "manage_workspaces",
+                "read_own_chat",
+                "reply_guest_message",
+                "report_to",
+                "send_bot_message"
             ]
         );
     }
