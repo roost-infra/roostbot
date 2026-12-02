@@ -1,7 +1,7 @@
 //! Workflow：可执行、确定性的多子 agent 编排（issue #180）。
 //!
 //! 设计见 `docs/design/workflow.md`。第一版 **native-first**：
-//! 定义是 JSON DAG（agent / map / parallel / pass），不是 JS 脚本；
+//! 定义是 JSON DAG（agent / map / pipeline / parallel / pass），不是 JS 脚本；
 //! 引擎只负责拓扑调度、模板插值、并发与失败策略，真正的子 agent
 //! 由宿主（[`engine::WorkflowHost`]）执行——生产实现复用现有 subagent hub。
 //!
