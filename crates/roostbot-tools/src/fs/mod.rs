@@ -1494,28 +1494,24 @@ impl Tool for Glob {
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let total = rows.len();
         rows.truncate(limit);
-        let lines: Vec<String> = rows
-            .iter()
-            .map(|(path, size)| format!("{path} ({size} B)"))
-            .collect();
+        // `content` 是 JSON（模型读的是它），截断说明必须放进 JSON，不能只写给人看。
         let mut notes: Vec<String> = Vec::new();
         if total > rows.len() {
-            notes.push(format!(
-                "…（共 {total} 个匹配，只显示前 {} 个）",
-                rows.len()
-            ));
+            notes.push(format!("共 {total} 个匹配，只显示前 {} 个", rows.len()));
         }
         if scan_truncated {
             notes.push(format!(
-                "…（扫描已截断：只检查了前 {MAX_SCAN_ENTRIES} 个文件，可能还有未发现的匹配）"
+                "扫描已截断：只检查了前 {MAX_SCAN_ENTRIES} 个文件，可能还有未发现的匹配"
             ));
         }
-        let mut text = lines.join("\n");
-        for note in notes {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&note);
+        let mut content = serde_json::json!({
+            "pattern": pattern,
+            "total": total,
+            "scan_truncated": scan_truncated,
+            "files": rows.iter().map(|(p, s)| serde_json::json!({"path": p, "size": s})).collect::<Vec<_>>(),
+        });
+        if !notes.is_empty() {
+            content["note"] = serde_json::Value::String(notes.join("；"));
         }
         let preview = if scan_truncated {
             if total == 0 {
@@ -1529,13 +1525,7 @@ impl Tool for Glob {
             format!("{total} 个文件匹配 {pattern}")
         };
         Ok(ToolOutput {
-            content: serde_json::json!({
-                "pattern": pattern,
-                "total": total,
-                "scan_truncated": scan_truncated,
-                "files": rows.iter().map(|(p, s)| serde_json::json!({"path": p, "size": s})).collect::<Vec<_>>(),
-            })
-            .to_string(),
+            content: content.to_string(),
             preview,
             events: Vec::new(),
             artifact: None,
@@ -1973,10 +1963,11 @@ mod tests {
             "{}",
             output.content
         );
-        assert!(output.content.contains("扫描已截断"), "{}", output.content);
+        let note = payload["note"].as_str().expect("截断说明必须进 JSON");
+        assert!(note.contains("扫描已截断"), "{}", output.content);
         assert!(output.preview.contains("扫描已截断"), "{}", output.preview);
         assert!(
-            !output.content.contains("只显示前"),
+            !note.contains("只显示前"),
             "扫描截断不能冒充结果条数截断: {}",
             output.content
         );
