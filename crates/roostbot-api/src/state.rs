@@ -364,6 +364,10 @@ pub struct AppState {
     /// GitHub 连接器（issue #181）。默认按 `ROOSTBOT_GITHUB_API_BASE_URL` 构造；
     /// 契约测试注入假传输，离网断言 PR / diff / 评论路径。
     pub github_api: Arc<dyn roostbot_coding::GitHubApi>,
+    /// Coding 写闭环的 git（smart HTTP）基地址（issue #340）。
+    ///
+    /// 默认 `https://github.com`；契约测试注入本地裸仓库，clone / push 全部离网。
+    pub github_git_base: String,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
     ///
     /// `None` = 显式禁用（`ROOSTBOT_MARKET_DISABLED=1`）。未配置
@@ -420,6 +424,8 @@ pub struct AppStateBuilder {
     sec_fetcher: Option<Arc<dyn SecFetcher>>,
     /// GitHub 连接器；默认真实 REST，测试可注入假传输。
     github_api: Option<Arc<dyn roostbot_coding::GitHubApi>>,
+    /// git 上游基地址；默认从环境变量读，测试可指向本地裸仓库。
+    github_git_base: Option<String>,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
@@ -605,6 +611,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_github_api(mut self, api: Arc<dyn roostbot_coding::GitHubApi>) -> Self {
         self.github_api = Some(api);
+        self
+    }
+
+    /// 显式指定 git 上游（契约测试用本地裸仓库，离网跑 clone / push）。
+    #[must_use]
+    pub fn with_github_git_base(mut self, base: impl Into<String>) -> Self {
+        self.github_git_base = Some(base.into());
         self
     }
 
@@ -1030,6 +1043,9 @@ impl AppStateBuilder {
             github_api: self
                 .github_api
                 .unwrap_or_else(|| Arc::new(roostbot_coding::HttpGitHubApi::from_env())),
+            github_git_base: self
+                .github_git_base
+                .unwrap_or_else(roostbot_coding::git::GitWorkspace::from_env_base_url),
             market_provider,
             // 推送层由入口 / 测试在 `build()` 之后注入（连 Redis 是异步的）。
             market_stream: None,
@@ -1188,6 +1204,7 @@ impl AppState {
             tiers: None,
             sec_fetcher: None,
             github_api: None,
+            github_git_base: None,
             memory: None,
             skills: None,
             catalog: None,

@@ -11,13 +11,19 @@
 //!
 //! 响应里没有 token，也没有上游的原始错误体（只保留可读 message）。
 
+use std::path::PathBuf;
+
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
+use roostbot_coding::git::{
+    CleanupResult, CloneResult, CommitResult, GitWorkspace, PushResult, RepoStatus, WorktreeResult,
+};
 use roostbot_coding::{
-    CheckRuns, NewComment, PullRequest, PullRequestFile, RepoSlug, ReviewComment, validate_pr_state,
+    CheckRuns, GitHubTokenProvider, NewComment, NewPullRequest, PullRequest, PullRequestFile,
+    RepoSlug, ReviewComment, validate_pr_state,
 };
 use roostbot_core::{ThreadId, WorkspaceId};
 use serde::{Deserialize, Serialize};
@@ -65,6 +71,42 @@ pub const ROUTES: &[Route] = &[
         Method::POST,
         "/api/v1/workspaces/{workspace_id}/coding/github/repos/{owner}/{repo}/pull-requests/{number}/task",
         || post(start_task),
+    ),
+    // ---- 写闭环（issue #340）：clone / worktree / commit / push / PR ----
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/clone",
+        || post(clone_repo),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/worktrees",
+        || post(create_worktree),
+    ),
+    route(
+        Method::DELETE,
+        "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/worktrees",
+        || delete(cleanup_worktree),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/commit",
+        || post(commit),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/push",
+        || post(push),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/pull-requests",
+        || post(open_pull_request),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/status",
+        || get(repo_status),
     ),
 ];
 
@@ -158,6 +200,107 @@ pub struct TaskView {
     pub run_id: String,
     pub turn_id: String,
     pub comments_included: usize,
+}
+
+// ---------------------------------------------------------------- 写闭环形状
+
+#[derive(Debug, Deserialize)]
+pub struct WorktreeBody {
+    pub task_id: String,
+    /// 缺省 `HEAD`（clone 后的默认分支）。
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    /// 可配置分支名；必须以 `roostbot/` 开头。
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitBody {
+    pub worktree: String,
+    pub message: String,
+    /// 省略 = 提交全部改动；显式空数组按 400 拒绝。
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PushBody {
+    pub worktree: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CleanupBody {
+    pub worktree: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PullRequestBody {
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub head: Option<String>,
+    /// 没给 `head` 时从任务 worktree 的当前分支推导。
+    #[serde(default)]
+    pub worktree: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CloneView {
+    pub repo: String,
+    #[serde(flatten)]
+    pub result: CloneResult,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorktreeView {
+    pub repo: String,
+    #[serde(flatten)]
+    pub result: WorktreeResult,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommitView {
+    pub repo: String,
+    pub worktree: String,
+    #[serde(flatten)]
+    pub result: CommitResult,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PushView {
+    pub repo: String,
+    pub worktree: String,
+    #[serde(flatten)]
+    pub result: PushResult,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CleanupView {
+    pub repo: String,
+    pub worktree: String,
+    #[serde(flatten)]
+    pub result: CleanupResult,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusView {
+    pub repo: String,
+    #[serde(flatten)]
+    pub status: RepoStatus,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreatedPullRequest {
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub base: String,
+    pub head: String,
 }
 
 fn repo(owner: &str, name: &str) -> Result<RepoSlug, ApiError> {
@@ -434,6 +577,235 @@ fn truncate(text: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+// ---------------------------------------------------------------- 写闭环 handlers
+
+/// git 写命令可能跑几十秒（clone / push），一律丢到 blocking 线程池。
+async fn run_git_task<T, F>(task: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, roostbot_coding::CodingError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|err| ApiError::Internal(format!("git 任务失败: {err}")))?
+        .map_err(ApiError::from)
+}
+
+fn content_location(raw: &str) -> Result<HeaderValue, ApiError> {
+    HeaderValue::from_str(raw).map_err(|_| ApiError::Internal("Content-Location 非法".to_owned()))
+}
+
+/// `POST .../coding/repos/{owner}/{repo}/clone`
+pub async fn clone_repo(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((raw_ws, owner, name)): AxumPath<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let ws = workspace_for(&state, &principal, &raw_ws).await?;
+    let repo = repo(&owner, &name)?;
+    let provider = coding::WorkspaceTokenProvider::new(&state, &principal.user_id, ws.id);
+    let token = provider.token(&repo).await?;
+    let root = PathBuf::from(&ws.root_path);
+    let git = GitWorkspace::new(state.github_git_base.clone());
+    let task_repo = repo.clone();
+    let result = run_git_task(move || git.clone_repo(&root, &task_repo, &token)).await?;
+    let location = content_location(&format!(
+        "/api/v1/workspaces/{}/coding/repos/{}/{}/status",
+        ws.id,
+        repo.owner(),
+        repo.name()
+    ))?;
+    Ok((
+        StatusCode::CREATED,
+        [(header::CONTENT_LOCATION, location)],
+        Json(CloneView {
+            repo: repo.as_string(),
+            result,
+        }),
+    )
+        .into_response())
+}
+
+/// `POST .../coding/repos/{owner}/{repo}/worktrees`
+pub async fn create_worktree(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((raw_ws, owner, name)): AxumPath<(String, String, String)>,
+    Json(body): Json<WorktreeBody>,
+) -> Result<Json<WorktreeView>, ApiError> {
+    let ws = workspace_for(&state, &principal, &raw_ws).await?;
+    let repo = repo(&owner, &name)?;
+    let root = PathBuf::from(&ws.root_path);
+    let task_repo = repo.clone();
+    let result = run_git_task(move || {
+        roostbot_coding::git::create_worktree(
+            &root,
+            &task_repo,
+            &body.task_id,
+            body.base_ref.as_deref(),
+            body.branch.as_deref(),
+        )
+    })
+    .await?;
+    Ok(Json(WorktreeView {
+        repo: repo.as_string(),
+        result,
+    }))
+}
+
+/// `DELETE .../coding/repos/{owner}/{repo}/worktrees`
+pub async fn cleanup_worktree(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((raw_ws, owner, name)): AxumPath<(String, String, String)>,
+    Json(body): Json<CleanupBody>,
+) -> Result<Json<CleanupView>, ApiError> {
+    let ws = workspace_for(&state, &principal, &raw_ws).await?;
+    let repo = repo(&owner, &name)?;
+    let root = PathBuf::from(&ws.root_path);
+    let worktree = body.worktree;
+    let task_worktree = worktree.clone();
+    let result =
+        run_git_task(move || roostbot_coding::git::cleanup_worktree(&root, &task_worktree)).await?;
+    Ok(Json(CleanupView {
+        repo: repo.as_string(),
+        worktree,
+        result,
+    }))
+}
+
+/// `POST .../coding/repos/{owner}/{repo}/commit`
+pub async fn commit(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((raw_ws, owner, name)): AxumPath<(String, String, String)>,
+    Json(body): Json<CommitBody>,
+) -> Result<Json<CommitView>, ApiError> {
+    let ws = workspace_for(&state, &principal, &raw_ws).await?;
+    let repo = repo(&owner, &name)?;
+    let root = PathBuf::from(&ws.root_path);
+    let worktree = body.worktree;
+    let task_worktree = worktree.clone();
+    let message = body.message;
+    let paths = body.paths;
+    let result = run_git_task(move || {
+        roostbot_coding::git::commit(&root, &task_worktree, &message, paths.as_deref())
+    })
+    .await?;
+    Ok(Json(CommitView {
+        repo: repo.as_string(),
+        worktree,
+        result,
+    }))
+}
+
+/// `POST .../coding/repos/{owner}/{repo}/push`
+pub async fn push(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((raw_ws, owner, name)): AxumPath<(String, String, String)>,
+    Json(body): Json<PushBody>,
+) -> Result<Json<PushView>, ApiError> {
+    let ws = workspace_for(&state, &principal, &raw_ws).await?;
+    let repo = repo(&owner, &name)?;
+    let provider = coding::WorkspaceTokenProvider::new(&state, &principal.user_id, ws.id);
+    let token = provider.token(&repo).await?;
+    let root = PathBuf::from(&ws.root_path);
+    let worktree = body.worktree;
+    let task_worktree = worktree.clone();
+    let result =
+        run_git_task(move || roostbot_coding::git::push(&root, &task_worktree, &token)).await?;
+    Ok(Json(PushView {
+        repo: repo.as_string(),
+        worktree,
+        result,
+    }))
+}
+
+/// `POST .../coding/repos/{owner}/{repo}/pull-requests`
+pub async fn open_pull_request(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((raw_ws, owner, name)): AxumPath<(String, String, String)>,
+    Json(body): Json<PullRequestBody>,
+) -> Result<Response, ApiError> {
+    let ws = workspace_for(&state, &principal, &raw_ws).await?;
+    let repo = repo(&owner, &name)?;
+    let root = PathBuf::from(&ws.root_path);
+
+    let head = match body.head.as_deref().map(str::trim) {
+        Some(head) if !head.is_empty() => head.to_owned(),
+        _ => {
+            let worktree = body.worktree.clone().ok_or_else(|| {
+                ApiError::BadRequest("需要 head 或 worktree 来确定 PR 分支".to_owned())
+            })?;
+            run_git_task(move || roostbot_coding::git::worktree_branch(&root, &worktree)).await?
+        }
+    };
+    // main / master 与非 roostbot/ 分支一律拒绝（PR 只能来自任务分支）。
+    roostbot_coding::git::ensure_push_branch(&head)?;
+    let base = body
+        .base
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("main")
+        .to_owned();
+
+    let provider = coding::WorkspaceTokenProvider::new(&state, &principal.user_id, ws.id);
+    let token = provider.token(&repo).await?;
+    let pull = state
+        .github_api
+        .create_pull_request(
+            &token,
+            &repo,
+            NewPullRequest {
+                title: &body.title,
+                body: body.body.as_deref(),
+                base: &base,
+                head: &head,
+            },
+        )
+        .await?;
+    let location = content_location(&format!(
+        "/api/v1/workspaces/{}/coding/repos/{}/{}/pull-requests/{}",
+        ws.id,
+        repo.owner(),
+        repo.name(),
+        pull.number
+    ))?;
+    Ok((
+        StatusCode::CREATED,
+        [(header::CONTENT_LOCATION, location)],
+        Json(CreatedPullRequest {
+            repo: repo.as_string(),
+            number: pull.number,
+            url: pull.html_url,
+            title: pull.title,
+            base: pull.base_ref,
+            head: pull.head_ref,
+        }),
+    )
+        .into_response())
+}
+
+/// `GET .../coding/repos/{owner}/{repo}/status`
+pub async fn repo_status(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((raw_ws, owner, name)): AxumPath<(String, String, String)>,
+) -> Result<Json<StatusView>, ApiError> {
+    let ws = workspace_for(&state, &principal, &raw_ws).await?;
+    let repo = repo(&owner, &name)?;
+    let root = PathBuf::from(&ws.root_path);
+    let task_repo = repo.clone();
+    let status = run_git_task(move || roostbot_coding::git::status(&root, &task_repo)).await?;
+    Ok(Json(StatusView {
+        repo: repo.as_string(),
+        status,
+    }))
 }
 
 #[cfg(test)]

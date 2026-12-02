@@ -13,6 +13,10 @@
 > 何时重估：需要多仓库/组织安装、按 repo 细粒度授权或推送分支时，改为 GitHub App
 > 安装 token（JWT 签发 + installation token 刷新）并加分支保护校验；需要离线评论
 > 历史时再考虑在平台侧落一份只读镜像。
+>
+> **更新（issue #340）**：写闭环（clone / worktree / commit / push / PR）已由
+> ADR 0053 落地；本 ADR 的只读 + 评论部分仍然有效，凭据仍按工作区存 PAT，
+> GitHub App 安装 token 经 `GitHubTokenProvider` 替换。
 
 ## 背景
 

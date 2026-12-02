@@ -7,6 +7,8 @@
 //! | `Unauthorized` | 401 | （字符串 detail；token 已失效） |
 //! | `Forbidden` | 403 | `github_forbidden` |
 //! | `NotFound` | 404 | （字符串 detail） |
+//! | `Conflict` | 409 | `coding_conflict` |
+//! | `NotConnected` | 409 | `github_not_connected` |
 //! | `RateLimited` | 429 | （字符串 detail + `Retry-After`） |
 //! | `InvalidRepo` / `InvalidRequest` | 400 | （字符串 detail） |
 //! | `Unavailable` | 502 | `github_unavailable` |
@@ -31,6 +33,13 @@ impl From<CodingError> for ApiError {
                 Self::forbidden_with(json!({"code": "github_forbidden", "message": message}))
             }
             CodingError::NotFound => Self::NotFound("GitHub 资源不存在".to_owned()),
+            CodingError::Conflict(message) => {
+                Self::conflict_with(json!({"code": "coding_conflict", "message": message}))
+            }
+            CodingError::NotConnected => Self::conflict_with(json!({
+                "code": "github_not_connected",
+                "message": "这个工作区还没有连接 GitHub",
+            })),
             CodingError::RateLimited { retry_after_secs } => {
                 Self::TooManyRequests(format!("GitHub 上游限流，{retry_after_secs} 秒后重试"))
             }

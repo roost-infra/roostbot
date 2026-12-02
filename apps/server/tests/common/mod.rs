@@ -35,17 +35,26 @@ impl Harness {
 
     /// 小容量夹具：避免测试真的写 8 MiB。
     pub fn with_limits(limits: MemoryLimits) -> Self {
-        Self::build(limits, None)
+        Self::build(limits, None, None)
     }
 
     /// 注入假 GitHub 连接器（coding 契约测试离网跑成功路径）。
     pub fn with_github_api(api: Arc<dyn roostbot_coding::GitHubApi>) -> Self {
-        Self::build(MemoryLimits::default(), Some(api))
+        Self::build(MemoryLimits::default(), Some(api), None)
+    }
+
+    /// 同时注入假 GitHub 与 git 上游基地址（写闭环：clone / push 指向本地裸仓库）。
+    pub fn with_github_git(
+        api: Arc<dyn roostbot_coding::GitHubApi>,
+        git_base: impl Into<String>,
+    ) -> Self {
+        Self::build(MemoryLimits::default(), Some(api), Some(git_base.into()))
     }
 
     fn build(
         limits: MemoryLimits,
         github_api: Option<Arc<dyn roostbot_coding::GitHubApi>>,
+        git_base: Option<String>,
     ) -> Self {
         let data_dir = tempfile::tempdir().expect("建临时 data_dir");
         let settings = Settings {
@@ -70,6 +79,9 @@ impl Harness {
             .with_artifact_blobs(Arc::new(roostbot_api::artifacts::FakeBlobs::new()));
         if let Some(api) = github_api {
             builder = builder.with_github_api(api);
+        }
+        if let Some(git_base) = git_base {
+            builder = builder.with_github_git_base(git_base);
         }
         let state = builder.build();
         Self {

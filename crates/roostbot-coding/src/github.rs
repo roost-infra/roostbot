@@ -9,8 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    CheckRun, CheckRuns, CodingError, GitHubApi, NewComment, PostedComment, PullRequest,
-    PullRequestFile, RepoSlug, ReviewComment, Viewer, validate_pr_state,
+    CheckRun, CheckRuns, CodingError, GitHubApi, NewComment, NewPullRequest, PostedComment,
+    PullRequest, PullRequestFile, RepoSlug, ReviewComment, Viewer, git::validate_branch_name,
+    validate_pr_state,
 };
 
 /// 部署配置：GitHub API 基地址（企业版 / 契约测试的本地假上游）。
@@ -23,6 +24,9 @@ pub const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
 const PAGE_SIZE: usize = 100;
 /// 评论正文上限：与本地 code review 的口径一致，避免把整篇文档塞进 PR 评论。
 const MAX_COMMENT_CHARS: usize = 10_000;
+/// PR 标题 / 正文上限（GitHub 的宽松口径，主要防呆）。
+const MAX_PR_TITLE_CHARS: usize = 256;
+const MAX_PR_BODY_CHARS: usize = 30_000;
 /// HTTP 超时。连接器是交互式路径，宁可快速失败。
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -518,6 +522,47 @@ impl GitHubApi for HttpGitHubApi {
             .call(token, reqwest::Method::POST, &path, Some(body_json))
             .await?;
         decode::<RawPostedComment>(value).map(PostedComment::from)
+    }
+
+    async fn create_pull_request(
+        &self,
+        token: &str,
+        repo: &RepoSlug,
+        input: NewPullRequest<'_>,
+    ) -> Result<PullRequest, CodingError> {
+        let title = input.title.trim();
+        if title.is_empty() || title.chars().count() > MAX_PR_TITLE_CHARS {
+            return Err(CodingError::InvalidRequest(format!(
+                "PR 标题不能为空且不能超过 {MAX_PR_TITLE_CHARS} 字符"
+            )));
+        }
+        validate_branch_name(input.base)?;
+        validate_branch_name(input.head)?;
+        if input.base == input.head {
+            return Err(CodingError::InvalidRequest(
+                "PR 的 base 与 head 不能相同".to_owned(),
+            ));
+        }
+        let body = input.body.unwrap_or_default().trim();
+        if body.chars().count() > MAX_PR_BODY_CHARS {
+            return Err(CodingError::InvalidRequest(format!(
+                "PR 正文不能超过 {MAX_PR_BODY_CHARS} 字符"
+            )));
+        }
+        let value = self
+            .call(
+                token,
+                reqwest::Method::POST,
+                &format!("/repos/{}/{}/pulls", repo.owner(), repo.name()),
+                Some(json!({
+                    "title": title,
+                    "body": body,
+                    "head": input.head,
+                    "base": input.base,
+                })),
+            )
+            .await?;
+        decode::<RawPullRequest>(value).map(PullRequest::from)
     }
 }
 

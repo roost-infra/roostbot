@@ -15,7 +15,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use roostbot_agent::tool::ToolRegistry;
-use roostbot_coding::{GitHubApi, GitHubCommentTool, GitHubPullRequestTool, Viewer};
+use roostbot_coding::{
+    CodingError, GitHubApi, GitHubCommentTool, GitHubPullRequestTool, GitHubTokenProvider,
+    RepoSlug, Viewer,
+};
 use roostbot_core::WorkspaceId;
 use roostbot_store::NewIntegrationAccount;
 use serde_json::{Value, json};
@@ -58,6 +61,50 @@ impl fmt::Debug for StoredConnection {
 
 fn account_ref(workspace_id: WorkspaceId) -> String {
     workspace_id.to_string()
+}
+
+/// 当前实现：工作区级 PAT（`integration_accounts` 解封）。
+///
+/// 写闭环只依赖 [`GitHubTokenProvider`]，后续 GitHub App 安装 token 只要替换这个
+/// 实现（按 repo 粒度取/刷新安装 token），clone / push 代码不用改。
+pub struct WorkspaceTokenProvider {
+    state: AppState,
+    user_id: String,
+    workspace_id: WorkspaceId,
+}
+
+impl WorkspaceTokenProvider {
+    #[must_use]
+    pub fn new(state: &AppState, user_id: &str, workspace_id: WorkspaceId) -> Self {
+        Self {
+            state: state.clone(),
+            user_id: user_id.to_owned(),
+            workspace_id,
+        }
+    }
+}
+
+impl fmt::Debug for WorkspaceTokenProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceTokenProvider")
+            .field("state", &"<app>")
+            .field("user_id", &self.user_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[async_trait::async_trait]
+impl GitHubTokenProvider for WorkspaceTokenProvider {
+    async fn token(&self, _repo: &RepoSlug) -> Result<String, CodingError> {
+        let connection = connection(&self.state, &self.user_id, self.workspace_id)
+            .await
+            .map_err(|err| CodingError::Unavailable(format!("读 GitHub 连接失败: {err}")))?;
+        connection
+            .map(|connection| connection.token().to_owned())
+            .ok_or(CodingError::NotConnected)
+    }
 }
 
 /// 读连接；没有行 / 状态不是 `connected` 时返回 `None`。
