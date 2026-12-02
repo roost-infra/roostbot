@@ -724,7 +724,7 @@ async fn cleanup_without_task_record_refuses_unknown_branch() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(
-        body["detail"]
+        body["detail"]["message"]
             .as_str()
             .unwrap_or_default()
             .contains("所有权记录"),
