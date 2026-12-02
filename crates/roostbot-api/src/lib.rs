@@ -158,5 +158,7 @@ pub use sec_fetch::{FetchedDocument, HttpSecFetcher, SecFetchError, SecFetcher};
 pub use secrets::{SecretBox, SecretError, V1SecretBox, V2SecretBox, VAULT_KEY_ENV};
 pub use skills_fs::SkillFs;
 pub use skills_prompt::{content_hash, render_skills_prompt, skills_append};
-pub use skills_sync::{SkillSyncReport, is_agent_installed, sync_workspace_skills};
+pub use skills_sync::{
+    SkillSyncReport, is_agent_installed, sync_workspace_skills, sync_workspace_skills_force,
+};
 pub use state::{AppState, AppStateBuilder, Stores};

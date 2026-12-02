@@ -48,7 +48,8 @@ pub use model::{
 };
 pub use sink::{AgentSink, FanoutSink, MemorySink, NullSink};
 pub use skills_read::{
-    READ_FILE_TOOL, SkillLoadedRecorder, SkillsReadMiddleware, skill_name_from_read_path,
+    READ_FILE_TOOL, SkillLoadedRecorder, SkillToolGate, SkillsReadMiddleware,
+    skill_name_from_read_path,
 };
 pub use subagent::{
     ParentScope, SubAgentDirective, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner,

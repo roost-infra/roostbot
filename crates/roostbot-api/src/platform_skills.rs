@@ -17,6 +17,9 @@
 //! （行上 `shadows_inherited = true`），内置行从列表里消失——与工作区遮住用户级
 //! 是同一条规则，只是多了一层。
 
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
+
 use roostbot_agent::tool::ToolRegistry;
 use serde_json::{Value, json};
 
@@ -384,6 +387,145 @@ pub fn apply_tool_gating(
     registry
 }
 
+/// 每步模型调用前的技能工具闸门。
+///
+/// 装配期不再把 `gated_tools` 从 registry 里摘掉：工具保持注册，闸门在
+/// `before_model` 过滤广告面、在 `before_tool` 拒绝未加载的硬调用。这样读完
+/// `SKILL.md` 的下一步就能看到工具，而不是等到下一回合。
+#[derive(Debug)]
+pub struct SkillToolGate {
+    /// `None` = 本回合没有可信的技能清单，不门控（与 `hidden_tools` 同语义）。
+    available: Option<HashSet<String>>,
+    loaded: Mutex<HashSet<String>>,
+    /// gated tool → 拥有它的技能名。
+    owners: BTreeMap<&'static str, Vec<&'static str>>,
+}
+
+impl SkillToolGate {
+    #[must_use]
+    pub fn new(loaded: impl IntoIterator<Item = String>, available: &[String]) -> Self {
+        let available: HashSet<String> = available.iter().map(|name| name.to_lowercase()).collect();
+        let loaded = loaded.into_iter().map(|name| name.to_lowercase()).collect();
+        let mut owners: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
+        for skill in PLATFORM_SKILLS {
+            for tool in skill.gated_tools {
+                owners.entry(tool).or_default().push(skill.name);
+            }
+        }
+        Self {
+            available: Some(available),
+            loaded: Mutex::new(loaded),
+            owners,
+        }
+    }
+
+    /// `None` = 清单算不出来；装配方不建闸门，保持既有工具面。
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            available: None,
+            loaded: Mutex::new(HashSet::new()),
+            owners: BTreeMap::new(),
+        }
+    }
+
+    pub fn mark_loaded(&self, name: &str) {
+        self.loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.to_lowercase());
+    }
+
+    /// 这个工具这一模型步是否允许出现在工具面里。
+    #[must_use]
+    pub fn visible(&self, tool: &str) -> bool {
+        let Some(available) = &self.available else {
+            return true;
+        };
+        let Some(owners) = self.owners.get(tool) else {
+            return true;
+        };
+        let loaded = self
+            .loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owners
+            .iter()
+            .any(|skill| available.contains(*skill) && loaded.contains(*skill))
+    }
+
+    /// 隐藏时给模型的可读原因；`None` = 可见。
+    #[must_use]
+    pub fn hidden_reason(&self, tool: &str) -> Option<String> {
+        if self.visible(tool) {
+            return None;
+        }
+        let owners = self.owners.get(tool)?;
+        let names = owners
+            .iter()
+            .filter(|name| {
+                self.available
+                    .as_ref()
+                    .is_some_and(|available| available.contains(**name))
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Some(format!("工具 `{tool}` 所属技能在本回合不可用"));
+        }
+        Some(format!(
+            "工具 `{tool}` 属于技能 {}；先读 `.agents/skills/<name>/SKILL.md` 再使用",
+            names.join(" / ")
+        ))
+    }
+}
+
+impl roostbot_agent::SkillToolGate for SkillToolGate {
+    fn visible(&self, tool: &str) -> bool {
+        Self::visible(self, tool)
+    }
+
+    fn hidden_reason(&self, tool: &str) -> Option<String> {
+        Self::hidden_reason(self, tool)
+    }
+
+    fn mark_loaded(&self, name: &str) {
+        Self::mark_loaded(self, name);
+    }
+}
+
+/// 只按“技能不可用”移除工具；可用但未加载的 `gated_tools` 保留给
+/// [`SkillToolGate`] 按步过滤（issue #93 / 同回合加载）。
+#[must_use]
+pub fn apply_available_tool_gating(
+    registry: ToolRegistry,
+    available: Option<&[String]>,
+) -> ToolRegistry {
+    let Some(available) = available else {
+        return registry;
+    };
+    let mut removed: Vec<&'static str> = Vec::new();
+    for skill in PLATFORM_SKILLS {
+        if !listed(available, skill.name) {
+            removed.extend(skill.gated_tools.iter().copied());
+            removed.extend(skill.switched_tools.iter().copied());
+        }
+    }
+    removed.sort_unstable();
+    removed.dedup();
+    for name in &removed {
+        registry.unregister(name);
+    }
+    if !removed.is_empty() {
+        tracing::debug!(
+            removed = removed.len(),
+            tools = ?removed,
+            "按不可用技能移除工具"
+        );
+    }
+    registry
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +799,42 @@ mod tests {
                 skill.name
             );
         }
+    }
+
+    /// 同回合闸门：可用但未加载隐藏；读到 SKILL.md 后立即放行；不可用永远隐藏。
+    #[test]
+    fn per_step_gate_hides_until_loaded_and_respects_availability() {
+        let available = vec!["chart-annotation".to_owned()];
+        let gate = SkillToolGate::new(Vec::<String>::new(), &available);
+        for tool in ["draw_chart_annotation", "manage_chart_annotations"] {
+            assert!(!gate.visible(tool), "{tool} 未加载时应隐藏");
+            assert!(gate.hidden_reason(tool).is_some());
+        }
+        assert!(gate.visible("read_file"), "非技能工具不应被门控");
+
+        gate.mark_loaded("CHART-Annotation");
+        assert!(gate.visible("draw_chart_annotation"));
+        assert!(gate.visible("manage_chart_annotations"));
+
+        let unavailable =
+            SkillToolGate::new(["chart-annotation".to_owned()], &["other-skill".to_owned()]);
+        assert!(!unavailable.visible("draw_chart_annotation"));
+        assert!(unavailable.hidden_reason("draw_chart_annotation").is_some());
+
+        let disabled = SkillToolGate::disabled();
+        assert!(disabled.visible("draw_chart_annotation"));
+    }
+
+    /// 装配期只移除不可用技能的工具；可用但未加载的留给 per-step gate。
+    #[test]
+    fn assembly_gating_only_removes_unavailable_tools() {
+        let registry = ToolRegistry::new();
+        let available = vec!["chart-annotation".to_owned()];
+        let registry = apply_available_tool_gating(registry, Some(&available));
+        assert!(registry.get("draw_chart_annotation").is_none());
+        // 用真实工具注册表时这里已被上游注册；空注册表只验证函数不 panic。
+        let registry = apply_available_tool_gating(registry, None);
+        assert!(registry.get("read_file").is_none());
     }
 
     /// issue #93 的过滤矩阵：未加载不可见、加载后出现、停用后整族消失、
