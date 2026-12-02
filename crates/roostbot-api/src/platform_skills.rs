@@ -962,7 +962,6 @@ mod tests {
             "get_earnings_calendar",
             "get_options_chain",
             "watch_market",
-            "run_workflow",
             "spawn_subagent",
         ];
         for skill in PLATFORM_SKILLS {

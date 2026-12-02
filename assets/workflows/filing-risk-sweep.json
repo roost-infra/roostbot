@@ -1,0 +1,38 @@
+{
+  "name": "filing-risk-sweep",
+  "version": 1,
+  "description": "对 args.tickers 中的每个标的先读最新财报，再逐项压力测试；各标的独立推进，无阶段屏障",
+  "params_schema": {
+    "type": "object",
+    "required": ["tickers"],
+    "properties": {
+      "tickers": {
+        "type": "array",
+        "minItems": 1,
+        "items": { "type": "string" }
+      }
+    }
+  },
+  "fail_fast": false,
+  "max_concurrency": 4,
+  "steps": [
+    {
+      "id": "reviewed",
+      "type": "pipeline",
+      "over": "params.tickers",
+      "max_concurrency": 4,
+      "stages": [
+        {
+          "type": "agent",
+          "subagent": "research",
+          "prompt": "阅读 {{item}} 最新一份 10-Q/财报：分部业绩、指引变化、新增风险措辞。输出简洁摘要，保留数字与来源。"
+        },
+        {
+          "type": "agent",
+          "subagent": "equity-analyst",
+          "prompt": "针对 {{item}} 的摘要做压力测试：它高估了什么、漏掉了什么、哪些结论只是未经核实的假设？\n\n摘要：\n{{prev}}"
+        }
+      ]
+    }
+  ]
+}

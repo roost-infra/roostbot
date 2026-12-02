@@ -1,138 +1,127 @@
 ---
 name: run-workflow
-description: "Fan a data-driven pipeline out across subagents and synthesize the results, using spawn_agent / wait_agent by hand; there is no RunWorkflow tool in this deployment. Triggers on fan out, parallel subagents, one per ticker, workflow pipeline."
+description: "Fan a data-driven pipeline out across subagents with the native workflow engine (list/create/update/delete/run_workflow). Use for one dispatch per ticker, filing or finding, then synthesize. Triggers on fan out, parallel subagents, workflow pipeline, ticker briefs."
 ---
 
-# Programmatic Workflows (fan-out by hand)
+# Programmatic Workflows
 
-## Availability in this deployment
+This deployment has the native **RunWorkflow** engine. It is declarative JSON,
+not JavaScript: no eval, no QuickJS. The five tools are available:
 
-**No workflow runner.** This deployment has no `RunWorkflow` tool, no JavaScript
-pipeline executor, no `.agents/workflows/` store and no `TaskOutput`. The orchestration
-still happens — by hand, with `spawn_agent` (one child per item, the prompt carries
-everything the child needs), `wait_agent` to collect, `send_message` to steer and
-`close_agent` when a child is done. Fan out a handful at a time rather than 64: the
-limit is your own step budget, and you collect the results in the conversation rather
-than from a `result.json`. The sections below explain the pipeline semantics (fan-out,
-no barrier between stages, null-on-failure, synthesis over raw output) so you can hold
-the same shape by hand; the JavaScript API is reference, not runnable, and no script
-file below will execute.
-
-**Files this deployment does not ship.** This asset is the `SKILL.md` only. Where the
-text below points at a `references/`, `scripts/`, `assets/` or `TROUBLESHOOTING.md`
-file from the original skill pack, treat it as background you must reconstruct from
-the rules stated here — not as a file you can open. If the user's workspace holds a
-copy of the pack, read it there and say that is where it came from.
-
-
-Use a fan-out when a deterministic pipeline should orchestrate multiple subagents —
-fan-out research then synthesize, classify then act per item, generate then verify.
-Prefer it over spawning one subagent at a time when the dispatches are data-driven (one
-per ticker, per filing, per finding). Do NOT fan out for a single subagent (spawn one
-and wait) or for code that dispatches nothing (use `execute_code`).
-
-## How this runs here
-
-There is no workflow runner in this deployment (see Availability). The same pipeline
-runs by hand:
-
-1. `spawn_agent` one child per item. The prompt carries everything — the child sees
-   nothing of this conversation, of the script, or of its siblings.
-2. `wait_agent` to collect, or `send_message` to steer a child that is still working.
-3. Synthesize in your own reply from the children's final texts. There is no
-   `result.json` and no child-output tool; a child that returns nothing usable is a gap
-   you name, not a zero.
-4. `close_agent` when a child is done.
-
-Keep the fan-out to a handful at a time: each child is a real turn, so the limit is
-your own step budget rather than a dispatch cap.
-
-## The script (reference — nothing here executes)
-
-The upstream tool ran a JavaScript script server-side. Nothing runs one here, so treat
-this as the shape a hand-run pipeline takes in pseudocode.
-
-You write JavaScript (ES2020). It executes server-side: the script itself cannot touch the workspace filesystem — the subagents it dispatches can. The script must declare a pure object literal first:
-
-```js
-export const meta = { name: 'ticker-briefs', description: 'Fan out research, synthesize' }
+```
+list_workflows   列出内置 + 当前用户保存的 workflow
+create_workflow  保存一份 JSON DAG，不执行
+update_workflow  更新定义（expected_version 防并发覆盖）
+delete_workflow  删除用户定义（同名内置重新可见）
+run_workflow     创建后台 run 并立即返回；进度走 workflow 帧，结果用 run_id 查
 ```
 
-`name` (letters, digits, `-`, `_`) and `description` are required; no variables or function calls inside the literal. The rest of the body is free-form async JS — top-level `await` and `return` both work, and the `return` value (JSON-serializable) becomes the run result. Return a synthesis rather than the raw children: a large result is clipped for display, and a clipped object is unparseable.
+Built-ins ship in `assets/workflows/`:
 
-## Built-ins (reference semantics)
+- `ticker-briefs` — one research child per ticker, then synthesize.
+- `filing-risk-sweep` — read each filing, then stress-test that summary; per
+  ticker stages run independently with no barrier between stages.
 
-- `await agent(prompt, opts?)` — dispatch one subagent, resolve to its result text. The child starts blank: it sees nothing of this conversation, of the script, or of its sibling children, so the prompt must carry everything it needs — and its final text is the whole of what comes back. `opts`: `agentType` (default `'general-purpose'`; same types as `spawn_agent`), `label` (display name), `phase` (progress group), `schema` (JSON Schema — the child answers as matching JSON and the resolved value is the **parsed object**, or `null` if it cannot).
-- `await pipeline(items, ...stages)` — **the default for multi-stage work.** Each item flows through every stage independently, with NO barrier between stages: item A can be in stage 3 while item B is still in stage 1, so the run costs the slowest single chain rather than the sum of each stage's slowest item. Each stage receives `(prevResult, originalItem, index)`; a throwing stage nulls that item and skips its remaining stages.
-- `await parallel(thunks)` — run an array of `() => Promise` thunks concurrently, resolving to results in order; already-started promises (`parallel([agent(...), ...])`) work too. Use it for a single fan-out, or where the next step genuinely needs the whole set at once — dedup across all results, an early exit when the count is zero, one child weighing the others. Needing to `map`/`filter` between stages is not such a case: do that inside a pipeline stage.
-- `phase(title)` / `log(message)` — progress markers streamed live to the user.
-- `args` — the `params` value the run was given, verbatim.
+List them first: `list_workflows()`.
 
-Failure semantics:
+## Definition shape
 
-- A failed slot resolves to **`null`** — the child errored, timed out, or the run had already spent its dispatch cap. Read `null` as "no result from this call", never as "the child ran and found nothing": a run whose children all return `null` has produced nothing, so check before reporting success and write the synthesis to survive partial results.
-- A call your script got wrong — unknown `agentType`, an oversized prompt or schema — is a bug rather than a failure, and so is an ordinary typo or a wrong shape handed to a helper. Those end the run with the real error, in a `parallel` slot or a `pipeline` stage too, instead of leaving you a silent list of nulls to explain.
-
-Limits (defaults): 64 dispatches per run, 8 running at once — extra `agent()` calls queue, so fan out freely — and 30 minutes per child.
-
-## Examples
-
-Single fan-out — one dispatch per item, synthesized in JS:
-
-```js
-export const meta = { name: 'ticker-briefs', description: 'Research each ticker, then synthesize' }
-
-phase('Research')
-const briefSchema = {
-  type: 'object',
-  properties: { summary: { type: 'string' }, risks: { type: 'array', items: { type: 'string' } } },
-  required: ['summary'],
+```json
+{
+  "name": "ticker-briefs",
+  "version": 1,
+  "description": "对每个标的并行研究，再汇总",
+  "params_schema": {
+    "type": "object",
+    "required": ["tickers"],
+    "properties": {
+      "tickers": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+    }
+  },
+  "fail_fast": true,
+  "max_concurrency": 4,
+  "steps": [
+    {
+      "id": "research",
+      "type": "map",
+      "over": "params.tickers",
+      "max_concurrency": 4,
+      "step": {
+        "type": "agent",
+        "subagent": "research",
+        "prompt": "研究 {{item}} 的行情与新闻，输出 JSON",
+        "output": "json",
+        "required": true,
+        "schema": { "type": "object", "required": ["summary"] }
+      }
+    },
+    {
+      "id": "synthesize",
+      "type": "agent",
+      "subagent": "general-purpose",
+      "prompt": "根据以下结果写简报：{{steps.research}}",
+      "depends_on": ["research"]
+    }
+  ]
 }
-const results = await parallel(args.tickers.map((t) => () =>
-  agent(`Research ${t}: fundamentals, recent news, key risks.`, { agentType: 'research', label: t, schema: briefSchema })))
-
-phase('Synthesize')
-const briefs = {}
-const failed = []
-results.forEach((r, i) => { if (r !== null) briefs[args.tickers[i]] = r; else failed.push(args.tickers[i]) })
-log(`${Object.keys(briefs).length} briefs, ${failed.length} failed`)
-return { briefs, failed }
 ```
 
-Two stages per item, no barrier — a slow filing never holds up the others:
+Step types:
 
-```js
-export const meta = { name: 'filing-risk-sweep', description: 'Summarize each filing, then stress-test it' }
+| type | 语义 |
+|---|---|
+| `agent` | 派一个子代理；`subagent` 是角色名，`output` 可 `text` / `json`，`schema` 可选 |
+| `map` | 对数组每项跑同一个子步骤，保留输入顺序；`over` 如 `params.tickers` |
+| `pipeline` | 对每项依次跑多个 stage，项与项之间无屏障；stage 用 `{{prev}}` 取上一段输出 |
+| `parallel` | 显式并发多个子步骤 |
+| `pass` | 常量 / 参数映射占位 |
 
-const reviewed = await pipeline(
-  args.tickers,
-  (ticker) => agent(`Summarize ${ticker}'s latest 10-Q: segment results, guidance changes, new risk language.`,
-    { agentType: 'research', label: ticker, phase: 'Read' }),
-  (summary, ticker) => summary === null ? null : agent(
-    `Challenge this ${ticker} summary — what does it overstate, omit, or take on trust?\n\n${summary}`,
-    { agentType: 'equity-analyst', label: `${ticker} review`, phase: 'Challenge' }),
-)
+Templates only do lookup, no expressions:
 
-log(`${reviewed.filter((r) => r !== null).length}/${args.tickers.length} reviewed`)
-return Object.fromEntries(args.tickers.map((t, i) => [t, reviewed[i]]))
+```
+{{params.x}}  {{steps.id}}  {{item}}  {{index}}  {{prev}}
 ```
 
-Set `phase` per dispatch rather than calling `phase()` inside a stage: items run concurrently, so a global marker set mid-pipeline reflects whichever item reached it last. Guard each stage on its input, and test against `null` rather than truthiness — `0`, `false` and `""` are answers a child succeeded with, and `summary && agent(...)` would drop them as failures.
+`required: true` 的 agent 失败会让整次 run 失败；非 required 的项默认置
+`null`。`fail_fast: true` 时第一个失败立即终止。
 
-## Saved recipes
+## Pipeline (no barrier)
 
-There is no workflow store and no runner. To keep a recipe you expect to run
-again, write it as a markdown file in the workspace (`write_file`) with the item list,
-the per-item prompt template, the collection rule and the synthesis outline; re-read it
-(`read_file`) next time and execute the same steps by hand.
+`filing-risk-sweep` is the canonical example:
+
+```json
+{
+  "id": "reviewed",
+  "type": "pipeline",
+  "over": "params.tickers",
+  "max_concurrency": 4,
+  "stages": [
+    { "type": "agent", "subagent": "research",
+      "prompt": "读 {{item}} 的最新财报，输出摘要" },
+    { "type": "agent", "subagent": "equity-analyst",
+      "prompt": "压力测试 {{item}} 的摘要：{{prev}}" }
+  ]
+}
+```
+
+Each ticker walks stage 1 → stage 2 independently. A slow filing does not hold
+up the others.
 
 ## Running
 
-The runner does not exist here, so there is no task id and no background run. The
-manual loop is: spawn the children, wait on them, read the results in the conversation,
-and close them. A child's result arrives as a message, not as a file under
-`.agents/threads/.../workflows/`.
+```
+run_workflow(workflow="ticker-briefs", params={"tickers": ["NVDA", "AMD"]})
+```
 
-Failure semantics to keep by hand: a child that errors or times out yields nothing —
-read it as "no result", never as "the child ran and found nothing". Check before
-reporting success, and write the synthesis so it survives partial results.
+Returns a run id immediately. Do not wait for it inside this turn; the workflow
+runs in the background and its progress arrives as workflow frames. Read the
+result later by run id.
+
+## Save and reuse
+
+Use `create_workflow` for a new JSON DAG, `update_workflow` to change one
+(expected_version), `delete_workflow` to remove a user definition. Built-ins
+cannot be deleted; saving a same-named definition shadows the built-in.
+
+Keep run prompts explicit about output shape. For JSON steps the engine already
+appends the JSON-only instruction and retries once on parse/schema failure.
