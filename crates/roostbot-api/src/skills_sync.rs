@@ -26,7 +26,7 @@
 //!
 //! 同步是**幂等**的：hash 相同且文件都在就跳过重写，所以每回合开始都能安全调一次。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -315,6 +315,38 @@ fn read_lock(dir: &Path) -> BTreeMap<String, SkillLockEntry> {
         .into_iter()
         .map(|(name, entry)| (name.to_lowercase(), entry))
         .collect()
+}
+
+/// lock 文件是否**可读且版本认识**。`read_lock` 把"文件不在 / 坏 JSON / 版本不认识"
+/// 统一折成空 map，这里要区分这几种情况：只有"锁文件本身坏了/丢了"才允许用
+/// state 里的所有权快照恢复，不能把"合法的空 lock"也当成丢失。
+fn lock_file_is_valid(dir: &Path) -> bool {
+    read_json::<SkillsLockFile>(&dir.join(SKILLS_LOCK_FILE))
+        .is_some_and(|lock| lock.version == LOCK_VERSION)
+}
+
+/// agent 自装的 lock 条目：发现、冲突保护（以及"快照恢复后发现目录已被替换"）
+/// 共用同一份字段，避免三处各写一遍漂移。
+fn agent_lock_entry(name: &str, files: &BTreeMap<String, String>) -> SkillLockEntry {
+    let hash = tree_hash(files);
+    let stamp = now_rfc3339();
+    SkillLockEntry {
+        name: name.to_owned(),
+        description: parse_frontmatter(files.get(DEFAULT_ENTRY_PATH).map_or("", String::as_str))
+            .1
+            .unwrap_or_default(),
+        owner: "user".to_owned(),
+        source: "agent".to_owned(),
+        source_type: SOURCE_TYPE_AGENT.to_owned(),
+        computed_hash: hash.clone(),
+        confirmed: true,
+        version: hash,
+        license: None,
+        allowed_tools: Vec::new(),
+        installed_at: stamp.clone(),
+        updated_at: stamp,
+        sync: None,
+    }
 }
 
 fn write_lock(
@@ -616,8 +648,9 @@ fn prune_extra_files(
 /// 返回之后才判）。`has_unexpected_entries` 走第一条多余项就返回，先跑它，脏目录
 /// 根本走不到读内容那一步。
 fn skill_dir_matches(target: &Path, files: &BTreeMap<String, String>) -> bool {
+    let expected: BTreeSet<String> = files.keys().cloned().collect();
     target.is_dir()
-        && !has_unexpected_entries(target, files)
+        && !has_unexpected_entries(target, &expected, true)
         && read_dir_files(target).is_ok_and(|actual| actual == *files)
 }
 
@@ -631,9 +664,17 @@ fn skill_dir_matches(target: &Path, files: &BTreeMap<String, String>) -> bool {
 ///    祖先时才是合法的。这样"多了一个空目录""多了一个 `__pycache__`"都算脏，
 ///    而合法的嵌套包（`scripts/`、`references/`）一个都不会被误判成脏。
 ///
+/// `skip_git_metadata`：普通同步判"干净"时 `.git*` 是合法仓库元数据、跳过不判
+/// （见下）；严格的**所有权恢复**校验必须传 `false`——额外 `.git*` 是 agent 写进去
+/// 的东西，恢复出来的条目不能凭过滤后的内容哈希声称拥有这棵目录。
+///
 /// 因为没有编号预算，这里不需要"访问计数"：每次下降都必须是期望路径的前缀，
 /// 所以遍历规模天然被期望集合本身限住，一个装满零字节垃圾的目录第一条就返回。
-fn has_unexpected_entries(dir: &Path, expected: &BTreeMap<String, String>) -> bool {
+fn has_unexpected_entries(
+    dir: &Path,
+    expected: &BTreeSet<String>,
+    skip_git_metadata: bool,
+) -> bool {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
         let Ok(entries) = fs::read_dir(&current) else {
@@ -656,26 +697,32 @@ fn has_unexpected_entries(dir: &Path, expected: &BTreeMap<String, String>) -> bo
             // 里，把它算成"多余"会让这类技能每次同步都被判脏、反复重写。
             // `__pycache__` 不同——那是解释器生成的垃圾，本来就该被 prune 掉，所以
             // 它不在这条豁免里（见 `filtered_extra_entries_still_count_as_dirty`）。
-            if rel
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| name.starts_with(".git"))
+            if skip_git_metadata
+                && rel
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.starts_with(".git"))
             {
                 continue;
             }
             if kind.is_dir() {
                 // 合法目录 = 某个期望文件的祖先（`scripts/x.py` 让 `scripts` 合法）。
                 let prefix = format!("{rel}/");
-                if !expected.keys().any(|key| key.starts_with(&prefix)) {
+                if !expected.iter().any(|key| key.starts_with(&prefix)) {
                     return true;
                 }
                 stack.push(path);
                 continue;
             }
             if !kind.is_file() {
+                // 普通同步：`read_dir_files` 也跳过非普通文件（发现语义），保持兼容。
+                // 严格所有权校验：符号链接/设备等不是我们物化出来的东西，直接判脏。
+                if !skip_git_metadata {
+                    return true;
+                }
                 continue;
             }
-            if !expected.contains_key(&rel) {
+            if !expected.contains(&rel) {
                 return true;
             }
         }
@@ -686,6 +733,67 @@ fn has_unexpected_entries(dir: &Path, expected: &BTreeMap<String, String>) -> bo
 /// lock 条目是不是平台内置（物化写进去的）。
 fn is_platform_owned(entry: &SkillLockEntry) -> bool {
     entry.owner == "platform" || entry.source_type == SOURCE_TYPE_PLATFORM
+}
+
+/// 从 state 快照恢复的条目能不能信任：目录必须**只包含**快照记录的文件路径
+/// （额外 `.git*` / `__pycache__` / 非普通文件都算未知），且整棵内容 hash 与条目
+/// 的 `computed_hash` 一致。快照可能比磁盘旧，这就是"只认严格匹配的那份"的判据——
+/// 不严格匹配就保留目录、按 agent 内容保护，绝不拿它当删除/覆盖的授权。
+fn restored_entry_owns_dir(
+    path: &Path,
+    entry: &SkillLockEntry,
+    snapshot_paths: Option<&[String]>,
+) -> bool {
+    let Some(paths) = snapshot_paths else {
+        return false;
+    };
+    let expected: BTreeSet<String> = paths.iter().cloned().collect();
+    !has_unexpected_entries(path, &expected, false)
+        && read_dir_files(path).is_ok_and(|files| tree_hash(&files) == entry.computed_hash)
+}
+
+/// 每份托管目录应包含的文件路径，写进 state 供 lock 丢失后的严格所有权校验。
+/// 只记录"服务端/平台写过"的条目；agent 自装的目录不参与恢复删除，无需记录。
+///
+/// 路径必须和 `computed_hash` 是**同一次物化**的结果：停用技能的目录/哈希可能
+/// 落后于当前 DB 记录（停用后 DB 又改了文件），这时沿用上一份路径，否则快照路径
+/// 集合与哈希对不上，恢复时会误判成"不是我们写的"。
+fn lock_trees(
+    lock: &BTreeMap<String, SkillLockEntry>,
+    records: &BTreeMap<String, SkillRecord>,
+    previous: Option<&BTreeMap<String, Vec<String>>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut trees = BTreeMap::new();
+    for (key, entry) in lock {
+        let current: Option<(String, Vec<String>)> = if is_platform_owned(entry) {
+            crate::platform_skills::get(&entry.name).map(|skill| {
+                let files: BTreeMap<String, String> = skill
+                    .files
+                    .iter()
+                    .map(|(path, body)| ((*path).to_owned(), (*body).to_owned()))
+                    .collect();
+                (tree_hash(&files), files.into_keys().collect())
+            })
+        } else if entry.source_type == SOURCE_TYPE_MANAGED {
+            records.get(key).map(|record| {
+                let files = record.effective_files();
+                (tree_hash(&files), files.into_keys().collect())
+            })
+        } else {
+            None
+        };
+        let paths = match current {
+            Some((hash, paths)) if hash == entry.computed_hash => paths,
+            _ => previous
+                .and_then(|previous| previous.get(key))
+                .cloned()
+                .unwrap_or_default(),
+        };
+        if !paths.is_empty() {
+            trees.insert(key.clone(), paths);
+        }
+    }
+    trees
 }
 
 fn read_platform_manifest(root: &Path) -> PlatformSkillsManifest {
@@ -921,13 +1029,31 @@ async fn sync_workspace_skills_inner(
 ) -> Result<SkillSyncReport, SkillSyncError> {
     let dir = skills_dir(root);
     let mut report = SkillSyncReport::default();
+    let state = read_sync_state(root);
     let mut lock = read_lock(&dir);
+    let mut trees: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // lock 是派生索引：文件丢失/损坏时用 state 里的所有权快照恢复归属。没有快照
+    // （旧版本 state，或 state 也丢了）时保持保守的 agent 保护——绝不靠"磁盘内容
+    // 碰巧与 DB 相同"推断所有权，那会把内容相同的 agent 自装误认成服务端技能。
+    let mut restored_lock = false;
+    if !lock_file_is_valid(&dir)
+        && let Some(backup) = state.as_ref()
+        && !backup.lock.is_empty()
+    {
+        tracing::warn!(
+            path = %dir.join(SKILLS_LOCK_FILE).display(),
+            "skills-lock.json 丢失或损坏，用 skills-sync.json 的所有权快照恢复"
+        );
+        lock = backup.lock.clone();
+        trees = backup.trees.clone();
+        restored_lock = true;
+    }
     let records = merged_records(store, user_id, workspace_id).await?;
     let db_hash = records_fingerprint(&records);
     let platform_hash = platform_fingerprint();
     let disk_hash = disk_stat_fingerprint(&dir);
     if !force
-        && let Some(state) = read_sync_state(root)
+        && let Some(state) = state.as_ref()
         && state.db == db_hash
         && state.platform == platform_hash
         && state.disk == disk_hash
@@ -935,11 +1061,13 @@ async fn sync_workspace_skills_inner(
         report.unchanged = records.values().map(|record| record.name.clone()).collect();
         report.unchanged.sort();
         report.unchanged.dedup();
-        report.visible = records
-            .values()
-            .filter(|record| record.enabled)
-            .map(|record| record.name.clone())
-            .collect();
+        report.visible = state.visible.clone().unwrap_or_else(|| {
+            records
+                .values()
+                .filter(|record| record.enabled)
+                .map(|record| record.name.clone())
+                .collect()
+        });
         report.platform_unchanged = crate::platform_skills::PLATFORM_SKILLS
             .iter()
             .map(|skill| skill.name.to_owned())
@@ -965,28 +1093,7 @@ async fn sync_workspace_skills_inner(
         if files.is_empty() {
             continue;
         }
-        let hash = tree_hash(&files);
-        let (_, description) =
-            parse_frontmatter(files.get(DEFAULT_ENTRY_PATH).map_or("", String::as_str));
-        let stamp = now_rfc3339();
-        lock.insert(
-            key.clone(),
-            SkillLockEntry {
-                name: name.clone(),
-                description: description.unwrap_or_default(),
-                owner: "user".to_owned(),
-                source: "agent".to_owned(),
-                source_type: SOURCE_TYPE_AGENT.to_owned(),
-                computed_hash: hash.clone(),
-                confirmed: true,
-                version: hash,
-                license: None,
-                allowed_tools: Vec::new(),
-                installed_at: stamp.clone(),
-                updated_at: stamp,
-                sync: None,
-            },
-        );
+        lock.insert(key.clone(), agent_lock_entry(name, &files));
         report.discovered.push(name.clone());
     }
 
@@ -1000,9 +1107,27 @@ async fn sync_workspace_skills_inner(
         if is_agent_installed(&entry) || is_linked(&entry) || is_platform_owned(&entry) {
             continue;
         }
-        if let Some((_, path)) = disk.get(&key) {
-            fs::remove_dir_all(path)?;
-            report.pruned.push(entry.name.clone());
+        if let Some((name, path)) = disk.get(&key) {
+            // 快照可能比磁盘旧（lock 已推进、state 写失败后再丢 lock 等）：目录必须
+            // **严格**等于快照记录的文件集与 `computed_hash` 才允许按托管删除；
+            // 否则保留目录、改记 agent 自装（额外 `.git*`/过滤项也算"不是我们写的"）。
+            let owns_dir = if restored_lock {
+                restored_entry_owns_dir(path, &entry, trees.get(&key).map(Vec::as_slice))
+            } else {
+                true
+            };
+            if owns_dir {
+                fs::remove_dir_all(path)?;
+                report.pruned.push(entry.name.clone());
+                lock.remove(&key);
+            } else {
+                // 尽力读：目录里可能有非 UTF-8 文件，读不出正文也不能让整次同步失败
+                // （否则既不登记碰撞也不提交索引，下一轮还会卡在同一处）。
+                let files = read_dir_files(path).unwrap_or_default();
+                lock.insert(key.clone(), agent_lock_entry(name, &files));
+                report.collisions.push(entry.name.clone());
+            }
+            continue;
         }
         lock.remove(&key);
     }
@@ -1018,8 +1143,32 @@ async fn sync_workspace_skills_inner(
             report.collisions.push(record.name.clone());
             continue;
         }
-        // 无 lock 条目但目录已存在：所有权不明（可能是 lock 丢失前 agent 写的）。
-        // 按"别人的内容"处理并把目录认成 agent 自装，先保住文件；报告里点名。
+        // 恢复自 state 快照的条目可能过期：只有目录仍**严格**等于快照记录的文件集
+        // 与 `computed_hash` 时才信任其所有权；否则按未知内容保护（可能是 agent
+        // 新装的同名目录），不拿 DB 内容覆盖/裁剪。
+        //
+        // 校验对象是**实际物化目标**，不是发现结果 `disk`：目录里没有 `SKILL.md`
+        // 时 `list_skill_dirs` 不会列出它，但目录可能仍有残留文件——直接写会覆盖/
+        // 裁剪现存内容。目标不存在时才允许不经校验创建。
+        if restored_lock
+            && let Some(entry) = &existing
+            && !is_agent_installed(entry)
+            && !is_linked(entry)
+        {
+            let target = dir.join(&record.name);
+            if target.is_dir()
+                && !restored_entry_owns_dir(&target, entry, trees.get(key).map(Vec::as_slice))
+            {
+                let files = read_dir_files(&target).unwrap_or_default();
+                lock.insert(key.clone(), agent_lock_entry(&record.name, &files));
+                report.collisions.push(record.name.clone());
+                continue;
+            }
+        }
+        // 无 lock 条目但目录已存在：所有权不明（lock 丢失且没有 state 快照时才会走到
+        // 这里，也可能是 agent 写过）。按"别人的内容"处理并把目录认成 agent 自装，
+        // 先保住文件；报告里点名。**不**按"内容与 DB 相同"猜归属：agent 自装的内容
+        // 可能恰好一样，认领后会被 DB 更新覆盖/裁剪，违反"agent 技能永不替换"。
         // 例外：目录是平台资产（清单登记过，或正文与内置逐字节相同）——那是我们写的，
         // 用户行应当覆盖它，而不是被当成 agent 自装冻住。
         if existing.is_none()
@@ -1027,30 +1176,7 @@ async fn sync_workspace_skills_inner(
             && !keep_as_platform_dir(&old_platform, name, path)
         {
             let files = read_dir_files(path)?;
-            let hash = tree_hash(&files);
-            let stamp = now_rfc3339();
-            lock.insert(
-                key.clone(),
-                SkillLockEntry {
-                    name: name.clone(),
-                    description: parse_frontmatter(
-                        files.get(DEFAULT_ENTRY_PATH).map_or("", String::as_str),
-                    )
-                    .1
-                    .unwrap_or_default(),
-                    owner: "user".to_owned(),
-                    source: "agent".to_owned(),
-                    source_type: SOURCE_TYPE_AGENT.to_owned(),
-                    computed_hash: hash.clone(),
-                    confirmed: true,
-                    version: hash,
-                    license: None,
-                    allowed_tools: Vec::new(),
-                    installed_at: stamp.clone(),
-                    updated_at: stamp,
-                    sync: None,
-                },
-            );
+            lock.insert(key.clone(), agent_lock_entry(name, &files));
             report.collisions.push(record.name.clone());
             continue;
         }
@@ -1139,6 +1265,11 @@ async fn sync_workspace_skills_inner(
             db: records_fingerprint(&records),
             platform: platform_fingerprint().to_owned(),
             disk: disk_stat_fingerprint(&dir),
+            // 和 lock 同一份所有权数据 + 严格校验用的文件路径：lock 丢失/损坏时的
+            // 可信恢复来源（越旧越保守，不严格匹配就保护目录）。
+            lock: lock.clone(),
+            trees: lock_trees(&lock, &records, state.as_ref().map(|state| &state.trees)),
+            visible: Some(report.visible.clone()),
         },
     );
     Ok(report)
@@ -1151,6 +1282,23 @@ struct SyncState {
     db: String,
     platform: String,
     disk: String,
+    /// `skills-lock.json` 的**所有权快照**（与 lock 同一份数据）。
+    ///
+    /// lock 是派生索引：文件丢失/损坏时，用这份**可信的持久记录**恢复归属，
+    /// 而不是靠"内容碰巧与 DB 相同"猜（agent 自装的内容可能恰好一样）。
+    /// 旧版本 state 没有该字段 → 空，走保守的 agent 保护。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    lock: BTreeMap<String, SkillLockEntry>,
+    /// 每份托管目录上次物化的文件路径（小写名 → 路径）。恢复条目唯一的严格校验依据：
+    /// 只凭 `computed_hash` 无法区分"内容相同但多出 `.git*`/过滤项"的目录。
+    /// 旧版本 state 没有该字段 → 空，恢复条目一律不被信任（保守保护）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    trees: BTreeMap<String, Vec<String>>,
+    /// 上次完整同步提交的用户可见清单（`report.visible`）。快速路径必须返回
+    /// **已提交**的可见性：恢复冲突时技能不进 manifest，但 DB 行仍是 enabled，
+    /// 不能从 DB 行重新推断。`None` = 旧版本 state（退回旧行为）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    visible: Option<Vec<String>>,
 }
 
 fn state_path(root: &Path) -> PathBuf {
@@ -1218,8 +1366,34 @@ fn platform_fingerprint() -> &'static str {
     })
 }
 
-/// 磁盘指纹：递归 stat（path + mtime + size），不读正文；跳过两份索引文件。
+/// 磁盘指纹：递归 stat（path + type + mtime + size），不读正文。
+///
+/// 两份索引文件（`.skills_manifest.json` / `skills-lock.json`）也在指纹里：它们是
+/// 同步的产物，删掉/改坏后下一次同步必须能发现并补写（快速路径否则会一直命中，
+/// 清单就永久缺失）。不能按**文件名**跳过——技能包里的同名文件（如
+/// `demo/references/skills-lock.json`，`normalize_skill_path` 接受）是合法内容，
+/// 改它同样要让缓存失效。父目录的 mtime 也算：原子替换（`rename` 覆盖）可以保留
+/// 文件自身的 size/mtime，但会更新目录的 mtime。完整同步是先写索引、后记状态，
+/// 所以没变化的下一轮仍命中缓存。
 fn disk_stat_fingerprint(dir: &Path) -> String {
+    /// 把 mtime 编进指纹。纪元前的时间也要保留**方向 + 时长**：`duration_since`
+    /// 对 1970 之前返回 `Err`，直接丢掉会让两个不同的有效 mtime 编成同一个指纹
+    /// （归档恢复可以合法地产生纪元前 mtime）。
+    fn hash_mtime(meta: &fs::Metadata, hasher: &mut Sha256) {
+        let Ok(modified) = meta.modified() else {
+            return;
+        };
+        match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => {
+                hasher.update(b"+");
+                hasher.update(after.as_nanos().to_le_bytes());
+            }
+            Err(before) => {
+                hasher.update(b"-");
+                hasher.update(before.duration().as_nanos().to_le_bytes());
+            }
+        }
+    }
     fn walk(dir: &Path, root: &Path, hasher: &mut Sha256) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -1228,10 +1402,6 @@ fn disk_stat_fingerprint(dir: &Path) -> String {
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             let path = entry.path();
-            let name = entry.file_name();
-            if name == SKILLS_MANIFEST_FILE || name == SKILLS_LOCK_FILE {
-                continue;
-            }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
@@ -1240,20 +1410,26 @@ fn disk_stat_fingerprint(dir: &Path) -> String {
             hasher.update([0]);
             if meta.is_dir() {
                 hasher.update(b"d");
+                hash_mtime(&meta, hasher);
                 walk(&path, root, hasher);
             } else {
                 hasher.update(b"f");
                 hasher.update(meta.len().to_le_bytes());
-                if let Ok(modified) = meta.modified()
-                    && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
-                {
-                    hasher.update(duration.as_nanos().to_le_bytes());
-                }
+                hash_mtime(&meta, hasher);
             }
             hasher.update([0]);
         }
     }
     let mut hasher = Sha256::new();
+    // 指纹根（`.agents/skills/`）自身的 state 也进哈希：整个目录被删/重建、或索引
+    // 文件被原子替换时，目录 mtime 会变；空目录与不存在的目录也不能同哈希。
+    match fs::metadata(dir) {
+        Ok(meta) => {
+            hasher.update(b"d");
+            hash_mtime(&meta, &mut hasher);
+        }
+        Err(_) => hasher.update(b"missing"),
+    }
     walk(dir, dir, &mut hasher);
     format!("sha256:{}", roostbot_core::hash::to_hex(&hasher.finalize()))
 }
@@ -1623,6 +1799,451 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.discovered, vec!["mine".to_owned()]);
+    }
+
+    /// 清单被删掉后，下一次**普通**同步必须走完整同步并写回清单。
+    ///
+    /// 磁盘指纹曾经无条件跳过两份索引文件：删掉 `.skills_manifest.json` 后 stat
+    /// 指纹不变，快速路径直接返回成功，缺失的清单就永久保留。
+    #[tokio::test]
+    async fn deleted_manifest_is_rewritten_on_the_next_normal_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        let manifest_path = skills_dir(&root).join(SKILLS_MANIFEST_FILE);
+        assert!(manifest_path.is_file(), "完整同步后应有清单");
+        fs::remove_file(&manifest_path).unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert!(
+            manifest_path.is_file(),
+            "清单缺失时下一次普通同步必须写回: {report:?}"
+        );
+        let manifest: SkillsManifest = read_json(&manifest_path).expect("manifest");
+        assert_eq!(manifest.skills["demo"], tree_hash(&skill_files()));
+
+        // 写回索引并记状态之后，没变化的同步仍走快速路径、不再重写清单。
+        let before = fs::metadata(&manifest_path).unwrap().modified().unwrap();
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert!(report.written.is_empty(), "{report:?}");
+        let after = fs::metadata(&manifest_path).unwrap().modified().unwrap();
+        assert_eq!(before, after, "没变化不该重写清单");
+    }
+
+    /// 技能包里的同名文件（如 `demo/references/skills-lock.json`）是合法技能内容，
+    /// 磁盘指纹不能按文件名跳过它：内容/大小变了必须让缓存失效，完整同步再修回来。
+    #[tokio::test]
+    async fn nested_index_named_skill_file_change_invalidates_the_fingerprint() {
+        let mut files = skill_files();
+        files.insert("references/skills-lock.json".to_owned(), "v1\n".to_owned());
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(files, "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        // agent 在沙箱里改这个合法技能文件（大小与内容都变）。
+        write(
+            &root,
+            "demo/references/skills-lock.json",
+            "agent 改过的版本\n",
+        );
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert_eq!(report.written, vec!["demo".to_owned()], "{report:?}");
+        assert_eq!(
+            read(&root, "demo/references/skills-lock.json").as_deref(),
+            Some("v1\n"),
+            "完整同步应把技能文件恢复成 DB 内容"
+        );
+    }
+
+    /// 指纹根自身的 state 也在哈希里：不存在的目录与空目录不能同指纹（否则整个
+    /// `.agents/skills/` 被删掉后快速路径会把「没有目录」误判成「空目录没变化」）。
+    #[test]
+    fn disk_fingerprint_distinguishes_missing_and_empty_skills_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(SKILLS_DIR);
+        let missing = disk_stat_fingerprint(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let empty = disk_stat_fingerprint(&dir);
+        assert_ne!(missing, empty, "缺目录与空目录必须区分");
+    }
+
+    /// 纪元前 mtime 也是有效时间：方向 + 时长都要进指纹，不能被丢弃成同一个值。
+    #[test]
+    fn disk_fingerprint_keeps_pre_epoch_mtimes_distinct() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(SKILLS_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DEFAULT_ENTRY_PATH);
+        fs::write(&path, "x").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let earlier = std::time::UNIX_EPOCH - std::time::Duration::from_secs(20);
+        let later = std::time::UNIX_EPOCH - std::time::Duration::from_secs(10);
+        let _ = file.set_modified(earlier);
+        // 有的文件系统会把纪元前时间夹到 0（或拒绝）：夹住就无从区分，跳过该断言。
+        if file.metadata().unwrap().modified().unwrap() >= std::time::UNIX_EPOCH {
+            return;
+        }
+        let first = disk_stat_fingerprint(&dir);
+        file.set_modified(later).unwrap();
+        let second = disk_stat_fingerprint(&dir);
+        assert_ne!(first, second, "两个不同的纪元前 mtime 必须产生不同指纹");
+    }
+
+    /// 锁文件丢失但 state 里有所有权快照：按快照恢复 managed，DB 技能保持可见。
+    /// 不靠"磁盘内容与 DB 相同"猜归属。
+    #[tokio::test]
+    async fn deleted_lock_is_restored_from_the_sync_state_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert!(report.collisions.is_empty(), "{report:?}");
+        let manifest: SkillsManifest =
+            read_json(&skills_dir(&root).join(SKILLS_MANIFEST_FILE)).expect("manifest");
+        assert_eq!(manifest.skills["demo"], tree_hash(&skill_files()));
+        let lock: SkillsLockFile =
+            read_json(&skills_dir(&root).join(SKILLS_LOCK_FILE)).expect("lock");
+        assert_eq!(
+            lock.skills["demo"].source_type, SOURCE_TYPE_MANAGED,
+            "lock 丢失后应从 state 快照恢复 managed，而不是降级成 agent"
+        );
+    }
+
+    /// 快照可能比磁盘旧：恢复出来的 managed 条目不能直接删掉"同名但内容已被替换"
+    /// 的目录。只有目录内容仍与条目的 `computed_hash` 一致时才允许按托管删除。
+    #[tokio::test]
+    async fn stale_lock_snapshot_does_not_prune_agent_replaced_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        // DB 删掉 demo（state 快照里仍记着它是 managed），agent 用同名目录装了别的内容。
+        store.delete("user-alice", None, "demo").await.unwrap();
+        fs::remove_dir_all(skills_dir(&root).join("demo")).unwrap();
+        write(
+            &root,
+            "demo/SKILL.md",
+            "---\nname: demo\ndescription: agent 新装\n---\n# agent\n",
+        );
+        // lock 丢失 → 恢复的是旧快照。
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert!(
+            read(&root, "demo/SKILL.md").is_some(),
+            "快照失效时不能删除 agent 新装的同名目录: {report:?}"
+        );
+        assert!(report.pruned.is_empty(), "{report:?}");
+        assert_eq!(report.collisions, vec!["demo".to_owned()], "{report:?}");
+        let lock: SkillsLockFile =
+            read_json(&skills_dir(&root).join(SKILLS_LOCK_FILE)).expect("lock");
+        assert!(
+            is_agent_installed(&lock.skills["demo"]),
+            "被替换的目录应改记 agent 自装"
+        );
+    }
+
+    /// 恢复的 managed 条目在 DB 行仍存在时也不能直接覆盖同名目录：目录与快照记录
+    /// 严格不一致（agent 改过）→ 保护 agent 内容、报 collision，不写 DB。
+    #[tokio::test]
+    async fn stale_lock_snapshot_does_not_overwrite_agent_replaced_db_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        // agent 改了 demo 正文；DB 行不变，但 lock 丢失后恢复的是旧快照。
+        write(&root, "demo/SKILL.md", "agent 改过的正文\n");
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert_eq!(report.collisions, vec!["demo".to_owned()], "{report:?}");
+        assert_eq!(
+            read(&root, "demo/SKILL.md").as_deref(),
+            Some("agent 改过的正文\n"),
+            "stale 快照不能拿 DB 内容覆盖 agent 改过的同名目录"
+        );
+    }
+
+    /// 恢复条目删除目录前必须做严格目录检查：内容与快照一致但多出 `.git/` 时，
+    /// 过滤后的哈希相同会误判"这是我们写的"，此时不能 `remove_dir_all`。
+    #[tokio::test]
+    async fn stale_lock_snapshot_does_not_prune_dir_with_extra_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        // DB 删掉 demo；agent 在原目录里加了仓库元数据（期望文件本身没变）。
+        store.delete("user-alice", None, "demo").await.unwrap();
+        write(&root, "demo/.git/HEAD", "ref: refs/heads/main\n");
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert!(report.pruned.is_empty(), "{report:?}");
+        assert_eq!(report.collisions, vec!["demo".to_owned()], "{report:?}");
+        assert!(
+            read(&root, "demo/.git/HEAD").is_some(),
+            "严格校验失败时不能删除含额外 .git 的目录"
+        );
+    }
+
+    /// 严格模式把符号链接等非普通文件当未知：不能凭"过滤后的哈希一致"删除含链接的目录。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_lock_snapshot_does_not_prune_dir_with_extra_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        store.delete("user-alice", None, "demo").await.unwrap();
+        std::os::unix::fs::symlink("SKILL.md", skills_dir(&root).join("demo/notes-link")).unwrap();
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert!(report.pruned.is_empty(), "{report:?}");
+        assert_eq!(report.collisions, vec!["demo".to_owned()], "{report:?}");
+        assert!(
+            fs::symlink_metadata(skills_dir(&root).join("demo/notes-link")).is_ok(),
+            "额外符号链接存在时不能删除目录"
+        );
+    }
+
+    /// 冲突目录里有非 UTF-8 文件时，保护路径要尽力而为：不让整次同步失败。
+    #[tokio::test]
+    async fn conflicting_dir_with_non_utf8_file_keeps_sync_working() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        store.delete("user-alice", None, "demo").await.unwrap();
+        fs::write(skills_dir(&root).join("demo/notes.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .expect("非 UTF-8 额外文件不应让同步失败");
+        assert!(report.pruned.is_empty(), "{report:?}");
+        assert_eq!(report.collisions, vec!["demo".to_owned()], "{report:?}");
+        assert!(
+            skills_dir(&root).join("demo/notes.bin").is_file(),
+            "保护路径要保留冲突目录里的文件"
+        );
+    }
+
+    /// 目标目录没有 `SKILL.md`（发现阶段看不到）也不能跳过归属校验直接写：
+    /// 否则会覆盖并裁剪目录里 agent 留下的内容。
+    #[tokio::test]
+    async fn stale_lock_snapshot_checks_materialize_target_without_entry_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        fs::remove_file(skills_dir(&root).join("demo/SKILL.md")).unwrap();
+        write(&root, "demo/notes.md", "agent notes\n");
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert_eq!(report.collisions, vec!["demo".to_owned()], "{report:?}");
+        assert_eq!(
+            read(&root, "demo/notes.md").as_deref(),
+            Some("agent notes\n"),
+            "没有 SKILL.md 的残留目录也不能被覆盖/裁剪"
+        );
+    }
+
+    /// 停用技能的目录/哈希可能落后于 DB：快照路径必须与 `computed_hash` 是同一次
+    /// 物化的结果，否则 lock 丢失后会把从未被 agent 改过的目录误判成 agent 内容。
+    #[tokio::test]
+    async fn disabled_skill_snapshot_paths_track_the_materialized_hash() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut files = skill_files();
+        files.insert("references/old.md".to_owned(), "旧\n".to_owned());
+        let store = store_with(files, "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+
+        // 停用 + 改 DB 文件树：目录不重写，lock 还是旧 hash。
+        let mut newer = skill_files();
+        newer.insert("references/new.md".to_owned(), "新\n".to_owned());
+        store
+            .update(
+                "user-alice",
+                None,
+                "demo",
+                roostbot_store::SkillPatch {
+                    enabled: Some(false),
+                    files: Some(newer),
+                    ..roostbot_store::SkillPatch::default()
+                },
+            )
+            .await
+            .unwrap();
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert!(report.collisions.is_empty(), "{report:?}");
+        assert!(
+            read(&root, "demo/SKILL.md").is_some(),
+            "目录不能被误判成 agent 内容"
+        );
+    }
+
+    /// 快速路径必须返回上次提交的可见清单：恢复冲突把技能挡在 manifest 外后，
+    /// 下一轮不能又从 DB 行把它报成 visible。
+    #[tokio::test]
+    async fn fast_path_reports_committed_visibility_after_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        write(&root, "demo/SKILL.md", "agent 改过的正文\n");
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert_eq!(report.collisions, vec!["demo".to_owned()], "{report:?}");
+        assert!(report.visible.is_empty(), "{report:?}");
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert!(report.written.is_empty(), "{report:?}");
+        assert!(
+            report.visible.is_empty(),
+            "快速路径不能把被挡在 manifest 外的技能报成可见: {report:?}"
+        );
+    }
+
+    /// lock 与 state 快照都丢了：无法确认归属时保守保护目录（登记为 agent、
+    /// 报告 collision），不按"内容相同"认领，也不删除目录里的 `.git/` 等额外内容。
+    #[tokio::test]
+    async fn deleted_lock_and_state_keeps_dirs_agent_protected() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        // 目录内容与 DB 完全一致，但多了合法的仓库元数据。
+        write(&root, "demo/.git/HEAD", "ref: refs/heads/main\n");
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+        fs::remove_file(root.join(SKILLS_SYNC_STATE_FILE)).unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert_eq!(
+            report.collisions,
+            vec!["demo".to_owned()],
+            "无法确认归属时必须报告冲突: {report:?}"
+        );
+        let lock: SkillsLockFile =
+            read_json(&skills_dir(&root).join(SKILLS_LOCK_FILE)).expect("lock");
+        assert!(
+            is_agent_installed(&lock.skills["demo"]),
+            "保守路径应登记为 agent 内容"
+        );
+        assert!(
+            read(&root, "demo/.git/HEAD").is_some(),
+            "agent/未知目录里的 .git 元数据不能被同步删掉"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_lock_keeps_agent_content_protected() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        write(&root, "demo/SKILL.md", "agent 改过的正文\n");
+        fs::remove_file(skills_dir(&root).join(SKILLS_LOCK_FILE)).unwrap();
+        fs::remove_file(root.join(SKILLS_SYNC_STATE_FILE)).unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert_eq!(report.collisions, vec!["demo".to_owned()], "{report:?}");
+        assert_eq!(
+            read(&root, "demo/SKILL.md").as_deref(),
+            Some("agent 改过的正文\n"),
+            "agent 写过的内容不能被 DB 覆盖"
+        );
     }
 
     #[tokio::test]
