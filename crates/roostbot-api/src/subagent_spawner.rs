@@ -1229,9 +1229,14 @@ impl SubAgentSpawner for RealSubAgentSpawner {
             );
         }
         let role_name = role.map_or_else(String::new, |preset| preset.name.clone());
-        // issue #190 第 5 条：每个子代理一个独立工作目录（相对工作区根）。
-        // 目录在起跑前建好，文件工具与执行面的 cwd 都挂到它上面。
-        let work_dir = subagent_work_dir(&name);
+        // 子代理默认与被派活的主会话共享工作区：文件工具直接落在工作区根，
+        // 父代理不需要再从 `.subagents/<name>` 复制产物。需要隔离的部署可以显式
+        // 打开 `ROOSTBOT_SUBAGENT_ISOLATED=1`，回到 issue #190 的私有目录。
+        let work_dir = if subagent_isolation_enabled() {
+            subagent_work_dir(&name)
+        } else {
+            String::new()
+        };
         let title = title_for(&spec.task);
 
         let child = Thread {
@@ -1686,6 +1691,19 @@ impl SubAgentSpawner for FakeSubAgentSpawner {
     ) -> Result<Vec<SubAgentHandle>, SubAgentError> {
         Ok(Vec::new())
     }
+}
+
+/// 子代理是否使用私有工作目录。默认 false：产物落在共享工作区，父会话与
+/// 子会话看到同一棵树；显式环境变量用于需要隔离的部署 / 测试。
+fn subagent_isolation_enabled() -> bool {
+    std::env::var("ROOSTBOT_SUBAGENT_ISOLATED")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
 }
 
 #[cfg(test)]
