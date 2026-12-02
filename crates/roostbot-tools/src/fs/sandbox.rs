@@ -63,6 +63,60 @@ impl SandboxFs {
         &self.host_root
     }
 
+    /// 列目录的共用实现：`max_entries` 区分展示上限与扫描上限（见
+    /// [`FileSystem::scan_dir`]）。
+    async fn list_dir_capped(
+        &self,
+        rel: &str,
+        depth: u32,
+        max_entries: usize,
+    ) -> Result<ListDirResult, ToolError> {
+        let root = self.resolve(rel)?;
+        let depth = depth.max(1);
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        // BFS：每层一次 `/files`，depth=1 只看当前目录。
+        let mut queue = vec![(root, String::new(), depth)];
+        while let Some((dir, prefix, remaining)) = queue.pop() {
+            let children = self.server.list(&dir).await.map_err(exec_to_tool)?;
+            for child in children {
+                if entries.len() >= MAX_SCAN_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                let Some(name) = entry_name(&dir, &child.path) else {
+                    continue;
+                };
+                if NOISE_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                let rel_path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                entries.push(DirEntry {
+                    path: rel_path.clone(),
+                    kind: if child.is_dir {
+                        EntryKind::Dir
+                    } else {
+                        EntryKind::File
+                    },
+                    size: if child.is_dir { 0 } else { child.size },
+                });
+                if child.is_dir && remaining > 1 {
+                    queue.push((sandbox_join(&dir, &name), rel_path, remaining - 1));
+                }
+            }
+        }
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        if entries.len() > max_entries {
+            entries.truncate(max_entries);
+            truncated = true;
+        }
+        Ok(ListDirResult { entries, truncated })
+    }
+
     /// 相对路径 → 沙箱内绝对路径。
     ///
     /// 先走执行器的 `map_path`（远端 provider 覆盖它），再退回共享的纯函数映射；
@@ -216,50 +270,11 @@ impl FileSystem for SandboxFs {
     }
 
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
-        let root = self.resolve(rel)?;
-        let depth = depth.max(1);
-        let mut entries = Vec::new();
-        let mut truncated = false;
-        // BFS：每层一次 `/files`，depth=1 只看当前目录。
-        let mut queue = vec![(root, String::new(), depth)];
-        while let Some((dir, prefix, remaining)) = queue.pop() {
-            let children = self.server.list(&dir).await.map_err(exec_to_tool)?;
-            for child in children {
-                if entries.len() >= MAX_SCAN_ENTRIES {
-                    truncated = true;
-                    break;
-                }
-                let Some(name) = entry_name(&dir, &child.path) else {
-                    continue;
-                };
-                if NOISE_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                let rel_path = if prefix.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{prefix}/{name}")
-                };
-                entries.push(DirEntry {
-                    path: rel_path.clone(),
-                    kind: if child.is_dir {
-                        EntryKind::Dir
-                    } else {
-                        EntryKind::File
-                    },
-                    size: if child.is_dir { 0 } else { child.size },
-                });
-                if child.is_dir && remaining > 1 {
-                    queue.push((sandbox_join(&dir, &name), rel_path, remaining - 1));
-                }
-            }
-        }
-        entries.sort_by(|left, right| left.path.cmp(&right.path));
-        if entries.len() > MAX_LIST_ENTRIES {
-            entries.truncate(MAX_LIST_ENTRIES);
-            truncated = true;
-        }
-        Ok(ListDirResult { entries, truncated })
+        self.list_dir_capped(rel, depth, MAX_LIST_ENTRIES).await
+    }
+
+    async fn scan_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
+        self.list_dir_capped(rel, depth, MAX_SCAN_ENTRIES).await
     }
 
     async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError> {

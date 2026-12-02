@@ -44,7 +44,8 @@ use async_trait::async_trait;
 use roostbot_agent::tool::ToolError;
 
 use super::{
-    DirEntry, EntryKind, FileSystem, ListDirResult, MAX_LIST_ENTRIES, ReadFileResult, RemoveOutcome,
+    DirEntry, EntryKind, FileSystem, ListDirResult, MAX_LIST_ENTRIES, MAX_SCAN_ENTRIES,
+    ReadFileResult, RemoveOutcome,
 };
 
 /// `.agents` 根目录名。三个挂载点都在它下面。
@@ -325,24 +326,11 @@ impl FileSystem for CompositeFs {
     }
 
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
-        let normalized = normalize_rel(rel)?;
-        let depth = depth.max(1);
-        match self.route(&normalized)? {
-            Route::Mount { mount, rel: inner } => {
-                return mount.backend.list_dir(&inner, depth).await;
-            }
-            // 列被排除的层 = 不存在。
-            Route::Denied { .. } => return Err(denied_not_found(rel)),
-            Route::Default(_) => {}
-        }
-        // 没命中挂载点，但这个目录可能是挂载点的祖先（例如 `.agents`）：
-        // 把默认后端的目录项与虚拟挂载目录合并，否则模型看不到 `.agents/user`。
-        if self.is_ancestor_of_mount(&normalized) {
-            return self.list_with_mounts(&normalized, depth).await;
-        }
-        self.default
-            .list_dir(&normalized_or_root(&normalized), depth)
-            .await
+        self.list_dir_inner(rel, depth, ListingMode::Capped).await
+    }
+
+    async fn scan_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
+        self.list_dir_inner(rel, depth, ListingMode::Scan).await
     }
 
     async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError> {
@@ -385,18 +373,89 @@ impl FileSystem for CompositeFs {
     }
 }
 
+/// 目录列举模式。
+#[derive(Clone, Copy)]
+enum ListingMode {
+    /// 单次最多 [`MAX_LIST_ENTRIES`] 条（[`FileSystem::list_dir`]）。
+    Capped,
+    /// 不在筛选前按展示上限截断，只受扫描硬上限 [`MAX_SCAN_ENTRIES`] 约束
+    /// （[`FileSystem::scan_dir`]，`glob` 用）。
+    Scan,
+}
+
+impl ListingMode {
+    const fn cap(self) -> usize {
+        match self {
+            Self::Capped => MAX_LIST_ENTRIES,
+            Self::Scan => MAX_SCAN_ENTRIES,
+        }
+    }
+
+    async fn list(
+        self,
+        fs: &(dyn FileSystem + '_),
+        rel: &str,
+        depth: u32,
+    ) -> Result<ListDirResult, ToolError> {
+        match self {
+            Self::Capped => fs.list_dir(rel, depth).await,
+            Self::Scan => fs.scan_dir(rel, depth).await,
+        }
+    }
+}
+
 impl CompositeFs {
+    async fn list_dir_inner(
+        &self,
+        rel: &str,
+        depth: u32,
+        mode: ListingMode,
+    ) -> Result<ListDirResult, ToolError> {
+        let normalized = normalize_rel(rel)?;
+        let depth = depth.max(1);
+        match self.route(&normalized)? {
+            Route::Mount { mount, rel: inner } => {
+                return mode.list(mount.backend.as_ref(), &inner, depth).await;
+            }
+            // 列被排除的层 = 不存在。
+            Route::Denied { .. } => return Err(denied_not_found(rel)),
+            Route::Default(_) => {}
+        }
+        // 没命中挂载点，但这个目录可能是挂载点的祖先（例如 `.agents`）：
+        // 把默认后端的目录项与虚拟挂载目录合并，否则模型看不到 `.agents/user`。
+        if self.is_ancestor_of_mount(&normalized) {
+            return self.list_with_mounts(&normalized, depth, mode).await;
+        }
+        mode.list(
+            self.default.as_ref(),
+            &normalized_or_root(&normalized),
+            depth,
+        )
+        .await
+    }
+
     /// 列"挂载点祖先目录"：默认后端的真实目录项 + 虚拟出来的挂载目录（可递归）。
     ///
     /// 例：`list_dir(".agents", 2)` → `user/`、`workspace/`、`skills/`；
     /// `list_dir(".", 2)` → `.agents/`、`.agents/user/`…
-    async fn list_with_mounts(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
+    ///
+    /// `mode` 决定各层后端用 [`FileSystem::list_dir`] 还是 [`FileSystem::scan_dir`]，
+    /// 以及合并后的条数上限。
+    async fn list_with_mounts(
+        &self,
+        rel: &str,
+        depth: u32,
+        mode: ListingMode,
+    ) -> Result<ListDirResult, ToolError> {
         let mut entries = Vec::new();
         let mut truncated = false;
 
         // 1) 默认后端可能真有这个目录（用户自己建过 `.agents`），有就合并进来。
         //    被身份排除的层即使在真实目录里存在也要滤掉（隔离不能靠"刚好没建"）。
-        match self.default.list_dir(&normalized_or_root(rel), depth).await {
+        match mode
+            .list(self.default.as_ref(), &normalized_or_root(rel), depth)
+            .await
+        {
             Ok(listing) => {
                 entries = listing.entries;
                 truncated = listing.truncated;
@@ -437,7 +496,7 @@ impl CompositeFs {
                 let child_rel = join(rel, &dir);
                 if let Some(mount) = self.mount_at(&child_rel) {
                     // 这一层就是挂载根：列后端内容，并补上相对当前目录的前缀。
-                    let listing = mount.backend.list_dir(".", depth - 1).await?;
+                    let listing = mode.list(mount.backend.as_ref(), ".", depth - 1).await?;
                     for entry in &listing.entries {
                         entries.push(DirEntry {
                             path: join(&dir, &entry.path),
@@ -448,7 +507,8 @@ impl CompositeFs {
                     truncated |= listing.truncated;
                 } else {
                     // 仍是虚拟目录（`.agents`）：递归往下。
-                    let listing = Box::pin(self.list_with_mounts(&child_rel, depth - 1)).await?;
+                    let listing =
+                        Box::pin(self.list_with_mounts(&child_rel, depth - 1, mode)).await?;
                     for entry in &listing.entries {
                         entries.push(DirEntry {
                             path: join(&dir, &entry.path),
@@ -463,8 +523,8 @@ impl CompositeFs {
 
         entries.sort_by(|left, right| left.path.cmp(&right.path));
         entries.dedup_by(|left, right| left.path == right.path);
-        if entries.len() > MAX_LIST_ENTRIES {
-            entries.truncate(MAX_LIST_ENTRIES);
+        if entries.len() > mode.cap() {
+            entries.truncate(mode.cap());
             truncated = true;
         }
         Ok(ListDirResult { entries, truncated })

@@ -178,4 +178,15 @@ impl ThreadMetaStore for PgThreadMetaStore {
                 .unwrap_or_default(),
         )
     }
+
+    async fn set_market_watch(
+        &self,
+        thread_id: ThreadId,
+        user_id: &str,
+        symbols: &[String],
+    ) -> Result<(), ThreadMetaStoreError> {
+        ThreadMetaRepo::market_watch_set(&self.pool, thread_id.as_uuid(), user_id, symbols)
+            .await
+            .map_err(|err| db_error(&err))
+    }
 }

@@ -1259,6 +1259,17 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             }
             middlewares.push(Arc::new(skills_read));
         }
+        // watch_market：每步把观察列表的最新行情作为 ambient 尾部消息注入。
+        // 工具只负责登记，注入在这里；没有 user 身份的回合不装。
+        if let Some(user_id) = &user_id {
+            middlewares.push(Arc::new(
+                crate::market_watch_middleware::MarketWatchMiddleware::new(
+                    state.clone(),
+                    thread_id,
+                    user_id.clone(),
+                ),
+            ));
+        }
         // issue #214：编辑后自动跑受影响 crate 的 `cargo check`，把证据作为
         // tool result 的附加段回给模型。只在**宿主就是工作区**时装配：远端
         // provider（Daytona）的文件在沙箱里、宿主目录只是种子，跑宿主 cargo

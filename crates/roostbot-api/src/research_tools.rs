@@ -46,6 +46,7 @@ use roostbot_tools::{
     PortfolioService, ResearchActor, ResearchError, ResearchToolsDeps, WebSearchHit,
     WebSearchProvider, WebSearchService, WorkspaceHistoryService, with_research_tools,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::Principal;
@@ -106,7 +107,7 @@ pub(crate) fn attach(
         deps = deps.with_web_search(Arc::new(service));
     }
 
-    with_research_tools(registry, deps)
+    attach_web_fetch(with_research_tools(registry, deps))
 }
 
 // ---------------------------------------------------------------- web_search
@@ -704,4 +705,212 @@ mod tests {
         let time = time_field(&value, &["time"]).expect("time");
         assert!(time.starts_with("2026-"));
     }
+}
+
+// ---------------------------------------------------------------- web_fetch
+
+/// Fetch one public web page as text. Deliberately not a search provider:
+/// `web_search` returns snippets + links; this reads the page a search hit or
+/// the user pointed at.
+pub const WEB_FETCH_TOOL: &str = "web_fetch";
+const WEB_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
+const WEB_FETCH_MAX_CHARS: usize = 120_000;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WebFetchArgs {
+    /// Public http(s) URL.
+    pub url: String,
+    /// Optional extraction hint. The tool returns the page text; the model
+    /// reads it, so this is kept for parity with the dsalpa signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug)]
+struct WebFetch {
+    client: reqwest::Client,
+}
+
+impl WebFetch {
+    fn new() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .user_agent("roostbot-web-fetch")
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[async_trait]
+impl roostbot_agent::tool::Tool for WebFetch {
+    fn spec(&self) -> roostbot_agent::tool::ToolSpec {
+        roostbot_agent::tool::ToolSpec::from_schema::<WebFetchArgs>(
+            WEB_FETCH_TOOL,
+            "抓取一个公开 http(s) 网页的正文文本。用于读取 web_search 返回的链接或用户给出的 URL；只接受公网地址，拒绝 localhost/私网/云 metadata。返回截断后的文本，不执行页面脚本。",
+        )
+    }
+
+    fn supports_parallel(&self) -> bool {
+        true
+    }
+
+    async fn call(
+        &self,
+        _ctx: &roostbot_agent::tool::ToolCtx,
+        args: Value,
+    ) -> Result<roostbot_agent::tool::ToolOutput, roostbot_agent::tool::ToolError> {
+        use roostbot_agent::tool::{ToolError, ToolOutput};
+        let args: WebFetchArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let url = validate_fetch_url(&args.url)?;
+        let response = self
+            .client
+            .get(url.as_str())
+            .send()
+            .await
+            .map_err(|e| ToolError::Failed(format!("抓取失败: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ToolError::Failed(format!("网页返回 HTTP {status}")));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| ToolError::Failed(format!("读取响应失败: {e}")))?;
+        if bytes.len() > WEB_FETCH_MAX_BYTES {
+            return Err(ToolError::Failed("网页超过 2 MiB 上限".to_owned()));
+        }
+        let raw = String::from_utf8_lossy(&bytes);
+        let text = if content_type.contains("html") || raw.trim_start().starts_with('<') {
+            html_to_text(&raw)
+        } else {
+            raw.into_owned()
+        };
+        let mut text = text.trim().to_owned();
+        let truncated = text.chars().count() > WEB_FETCH_MAX_CHARS;
+        if truncated {
+            text = text.chars().take(WEB_FETCH_MAX_CHARS).collect();
+        }
+        let preview: String = text.chars().take(160).collect();
+        Ok(ToolOutput {
+            content: json!({
+                "url": url.as_str(),
+                "status": status.as_u16(),
+                "content_type": content_type,
+                "truncated": truncated,
+                "prompt": args.prompt,
+                "text": text,
+            })
+            .to_string(),
+            preview,
+            events: Vec::new(),
+            artifact: None,
+        })
+    }
+}
+
+fn validate_fetch_url(raw: &str) -> Result<reqwest::Url, roostbot_agent::tool::ToolError> {
+    use roostbot_agent::tool::ToolError;
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|e| ToolError::InvalidArgs(format!("URL 非法: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ToolError::InvalidArgs("只允许 http/https URL".to_owned()));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| ToolError::InvalidArgs("URL 没有 host".to_owned()))?;
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".internal")
+        || host_lower == "metadata.google.internal"
+        || host_lower == "169.254.169.254"
+    {
+        return Err(ToolError::Refused(
+            "拒绝抓取 localhost/私网/metadata 地址".to_owned(),
+        ));
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        let private = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local()
+            }
+        };
+        if private {
+            return Err(ToolError::Refused("拒绝抓取私网地址".to_owned()));
+        }
+    }
+    Ok(url)
+}
+
+/// Small dependency-free HTML → readable text pass. Scripts/styles are
+/// dropped, tags become spaces, common entities decoded. Not a browser.
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut rest = html;
+    let mut skip_until: Option<&str> = None;
+    while let Some(start) = rest.find('<') {
+        let before = &rest[..start];
+        if skip_until.is_none() {
+            push_text(&mut out, before);
+        }
+        let after = &rest[start..];
+        let Some(end) = after.find('>') else { break };
+        let tag = after[1..end].trim().to_ascii_lowercase();
+        if let Some(close) = skip_until {
+            let closing = tag.strip_prefix('/').unwrap_or(&tag);
+            if closing.starts_with(close) {
+                skip_until = None;
+            }
+        } else if tag.starts_with("script") {
+            skip_until = Some("script");
+        } else if tag.starts_with("style") {
+            skip_until = Some("style");
+        } else if tag.starts_with("br")
+            || tag.starts_with('p')
+            || tag.starts_with("div")
+            || tag.starts_with("li")
+            || tag.starts_with("h1")
+            || tag.starts_with("h2")
+            || tag.starts_with("h3")
+        {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
+        rest = &after[end + 1..];
+    }
+    if skip_until.is_none() {
+        push_text(&mut out, rest);
+    }
+    out
+}
+
+fn push_text(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push('&'),
+            _ => out.push(ch),
+        }
+    }
+    out.push(' ');
+}
+
+/// Register `web_fetch` on the research registry. Always available: unlike a
+/// search provider it has no API key or upstream gate.
+pub(crate) fn attach_web_fetch(registry: ToolRegistry) -> ToolRegistry {
+    registry.register(Arc::new(WebFetch::new()));
+    registry
 }
