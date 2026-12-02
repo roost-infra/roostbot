@@ -624,11 +624,11 @@ impl FileSystem for LocalFs {
     }
 
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
-        self.list_dir_capped(rel, depth, MAX_LIST_ENTRIES).await
+        self.list_dir_capped(rel, depth, MAX_LIST_ENTRIES)
     }
 
     async fn scan_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
-        self.list_dir_capped(rel, depth, MAX_SCAN_ENTRIES).await
+        self.list_dir_capped(rel, depth, MAX_SCAN_ENTRIES)
     }
 
     async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError> {
@@ -693,7 +693,7 @@ fn dir_size(dir: &Path) -> u64 {
 impl LocalFs {
     /// 列目录的共用实现：`max_entries` 区分"展示上限"（[`MAX_LIST_ENTRIES`]）与
     /// "扫描上限"（[`MAX_SCAN_ENTRIES`]，`glob` 的"先筛选后限量"走这条）。
-    async fn list_dir_capped(
+    fn list_dir_capped(
         &self,
         rel: &str,
         depth: u32,
@@ -1498,21 +1498,24 @@ impl Tool for Glob {
             .iter()
             .map(|(path, size)| format!("{path} ({size} B)"))
             .collect();
-        let mut text = lines.join("\n");
+        let mut notes: Vec<String> = Vec::new();
         if total > rows.len() {
-            text.push('\n');
-            text.push_str(&format!(
+            notes.push(format!(
                 "…（共 {total} 个匹配，只显示前 {} 个）",
                 rows.len()
             ));
         }
         if scan_truncated {
+            notes.push(format!(
+                "…（扫描已截断：只检查了前 {MAX_SCAN_ENTRIES} 个文件，可能还有未发现的匹配）"
+            ));
+        }
+        let mut text = lines.join("\n");
+        for note in notes {
             if !text.is_empty() {
                 text.push('\n');
             }
-            text.push_str(&format!(
-                "…（扫描已截断：只检查了前 {MAX_SCAN_ENTRIES} 个文件，可能还有未发现的匹配）"
-            ));
+            text.push_str(&note);
         }
         let preview = if scan_truncated {
             if total == 0 {
