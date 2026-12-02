@@ -219,7 +219,23 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
     }
 
     /// 列举目录。`depth` 为 1 时只看当前目录。
+    ///
+    /// 单次最多返回 [`MAX_LIST_ENTRIES`] 条，`truncated` 表示"返回的比实际少"。
+    /// **先按模式筛选、后按条数限量**的调用方（如 `glob`）不能用它：截断发生在
+    /// 筛选之前，会漏掉排序在后的匹配文件（#349 review）。见 [`Self::scan_dir`]。
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError>;
+
+    /// 与 [`Self::list_dir`] 相同，但**不按 [`MAX_LIST_ENTRIES`] 截断**后再返回。
+    ///
+    /// 给 `glob` 这类"先筛选、后限量"的调用方用：它要看到截断之前的全部条目，
+    /// 否则模式匹配发生在被截断的列表上。扫描仍有 `MAX_SCAN_ENTRIES` 硬上限，
+    /// `truncated` 表示**扫描**被截断（与结果条数上限是两回事）。
+    ///
+    /// 默认实现退回 [`Self::list_dir`]：本就不会截断的后端（如技能文件面）无需实现；
+    /// 会截断的后端必须覆盖，否则筛选前截断的缺陷依旧存在。
+    async fn scan_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
+        self.list_dir(rel, depth).await
+    }
 
     /// 删除文件或**空**目录。
     ///
@@ -608,28 +624,11 @@ impl FileSystem for LocalFs {
     }
 
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
-        let path = self.resolve(rel)?;
-        let metadata =
-            std::fs::metadata(&path).map_err(|err| Self::io_error("读取目录", rel, &err))?;
-        if !metadata.is_dir() {
-            return Err(ToolError::Failed(format!("不是目录: {rel}")));
-        }
+        self.list_dir_capped(rel, depth, MAX_LIST_ENTRIES).await
+    }
 
-        let mut entries = Vec::new();
-        let mut truncated = false;
-        Self::walk(
-            &path,
-            Path::new(""),
-            depth.max(1),
-            &mut entries,
-            &mut truncated,
-        );
-        entries.sort_by(|left, right| left.path.cmp(&right.path));
-        if entries.len() > MAX_LIST_ENTRIES {
-            entries.truncate(MAX_LIST_ENTRIES);
-            truncated = true;
-        }
-        Ok(ListDirResult { entries, truncated })
+    async fn scan_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
+        self.list_dir_capped(rel, depth, MAX_SCAN_ENTRIES).await
     }
 
     async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError> {
@@ -692,6 +691,38 @@ fn dir_size(dir: &Path) -> u64 {
 }
 
 impl LocalFs {
+    /// 列目录的共用实现：`max_entries` 区分"展示上限"（[`MAX_LIST_ENTRIES`]）与
+    /// "扫描上限"（[`MAX_SCAN_ENTRIES`]，`glob` 的"先筛选后限量"走这条）。
+    async fn list_dir_capped(
+        &self,
+        rel: &str,
+        depth: u32,
+        max_entries: usize,
+    ) -> Result<ListDirResult, ToolError> {
+        let path = self.resolve(rel)?;
+        let metadata =
+            std::fs::metadata(&path).map_err(|err| Self::io_error("读取目录", rel, &err))?;
+        if !metadata.is_dir() {
+            return Err(ToolError::Failed(format!("不是目录: {rel}")));
+        }
+
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        Self::walk(
+            &path,
+            Path::new(""),
+            depth.max(1),
+            &mut entries,
+            &mut truncated,
+        );
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        if entries.len() > max_entries {
+            entries.truncate(max_entries);
+            truncated = true;
+        }
+        Ok(ListDirResult { entries, truncated })
+    }
+
     fn walk(
         dir: &Path,
         prefix: &Path,
@@ -1369,6 +1400,49 @@ impl Tool for ListDir {
 
 // ---------------------------------------------------------------- glob
 
+/// 扫描工作区里的全部文件（不读正文），供 `glob` 做"先筛选、后限量"。
+///
+/// 逐目录用 [`FileSystem::scan_dir`]（不在模式筛选之前按 [`MAX_LIST_ENTRIES`]
+/// 截断），整次扫描受 [`MAX_SCAN_ENTRIES`] 硬上限约束。返回
+/// `(files, scan_truncated)`：后者表示**扫描**被截断、结果可能不完整，
+/// 与"匹配条数超过 `limit`"是两回事，调用方必须分开提示（#349 review）。
+async fn scan_workspace_files(
+    fs: &(dyn FileSystem + '_),
+) -> Result<(Vec<(String, u64)>, bool), ToolError> {
+    let mut queue: Vec<String> = vec![".".to_owned()];
+    let mut files: Vec<(String, u64)> = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+
+    'scan: while let Some(dir) = queue.pop() {
+        if scanned >= MAX_SCAN_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let listing = match fs.scan_dir(&dir, 1).await {
+            Ok(listing) => listing,
+            Err(ToolError::NotFound(_)) => continue,
+            Err(err) => return Err(err),
+        };
+        truncated |= listing.truncated;
+        for entry in listing.entries {
+            let path = join_rel_path(&dir, &entry.path);
+            match entry.kind {
+                EntryKind::Dir => queue.push(path),
+                EntryKind::File => {
+                    if scanned >= MAX_SCAN_ENTRIES {
+                        truncated = true;
+                        break 'scan;
+                    }
+                    scanned += 1;
+                    files.push((path, entry.size));
+                }
+            }
+        }
+    }
+    Ok((files, truncated))
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct GlobArgs {
     /// Glob 模式：`*.rs`、`src/**/*.ts`；不含 `/` 时匹配文件名。
@@ -1412,12 +1486,10 @@ impl Tool for Glob {
             return Err(ToolError::InvalidArgs("pattern 不能为空".to_owned()));
         }
         let limit = parsed.limit.unwrap_or(200).clamp(1, 200) as usize;
-        let listing = self.fs.list_dir(".", 20).await?;
-        let mut rows: Vec<(String, u64)> = listing
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == EntryKind::File && glob_match(pattern, &entry.path))
-            .map(|entry| (entry.path.clone(), entry.size))
+        let (files, scan_truncated) = scan_workspace_files(self.fs.as_ref()).await?;
+        let mut rows: Vec<(String, u64)> = files
+            .into_iter()
+            .filter(|(path, _)| glob_match(pattern, path))
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let total = rows.len();
@@ -1428,20 +1500,40 @@ impl Tool for Glob {
             .collect();
         let mut text = lines.join("\n");
         if total > rows.len() {
-            text.push_str("\n…（共 ");
-            text.push_str(&total.to_string());
-            text.push_str(" 个匹配，只显示前 ");
-            text.push_str(&rows.len().to_string());
-            text.push_str(" 个）");
+            text.push('\n');
+            text.push_str(&format!(
+                "…（共 {total} 个匹配，只显示前 {} 个）",
+                rows.len()
+            ));
         }
+        if scan_truncated {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "…（扫描已截断：只检查了前 {MAX_SCAN_ENTRIES} 个文件，可能还有未发现的匹配）"
+            ));
+        }
+        let preview = if scan_truncated {
+            if total == 0 {
+                format!("没有匹配 {pattern} 的文件（扫描已截断，可能不完整）")
+            } else {
+                format!("{total} 个文件匹配 {pattern}（扫描已截断，可能不完整）")
+            }
+        } else if total == 0 {
+            format!("没有匹配 {pattern} 的文件")
+        } else {
+            format!("{total} 个文件匹配 {pattern}")
+        };
         Ok(ToolOutput {
             content: serde_json::json!({
                 "pattern": pattern,
                 "total": total,
+                "scan_truncated": scan_truncated,
                 "files": rows.iter().map(|(p, s)| serde_json::json!({"path": p, "size": s})).collect::<Vec<_>>(),
             })
             .to_string(),
-            preview: if total == 0 { format!("没有匹配 {pattern} 的文件") } else { format!("{total} 个文件匹配 {pattern}") },
+            preview,
             events: Vec::new(),
             artifact: None,
         })
@@ -1754,6 +1846,137 @@ mod tests {
         let a = content.find("a.rs").expect("有 a.rs");
         let src = content.find("src/").expect("有 src/");
         assert!(a < src, "应按名字排序: {content}");
+    }
+
+    // ------------------------------------------------------------ glob
+
+    /// 目录项超过 [`MAX_LIST_ENTRIES`] 时，按名字排序在尾部的文件不能被"先截断
+    /// 后过滤"吞掉（#349 review 的复现场景：500 个 `aNNN.txt` + `z.rs`）。
+    #[tokio::test]
+    async fn glob_finds_tail_files_beyond_the_list_dir_cap() {
+        let root = TempRoot::create();
+        for index in 0..MAX_LIST_ENTRIES {
+            std::fs::write(root.path.join(format!("a{index:03}.txt")), "x").expect("写夹具");
+        }
+        std::fs::write(root.path.join("z.rs"), "fn main() {}\n").expect("写尾部文件");
+        let tool = Glob::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let output = tool
+            .call(&ctx(), json!({ "pattern": "*.rs" }))
+            .await
+            .expect("应能匹配");
+        let payload: serde_json::Value =
+            serde_json::from_str(&output.content).expect("输出是 JSON");
+        assert_eq!(payload["total"], 1, "{}", output.content);
+        assert_eq!(payload["files"][0]["path"], "z.rs", "{}", output.content);
+        assert_eq!(
+            payload["scan_truncated"].as_bool(),
+            Some(false),
+            "{}",
+            output.content
+        );
+    }
+
+    /// 生产装配用的是 [`CompositeFs`]：它的 `scan_dir` 必须把"不提前截断"透传到
+    /// 默认后端，否则工作区里的尾部文件仍然找不到。
+    #[tokio::test]
+    async fn glob_through_composite_fs_finds_tail_files() {
+        let root = TempRoot::create();
+        for index in 0..MAX_LIST_ENTRIES {
+            std::fs::write(root.path.join(format!("a{index:03}.txt")), "x").expect("写夹具");
+        }
+        std::fs::write(root.path.join("z.rs"), "fn main() {}\n").expect("写尾部文件");
+        let fs = Arc::new(CompositeFs::new(
+            root.fs(SandboxPolicy::DangerFullAccess),
+            Vec::new(),
+            true,
+        ));
+        let tool = Glob::new(fs);
+
+        let output = tool
+            .call(&ctx(), json!({ "pattern": "*.rs" }))
+            .await
+            .expect("应能匹配");
+        let payload: serde_json::Value =
+            serde_json::from_str(&output.content).expect("输出是 JSON");
+        assert_eq!(payload["total"], 1, "{}", output.content);
+        assert_eq!(payload["files"][0]["path"], "z.rs", "{}", output.content);
+    }
+
+    /// 只实现 `scan_dir` 的替身：证明 `glob` 不再调用会先截断的 `list_dir`，
+    /// 并把**扫描**截断与结果条数上限分开报告。
+    #[derive(Debug)]
+    struct TruncatedScanFs;
+
+    #[async_trait]
+    impl FileSystem for TruncatedScanFs {
+        async fn read_file(
+            &self,
+            _rel: &str,
+            _offset: usize,
+            _limit: Option<usize>,
+        ) -> Result<ReadFileResult, ToolError> {
+            unreachable!("glob 只扫描目录")
+        }
+
+        async fn write_file(
+            &self,
+            _rel: &str,
+            _content: &str,
+            _create_dirs: bool,
+        ) -> Result<(), ToolError> {
+            unreachable!("glob 不写文件")
+        }
+
+        async fn read_whole_file(&self, _rel: &str) -> Result<String, ToolError> {
+            unreachable!("glob 不读正文")
+        }
+
+        async fn list_dir(&self, _rel: &str, _depth: u32) -> Result<ListDirResult, ToolError> {
+            panic!("glob 不能在模式筛选前使用有 500 条截断的 list_dir")
+        }
+
+        async fn scan_dir(&self, rel: &str, _depth: u32) -> Result<ListDirResult, ToolError> {
+            assert_eq!(rel, ".");
+            Ok(ListDirResult {
+                entries: vec![DirEntry {
+                    path: "z.rs".to_owned(),
+                    kind: EntryKind::File,
+                    size: 7,
+                }],
+                truncated: true,
+            })
+        }
+
+        async fn remove(&self, _rel: &str) -> Result<RemoveOutcome, ToolError> {
+            unreachable!("glob 不删除")
+        }
+    }
+
+    #[tokio::test]
+    async fn glob_reports_scan_truncation_separately_from_the_result_limit() {
+        let tool = Glob::new(Arc::new(TruncatedScanFs));
+
+        let output = tool
+            .call(&ctx(), json!({ "pattern": "*.rs" }))
+            .await
+            .expect("应能扫描");
+        let payload: serde_json::Value =
+            serde_json::from_str(&output.content).expect("输出是 JSON");
+        assert_eq!(payload["total"], 1, "{}", output.content);
+        assert_eq!(
+            payload["scan_truncated"].as_bool(),
+            Some(true),
+            "{}",
+            output.content
+        );
+        assert!(output.content.contains("扫描已截断"), "{}", output.content);
+        assert!(output.preview.contains("扫描已截断"), "{}", output.preview);
+        assert!(
+            !output.content.contains("只显示前"),
+            "扫描截断不能冒充结果条数截断: {}",
+            output.content
+        );
     }
 
     #[cfg(unix)]
