@@ -13,6 +13,7 @@
 //! | `InvalidRepo` / `InvalidRequest` | 400 | （字符串 detail） |
 //! | `Unavailable` | 502 | `github_unavailable` |
 //! | `InvalidResponse` | 502 | `github_invalid_response` |
+//! | `AppConfig` | 503 | `github_app_unconfigured` |
 //! | `LocalUnavailable` | 503 | （字符串 detail；本地存储故障） |
 //! | `LocalInternal` | 500 | （字符串 detail；本地凭据故障） |
 //!
@@ -55,6 +56,11 @@ impl From<CodingError> for ApiError {
                 status: StatusCode::BAD_GATEWAY,
                 message: "GitHub 回包无法解析".to_owned(),
                 detail: json!({"code": "github_invalid_response", "message": message}),
+            },
+            CodingError::AppConfig(message) => Self::Structured {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "GitHub App 未配置或配置无效".to_owned(),
+                detail: json!({"code": "github_app_unconfigured", "message": message}),
             },
             // 这两类是本地存储 / 凭据故障，不是上游坏了：沿用读取接口原来的 503 / 500。
             CodingError::LocalUnavailable(message) => Self::ServiceUnavailable(message),

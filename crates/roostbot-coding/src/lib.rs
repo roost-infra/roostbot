@@ -16,6 +16,7 @@
 //! - [`git::GitWorkspace`]：本地 clone / worktree / commit / push；
 //! - [`GitHubPullRequestTool`] / [`GitHubCommentTool`]：注册进 agent 的两个工具。
 
+pub mod app;
 pub mod git;
 pub mod github;
 pub mod tool;
@@ -25,9 +26,14 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use app::{
+    Clock, GitHubAppAuth, GitHubAppConfig, GitHubAppTransport, HttpGitHubAppTransport,
+    Installation, InstallationToken, SystemClock,
+};
 pub use github::HttpGitHubApi;
 pub use tool::{
     GITHUB_COMMENT_TOOL, GITHUB_PULL_REQUEST_TOOL, GitHubCommentTool, GitHubPullRequestTool,
+    RepoScope,
 };
 
 /// GitHub 仓库的稳定引用（`owner/repo`）。
@@ -132,6 +138,8 @@ pub enum CodingError {
     Unavailable(String),
     #[error("GitHub 回包无法解析: {0}")]
     InvalidResponse(String),
+    #[error("GitHub App 配置无效: {0}")]
+    AppConfig(String),
     /// 本地凭据存储读失败（不是上游故障，不能伪装成 502）。
     #[error("本地凭据存储不可用: {0}")]
     LocalUnavailable(String),

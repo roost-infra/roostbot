@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
     IntegrationAccount, IntegrationStore, IntegrationStoreError, NewIntegrationAccount,
-    UpstreamCooldown,
+    UpstreamCooldown, merge_app_meta,
 };
 
 #[derive(Debug, Default)]
@@ -93,6 +93,44 @@ impl IntegrationStore for MemoryIntegrationStore {
             fingerprint: account.fingerprint,
             status: account.status,
             meta: account.meta,
+            expires_at: account.expires_at,
+            created_at: now,
+            updated_at: now,
+        };
+        inner.accounts.push(record.clone());
+        Ok(record)
+    }
+
+    async fn upsert_app_connection(
+        &self,
+        account: NewIntegrationAccount,
+        add_repo: Option<&str>,
+    ) -> Result<IntegrationAccount, IntegrationStoreError> {
+        let mut inner = self.inner.lock().expect("集成账号锁未被毒化");
+        let now = Utc::now();
+        if let Some(existing) = inner.accounts.iter_mut().find(|existing| {
+            existing.user_id == account.user_id
+                && existing.provider == account.provider
+                && existing.account_ref == account.account_ref
+        }) {
+            let meta = merge_app_meta(Some(&existing.meta), &account.meta, add_repo);
+            existing.ciphertext = account.ciphertext;
+            existing.fingerprint = account.fingerprint;
+            existing.status = account.status;
+            existing.meta = meta;
+            existing.expires_at = account.expires_at;
+            existing.updated_at = now;
+            return Ok(existing.clone());
+        }
+        let record = IntegrationAccount {
+            id: Uuid::now_v7(),
+            user_id: account.user_id,
+            provider: account.provider,
+            account_ref: account.account_ref,
+            ciphertext: account.ciphertext,
+            fingerprint: account.fingerprint,
+            status: account.status,
+            meta: merge_app_meta(None, &account.meta, add_repo),
             expires_at: account.expires_at,
             created_at: now,
             updated_at: now,

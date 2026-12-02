@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::{
     IntegrationAccount, IntegrationStore, IntegrationStoreError, NewIntegrationAccount,
-    UpstreamCooldown,
+    UpstreamCooldown, merge_app_meta,
 };
 
 #[derive(Debug)]
@@ -96,6 +96,54 @@ impl IntegrationStore for PgIntegrationStore {
             .await
             .map(account_from_row)
             .map_err(|err| db_error(&err))
+    }
+
+    async fn upsert_app_connection(
+        &self,
+        account: NewIntegrationAccount,
+        add_repo: Option<&str>,
+    ) -> Result<IntegrationAccount, IntegrationStoreError> {
+        let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
+        // 同一 (user, provider, account_ref) 的"读范围 → 合并 → 写"必须串行化：
+        // 行锁在"行还不存在"的首写竞争下不够用，所以先拿咨询锁。
+        let lock_key = format!(
+            "{}:{}:{}",
+            account.user_id, account.provider, account.account_ref
+        );
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| db_error(&err))?;
+        let existing = IntegrationRepo::get_for_update(
+            &mut tx,
+            &account.user_id,
+            &account.provider,
+            &account.account_ref,
+        )
+        .await
+        .map_err(|err| db_error(&err))?;
+        let meta = merge_app_meta(
+            existing.as_ref().map(|row| &row.meta),
+            &account.meta,
+            add_repo,
+        );
+        let row = NewIntegrationAccountRow {
+            id: Uuid::now_v7(),
+            user_id: account.user_id,
+            provider: account.provider,
+            account_ref: account.account_ref,
+            ciphertext: account.ciphertext,
+            fingerprint: account.fingerprint,
+            status: account.status,
+            meta,
+            expires_at: account.expires_at,
+        };
+        let row = IntegrationRepo::upsert(&mut *tx, &row)
+            .await
+            .map_err(|err| db_error(&err))?;
+        tx.commit().await.map_err(|err| db_error(&err))?;
+        Ok(account_from_row(row))
     }
 
     async fn delete(

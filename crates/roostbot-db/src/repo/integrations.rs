@@ -84,10 +84,13 @@ impl IntegrationRepo {
 
     /// 覆盖写入。冲突键是 `(user_id, provider, account_ref)`，`created_at` 保留，
     /// `updated_at` 由 `now()` 推进。
-    pub async fn upsert(
-        pool: &PgPool,
+    pub async fn upsert<'e, E>(
+        executor: E,
         row: &NewIntegrationAccountRow,
-    ) -> Result<IntegrationAccountRow, sqlx::Error> {
+    ) -> Result<IntegrationAccountRow, sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
         sqlx::query_as::<_, IntegrationAccountRow>(&format!(
             "insert into integration_accounts \
                  (id, user_id, provider, account_ref, ciphertext, fingerprint, status, meta, expires_at) \
@@ -110,7 +113,29 @@ impl IntegrationRepo {
         .bind(&row.status)
         .bind(&row.meta)
         .bind(row.expires_at)
-        .fetch_one(pool)
+        .fetch_one(executor)
+        .await
+    }
+
+    /// 事务内按主键三元组取一行并加行锁（`for update`）。
+    ///
+    /// 配合咨询锁把同一 `(user_id, provider, account_ref)` 的
+    /// "读范围 → 合并 → 写" 串行化；单独 `for update` 覆盖不了"行还不存在"
+    /// 的首写竞争，所以调用方要先拿 `pg_advisory_xact_lock`。
+    pub async fn get_for_update(
+        conn: &mut sqlx::PgConnection,
+        user_id: &str,
+        provider: &str,
+        account_ref: &str,
+    ) -> Result<Option<IntegrationAccountRow>, sqlx::Error> {
+        sqlx::query_as::<_, IntegrationAccountRow>(&format!(
+            "select {COLUMNS} from integration_accounts \
+             where user_id = $1 and provider = $2 and account_ref = $3 for update"
+        ))
+        .bind(user_id)
+        .bind(provider)
+        .bind(account_ref)
+        .fetch_optional(conn)
         .await
     }
 

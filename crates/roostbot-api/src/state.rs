@@ -364,6 +364,11 @@ pub struct AppState {
     /// GitHub 连接器（issue #181）。默认按 `ROOSTBOT_GITHUB_API_BASE_URL` 构造；
     /// 契约测试注入假传输，离网断言 PR / diff / 评论路径。
     pub github_api: Arc<dyn roostbot_coding::GitHubApi>,
+    /// GitHub App 安装式授权（issue #340）。
+    ///
+    /// `None` = 部署没有配 `ROOSTBOT_GITHUB_APP_ID` / 私钥：PAT 连接仍可用，
+    /// app 安装入口返回 503 `github_app_unconfigured`。
+    pub github_app: Option<Arc<roostbot_coding::GitHubAppAuth>>,
     /// Coding 写闭环的 git（smart HTTP）基地址（issue #340）。
     ///
     /// 默认 `https://github.com`；契约测试注入本地裸仓库，clone / push 全部离网。
@@ -424,6 +429,10 @@ pub struct AppStateBuilder {
     sec_fetcher: Option<Arc<dyn SecFetcher>>,
     /// GitHub 连接器；默认真实 REST，测试可注入假传输。
     github_api: Option<Arc<dyn roostbot_coding::GitHubApi>>,
+    /// GitHub App 授权；默认从环境构造，测试可注入假传输 / 固定时钟。
+    github_app: Option<Arc<roostbot_coding::GitHubAppAuth>>,
+    /// 显式关闭 GitHub App：测试要确定地命中 503，而不是碰运气看进程环境变量。
+    github_app_disabled: bool,
     /// git 上游基地址；默认从环境变量读，测试可指向本地裸仓库。
     github_git_base: Option<String>,
     memory: Option<Arc<dyn MemoryStore>>,
@@ -611,6 +620,24 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_github_api(mut self, api: Arc<dyn roostbot_coding::GitHubApi>) -> Self {
         self.github_api = Some(api);
+        self
+    }
+
+    /// 显式注入 GitHub App 授权（契约测试离网跑安装式授权路径）。
+    #[must_use]
+    pub fn with_github_app(mut self, app: Arc<roostbot_coding::GitHubAppAuth>) -> Self {
+        self.github_app = Some(app);
+        self
+    }
+
+    /// 显式关闭 GitHub App：不读环境变量。
+    ///
+    /// 测试要确定地断言 503 `github_app_unconfigured`，不能因为开发机恰好配了
+    /// 有效的 App id / 私钥就走上真实 HTTP 传输。
+    #[must_use]
+    pub fn without_github_app(mut self) -> Self {
+        self.github_app = None;
+        self.github_app_disabled = true;
         self
     }
 
@@ -1043,6 +1070,19 @@ impl AppStateBuilder {
             github_api: self
                 .github_api
                 .unwrap_or_else(|| Arc::new(roostbot_coding::HttpGitHubApi::from_env())),
+            github_app: self.github_app.or_else(|| {
+                if self.github_app_disabled {
+                    return None;
+                }
+                match roostbot_coding::GitHubAppAuth::from_env() {
+                    Ok(app) => app.map(Arc::new),
+                    Err(err) => {
+                        // 配置非法只关掉 app 模式，不拦启动：PAT / 只读连接器仍可用。
+                        tracing::warn!(error = %err, "GitHub App 配置无效；app 安装入口关闭");
+                        None
+                    }
+                }
+            }),
             github_git_base: self
                 .github_git_base
                 .unwrap_or_else(roostbot_coding::git::GitWorkspace::from_env_base_url),
@@ -1204,6 +1244,8 @@ impl AppState {
             tiers: None,
             sec_fetcher: None,
             github_api: None,
+            github_app: None,
+            github_app_disabled: false,
             github_git_base: None,
             memory: None,
             skills: None,
