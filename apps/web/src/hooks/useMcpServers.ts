@@ -341,10 +341,10 @@ export async function waitForServerTools(
 }
 
 /** Discovered tools for one catalog server — powers the detail overlay. */
-export function useMcpCatalogServerTools(name: string | null) {
+export function useMcpCatalogServerTools(name: string | null, workspaceId?: string) {
   return useQuery({
-    queryKey: queryKeys.mcp.serverTools(name ?? ''),
-    queryFn: () => getMcpCatalogServerTools(name!),
+    queryKey: queryKeys.mcp.serverTools(workspaceId ? `${workspaceId}/${name ?? ''}` : (name ?? '')),
+    queryFn: () => getMcpCatalogServerTools(name!, workspaceId),
     enabled: !!name,
     staleTime: 60_000,
   });

@@ -276,6 +276,9 @@ export interface EffectiveServerList {
 /** A user catalog row, as returned to its owner. */
 export interface CatalogServer {
   name: string;
+  /** Set on a workspace-scoped row (the all-scopes list includes them); tools
+   *  for one live under its workspace route, not the user-level cache. */
+  workspace_id?: string;
   transport: McpTransport;
   command: string | null;
   args: string[];
@@ -649,7 +652,10 @@ export async function getMcpCatalog(): Promise<CatalogServerList> {
 
 /** The discovered tool snapshot for one catalog server (hash-gated server
  * side to the row's current config — empty until a discovery has run). */
-export async function getMcpCatalogServerTools(name: string): Promise<{
+export async function getMcpCatalogServerTools(
+  name: string,
+  workspaceId?: string,
+): Promise<{
   server_name: string;
   /** The kinds of order this vendor has at all, which is not the same as the
    *  kinds its snapshot shows: the curation is the vendor's shape and the
@@ -660,9 +666,10 @@ export async function getMcpCatalogServerTools(name: string): Promise<{
   tools: McpToolSummary[];
   discovered_at: string | null;
 }> {
-  const { data } = await api.get(
-    `/api/v1/mcp/servers/${encodeURIComponent(name)}/tools`,
-  );
+  const path = workspaceId
+    ? `/api/v1/workspaces/${workspaceId}/mcp/servers/${encodeURIComponent(name)}/tools`
+    : `/api/v1/mcp/servers/${encodeURIComponent(name)}/tools`;
+  const { data } = await api.get(path);
   return {
     server_name: data.server_name ?? name,
     order_modes: data.order_modes ?? [],

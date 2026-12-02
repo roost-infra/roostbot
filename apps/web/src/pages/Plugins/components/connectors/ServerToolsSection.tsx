@@ -47,7 +47,7 @@ export function ServerToolsSection({
   // by whoever owns the server: the user's rows carry the snapshot taken when
   // they added or refreshed one, and a builtin's schemas are what this process
   // froze at startup. Only one of the two ever runs.
-  const catalogTools = useMcpCatalogServerTools(catalog?.name ?? null);
+  const catalogTools = useMcpCatalogServerTools(catalog?.name ?? null, catalog?.workspace_id);
   const builtinTools = useBuiltinMcpServerTools(builtin?.name ?? null);
   const toolsQuery = builtin ? builtinTools : catalogTools;
 
