@@ -2624,6 +2624,10 @@ export function useChatMessages(
     // AND claim ownership for this thread, so navigating to another thread mid-send
     // supersedes this stream rather than leaving it orphaned (the load guard would
     // otherwise block the new thread because isStreamingRef is still set).
+    // Whether the slot was free before this send took it: a send the inbox takes
+    // has no run of its own, and gives back only the claim it actually took (see
+    // the `queued` branch below).
+    const claimedFreeSlot = !isStreamingRef.current;
     acquireStreamOwnership(threadId);
 
     // Create assistant message placeholder
@@ -2748,6 +2752,14 @@ export function useChatMessages(
       // assistant bubble — the reconnect owns settlement.
       if (result?.queued) {
         wasDisconnected = true;
+        // The ownership check below cannot see "another reader is live": this
+        // send claimed the slot before its POST, so the flag is true for that
+        // claim itself. Hand the claim back first, then start following the run
+        // that consumes the message only when no other reader is left to
+        // deliver it. Release only the slot this send actually took: a stream
+        // that took it during the POST owns it now, and clearing that would
+        // strand it.
+        if (claimedFreeSlot && mainStreamAbortRef.current === abortController) releaseStreamOwnership();
         if (!isStreamingRef.current) followQueuedSend(effectiveThreadId, assistantMessageId, abortController.signal);
         return;
       }
