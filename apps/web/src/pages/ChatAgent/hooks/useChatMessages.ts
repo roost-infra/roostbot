@@ -16,7 +16,7 @@ import { holdReload } from '@/lib/reloadHolds';
 import { useHomeTimezone } from '@/hooks/useHomeTimezone';
 import { useStableHandler } from '@/hooks/useStableHandler';
 import { useUser } from '@/hooks/useUser';
-import { sendChatMessageStream, sendRetryStream, getWorkflowStatus, sendHitlResponse, sendApprovalAnswer, fetchThreadTurns, cancelWorkflow } from '../utils/api';
+import { sendChatMessageStream, sendRetryStream, getWorkflowStatus, sendHitlResponse, sendApprovalAnswer, fetchThreadTurns, cancelWorkflow, watchThread } from '../utils/api';
 import { useLocalRunPublisher } from '@/lib/threadLifecycle/useLocalRunPublisher';
 import { peekThreadMux } from '../session/stream/threadStreamMux';
 import type { NextSummary, WorkflowStatusResponse } from '../utils/api';
@@ -1151,6 +1151,38 @@ export function useChatMessages(
 
   const attemptReconnectAfterDisconnect = (assistantMessageId: string, options?: RetryOptions) =>
     attemptReconnectImpl(runtime, recoveryDeps, assistantMessageId, options);
+
+  /**
+   * A send the inbox took (`steered` / `queued`) has no run of its own, so the
+   * POST carries no Content-Location. Follow `/watch` until the run that
+   * consumes it starts, then attach to that run. Without this the caller
+   * finalized an empty bubble and the server's eventual answer was invisible.
+   *
+   * The wake is handed straight to the reconnect loop rather than
+   * pre-validated here: that loop retries a `/status` read that fails (a
+   * transient failure must not lose the one wake `/watch` sends for a run),
+   * and when the run is already over (a very fast turn, or another run took
+   * the thread since) it settles this send by loading the persisted
+   * transcript. Returning here instead leaves the send pending with no reader
+   * and no further wake to recover it.
+   */
+  const followQueuedSend = (threadId: string, assistantMessageId: string, signal: AbortSignal): void => {
+    if (!threadId || threadId === '__default__') return;
+    const baseline = currentRunIdRef.current;
+    let watch: { abort: AbortController } | null = null;
+    const stop = () => watch?.abort.abort();
+    signal.addEventListener('abort', stop, { once: true });
+    watch = watchThread(
+      threadId,
+      async (payload) => {
+        const runId = payload?.run_id ?? null;
+        if (!runId || runId === baseline || wasStoppedRef.current) return;
+        stop();
+        latchRun(runId);
+        await attemptReconnectAfterDisconnect(assistantMessageId, { rendered: false });
+      },
+    );
+  };
 
   /**
    * v4 request_key dedup: a 409 `duplicate_request` means an earlier copy of
@@ -2593,6 +2625,10 @@ export function useChatMessages(
     // AND claim ownership for this thread, so navigating to another thread mid-send
     // supersedes this stream rather than leaving it orphaned (the load guard would
     // otherwise block the new thread because isStreamingRef is still set).
+    // Whether the slot was free before this send took it: a send the inbox takes
+    // has no run of its own, and gives back only the claim it actually took (see
+    // the `queued` branch below).
+    const claimedFreeSlot = !isStreamingRef.current;
     acquireStreamOwnership(threadId);
 
     // Create assistant message placeholder
@@ -2710,6 +2746,24 @@ export function useChatMessages(
       const resumed = result?.aborted && backgroundReconnectRef.current && !wasStoppedRef.current;
       if (resumed) backgroundReconnectRef.current = false;
       else if (result?.aborted || wasStoppedRef.current) return;
+
+      // The inbox took this send: it has no run of its own. If a stream is
+      // already live it will deliver the message; otherwise wait for the run
+      // that consumes it. Either way this send must not finalize an empty
+      // assistant bubble — the reconnect owns settlement.
+      if (result?.queued) {
+        wasDisconnected = true;
+        // The ownership check below cannot see "another reader is live": this
+        // send claimed the slot before its POST, so the flag is true for that
+        // claim itself. Hand the claim back first, then start following the run
+        // that consumes the message only when no other reader is left to
+        // deliver it. Release only the slot this send actually took: a stream
+        // that took it during the POST owns it now, and clearing that would
+        // strand it.
+        if (claimedFreeSlot && mainStreamAbortRef.current === abortController) releaseStreamOwnership();
+        if (!isStreamingRef.current) followQueuedSend(effectiveThreadId, assistantMessageId, abortController.signal);
+        return;
+      }
 
       // A drop with no run on screen goes again rather than look for one to
       // resume. See DROPPED_BEFORE_RUN.
