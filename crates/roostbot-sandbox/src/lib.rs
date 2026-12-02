@@ -41,6 +41,35 @@ pub use desktop::{
     DesktopRuntime, DesktopStatus, MouseButton, desktop_runtime_from_env,
 };
 pub use local::allow_local_exec_from_env;
+
+/// 本地开发逃生门：**完全放开沙箱**（文件、命令、审批）。
+///
+/// 只在 `ROOSTBOT_ENV=dev|local|test` 且显式设置
+/// `ROOSTBOT_UNSAFE_FULL_ACCESS=1` 时生效。它会：
+/// - 把工作区 `access` 映射成 `DangerFullAccess`（可读写宿主任意路径、可出网）；
+/// - 让 local provider 跳过 `ExecPolicy`（连 shell 元字符也放行）；
+/// - 清空审批守卫（工具与动作都不再问人）。
+///
+/// **生产禁止设置**；名字里的 `UNSAFE` 是字面意思。
+#[must_use]
+pub fn unsafe_full_access_from_env() -> bool {
+    let enabled = matches!(
+        std::env::var("ROOSTBOT_UNSAFE_FULL_ACCESS")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase()),
+        Some(ref value) if matches!(value.as_str(), "1" | "true" | "yes")
+    );
+    if !enabled {
+        return false;
+    }
+    matches!(
+        std::env::var("ROOSTBOT_ENV")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("dev" | "local" | "test")
+    )
+}
 pub use roostbot_exec::{
     EnvProvider, EnvUpdate, ExecError, ExecRequest, ExecResult, ExecServer, FileInfo,
     FileTransferProvider, MetricsProvider, PreviewProvider, PreviewUrl, RecoveryProvider,
@@ -365,7 +394,11 @@ impl ProviderRegistry {
         }
 
         if settings.allow_local_exec {
-            let local: Arc<dyn SandboxProvider> = Arc::new(local::LocalProvider::enabled());
+            let mut local = local::LocalProvider::enabled();
+            if unsafe_full_access_from_env() {
+                local = local.with_exec_policy(roostbot_policy::ExecPolicy::allow_all());
+            }
+            let local: Arc<dyn SandboxProvider> = Arc::new(local);
             providers.insert(SandboxProviderKind::Local, local);
         }
 
