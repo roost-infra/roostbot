@@ -41,21 +41,31 @@ fixture）。路由清单见 `contract/implemented-routes.json`。
 
 - **git 上游协议**：只接受 `https://`（注入凭据）与 `file://`（离线测试，**不注入**凭据）。
   `http://` 明文地址直接 400 —— Basic 凭据 base64 不是加密。
-- **push 目标**：`origin` 必须正好等于 `<git-base>/<owner>/<repo>.git`；agent 可以改
-  worktree 里的 remote，不校验就等于把工作区 token 和代码发给任意主机。
-- **凭据注入**：经 `GIT_CONFIG_KEY_0=http.<origin-url>.extraHeader` 注入，按 URL
-  subsection 生效，重定向到其他主机不会带上；token 不进 argv，也不写 `.git/config`。
+- **push 目标**：目标地址由服务端从 `<git-base>/<owner>/<repo>.git` 构造后直接写进
+  argv，不再经过仓库里的 `origin` / `remote.origin.pushurl`；agent 改 `.git/config`
+  也无法把私有提交发到别的主机。
+- **凭据注入**：经 `GIT_CONFIG_KEY_0=http.<url>.extraHeader` 注入，按 URL
+  subsection 生效；同时强制 `http.<url>.sslVerify=true`，仓库配置不能关证书校验。
+  token 不进 argv，也不写 `.git/config`。
+- **仓库本地配置**：`repo_dir` 在写操作前读取 `git config --local --name-only`，
+  拒绝 `filter.*` / `url.*` / `credential.*` / `http.*` / `include.*` / `core.sshCommand`
+  等可执行、可改写传输或证书校验的键（含 `*.pushurl`、`extensions.worktreeConfig`）。
 - **执行面**：逐项 argv、不经 shell；`core.hooksPath=/dev/null`、
   `core.fsmonitor=false`、`--no-verify`、`--no-ext-diff`/`--no-textconv`；
   clone 带 `--no-recurse-submodules`。
 - **路径**：`create_dir_all` 之前从工作区根逐级 canonicalize 已存在的祖先，缺失目录
-  才逐级创建，符号链接只有在解析后仍在根内时才允许；clone 目标用 `create_dir`
-  原子抢占，并发 clone 只有一个成功，失败清理只删自己创建的目录。
-- **超时**：每条 git 命令总时限 300 秒；超时杀掉 git 进程组并回收读线程，不在
-  blocking worker 上无限等待。
+  才逐级创建，符号链接只有在解析后仍在根内时才允许；受管 worktree 目录本身不允许
+  是符号链接。clone 先写独占暂存目录，成功后再原子 rename 发布，崩溃不会留下空
+  目标；解析结果越界时只报错、不删除解析后的路径。
+- **超时与回收**：每条 git 命令总时限 300 秒；无论正常退出还是超时，都清理 git
+  进程组，避免后代进程持有管道让读线程无限阻塞。
 - **不 force push**：refspec 固定 `HEAD:refs/heads/<branch>`；禁止 push
   `main`/`master`。
-- **输出有界**：stdout / stderr 各 64 KiB，错误信息按 token 与 base64 双重脱敏。
+- **输出有界**：stdout / stderr 各 64 KiB，错误信息按 token 与 base64 双重脱敏；
+  `git worktree list` 输出被截断时返回错误，不把不完整列表当成功。
+- **清理所有权**：创建 worktree 时在 `<repo>/.roostbot/tasks/` 记录 branch + path；
+  目录已不存在时，只有记录匹配才 `git branch -D`，否则拒绝删除。
+
 
 ## 错误码语义
 
@@ -64,7 +74,7 @@ fixture）。路由清单见 `contract/implemented-routes.json`。
 
 | 状态码 | `detail.code` | 何时 |
 |---|---|---|
-| 400 | （字符串） | 仓库名 / 分支名 / task_id / path / HEAD、PR 字段非法；空提交；`http://` 上游；push 目标不是目标仓库。 |
+| 400 | （字符串） | 仓库名 / 分支名 / task_id / path / HEAD、PR 字段非法；空提交；`http://` 上游；仓库本地配置含不允许的执行 / 传输键；cleanup 缺少所有权记录。 |
 | 401 | （字符串） | GitHub token 无效或过期。 |
 | 403 | `github_forbidden` | token 权限不足以操作目标仓库。 |
 | 404 | （字符串） | GitHub 资源不存在。 |

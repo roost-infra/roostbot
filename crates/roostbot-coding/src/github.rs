@@ -164,9 +164,20 @@ fn is_rate_limited(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.trim() == "0")
 }
 
-/// GitHub 把二级限流 / 反滥用也可能放在 403 / 422 的 message 里（没有限流头）。
+/// GitHub 把二级限流 / 反滥用放在 403 / 422 的顶层 `message` 里（没有限流头）。
+/// 只看顶层 message：`errors` 里可能出现用户输入（例如分支名 `spam-fix`），不能
+/// 因此把普通校验失败误判成限流。
 fn is_abuse_or_secondary_limit(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    let message = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| text.to_owned());
+    let lower = message.to_ascii_lowercase();
     lower.contains("secondary rate limit") || lower.contains("abuse") || lower.contains("spam")
 }
 
@@ -631,6 +642,10 @@ mod tests {
         ));
         assert!(!is_abuse_or_secondary_limit(
             r#"{"message":"Validation Failed","errors":[{"resource":"PullRequest"}]}"#
+        ));
+        // 用户输入里出现 spam 不是限流：只看顶层 message。
+        assert!(!is_abuse_or_secondary_limit(
+            r#"{"message":"Validation Failed","errors":[{"field":"head","code":"missing","message":"spam-fix not found"}]}"#
         ));
     }
 }

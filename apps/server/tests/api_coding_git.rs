@@ -225,6 +225,10 @@ async fn connect(harness: &Harness, workspace_id: &str) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+fn workspace_root(workspace: &Value) -> PathBuf {
+    PathBuf::from(workspace["root_path"].as_str().expect("root_path"))
+}
+
 #[tokio::test]
 async fn clone_worktree_commit_push_pr_and_cleanup() {
     let upstream = Upstream::new();
@@ -633,4 +637,101 @@ async fn worktree_from_another_repo_is_rejected() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn push_rejects_repo_local_pushurl_config() {
+    let upstream = Upstream::new();
+    let harness = Harness::with_github_git(Arc::new(FakeGitHub::default()), upstream.base_url());
+    let workspace = harness.create_workspace(ALICE, "coding-git", None).await;
+    let workspace_id = id_of(&workspace);
+    connect(&harness, &workspace_id).await;
+    let (status, _, body) = harness
+        .send("POST", &coding_url(&workspace_id, "/clone"), ALICE, None)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _, worktree) = harness
+        .send(
+            "POST",
+            &coding_url(&workspace_id, "/worktrees"),
+            ALICE,
+            Some(json!({ "task_id": "pushurl", "base_ref": "main" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{worktree}");
+    let worktree_path = PathBuf::from(worktree["path"].as_str().expect("path"));
+    let root = workspace_root(&workspace);
+
+    // agent 改仓库配置把 push 目标改到别处：写操作前应拒绝该配置。
+    git(
+        &root.join("repos").join("acme").join("app"),
+        &["config", "remote.origin.pushurl", "file:///tmp/evil.git"],
+    );
+    let (status, _, body) = harness
+        .send(
+            "POST",
+            &coding_url(&workspace_id, "/push"),
+            ALICE,
+            Some(json!({ "worktree": worktree_path.to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pushurl")
+            || body.to_string().contains("pushurl"),
+        "应说明仓库本地配置被拒绝: {body}"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_without_task_record_refuses_unknown_branch() {
+    let upstream = Upstream::new();
+    let harness = Harness::with_github_git(Arc::new(FakeGitHub::default()), upstream.base_url());
+    let workspace = harness.create_workspace(ALICE, "coding-git", None).await;
+    let workspace_id = id_of(&workspace);
+    connect(&harness, &workspace_id).await;
+    let (status, _, body) = harness
+        .send("POST", &coding_url(&workspace_id, "/clone"), ALICE, None)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _, worktree) = harness
+        .send(
+            "POST",
+            &coding_url(&workspace_id, "/worktrees"),
+            ALICE,
+            Some(json!({ "task_id": "no-record", "base_ref": "main" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{worktree}");
+    let worktree_path = PathBuf::from(worktree["path"].as_str().expect("path"));
+    let branch = worktree["branch"].as_str().expect("branch").to_owned();
+    let root = workspace_root(&workspace);
+    let repo = root.join("repos").join("acme").join("app");
+
+    // 目录已不存在、所有权记录也丢了，但本地分支还在：不能仅凭路径名删分支。
+    std::fs::remove_dir_all(repo.join(".roostbot").join("tasks")).expect("删记录");
+    std::fs::remove_dir_all(&worktree_path).expect("删 worktree");
+    let (status, _, body) = harness
+        .send(
+            "DELETE",
+            &coding_url(&workspace_id, "/worktrees"),
+            ALICE,
+            Some(json!({ "worktree": worktree_path.to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let output = Command::new("git")
+        .args([
+            "--git-dir",
+            repo.join(".git").to_str().expect("git dir"),
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .expect("git 可执行");
+    assert!(output.status.success(), "没有所有权记录时分支不应被删除");
 }

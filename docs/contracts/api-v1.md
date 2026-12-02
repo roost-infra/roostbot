@@ -420,7 +420,7 @@ server 的配置原名（例如 `gh`）。含 `__` 的条目按具体工具名�
 
 | 状态码 | `detail.code` | 何时 |
 |---|---|---|
-| 400 | （字符串） | 分支 / task_id / path / HEAD / PR 字段非法；空提交；`http://` 上游；push 目标不符 |
+| 400 | （字符串） | 分支 / task_id / path / HEAD / PR 字段非法；空提交；`http://` 上游；仓库本地配置含不允许的执行/传输键；cleanup 缺少所有权记录 |
 | 401 | （字符串） | GitHub token 无效或过期 |
 | 403 | `github_forbidden` | token 权限不足 |
 | 409 | `coding_conflict` | 目标已存在（重复 clone / worktree 已存在） |
