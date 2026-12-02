@@ -64,7 +64,7 @@ pub(crate) fn attach(
         actor: actor.clone(),
     }));
     registry.register(Arc::new(CreateRoom {
-        state,
+        state: state.clone(),
         actor: actor.clone(),
     }));
     registry.register(Arc::new(TodoWrite));
