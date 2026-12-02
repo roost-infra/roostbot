@@ -870,7 +870,8 @@ fn html_to_text(html: &str) -> String {
         let Some(end) = after.find('>') else { break };
         let tag = after[1..end].trim().to_ascii_lowercase();
         if let Some(close) = skip_until {
-            if tag.starts_with(close) {
+            let closing = tag.strip_prefix('/').unwrap_or(&tag);
+            if closing.starts_with(close) {
                 skip_until = None;
             }
         } else if tag.starts_with("script") {
