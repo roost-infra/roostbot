@@ -15,6 +15,7 @@ pub mod page;
 pub mod settings;
 pub mod subagent;
 pub mod text;
+pub mod transport;
 pub mod usage;
 
 pub use action::ActionKind;
