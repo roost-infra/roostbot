@@ -81,7 +81,7 @@ crates/roostbot-store/         WorkflowStore / WorkflowRunStore trait
 crates/roostbot-db/            workflows / workflow_runs / workflow_run_steps
 crates/roostbot-api/           routes/workflows.rs + RunWorkflow tool
 apps/worker/                   workflow_run job kind
-assets/workflows/*.json        prebuilt 定义
+assets/workflows/*.json        prebuilt 定义（ticker-briefs / filing-risk-sweep）
 apps/web/                      Workflows 面板 + 聊天卡片
 ```
 
@@ -144,14 +144,20 @@ worker ───▶ workflow + runtime
 
 ### 4.2 步骤类型
 
-第一版只支持四种：
+第一版支持五种：
 
 | type | 语义 |
 |---|---|
 | `agent` | 派一个子 agent，返回文本/JSON |
 | `map` | 对数组每项跑一个子步骤，有并发上限 |
+| `pipeline` | 对数组每项依次跑多个 stage；项与项之间**无阶段屏障** |
 | `parallel` | 多个子步骤并发，显式声明 |
 | `pass` | 占位/常量，主要用于参数映射 |
+
+`pipeline` 是 dsalpa `pipeline(items, ...stages)` 的原生等价物：item A 可以
+在 stage 2，而 item B 还在 stage 1，整次 run 的成本是最慢的一条链。
+每个 stage 用 `{{prev}}` 取上一段输出；stage 失败默认把该 item 置 `null`
+并跳过剩余 stage，`required` / `fail_fast` 仍可把失败升级为整次 run 失败。
 
 后续可加：
 

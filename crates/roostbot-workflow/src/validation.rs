@@ -193,6 +193,33 @@ fn validate_action(action: &StepAction, depth: usize) -> Result<(), crate::error
                 validate_action(&step.action, depth + 1)?;
             }
         }
+        StepAction::Pipeline {
+            over,
+            max_concurrency,
+            stages,
+        } => {
+            if over.trim().is_empty() {
+                return Err(WorkflowError::validation(
+                    "invalid_step",
+                    "pipeline.over 不能为空",
+                ));
+            }
+            if max_concurrency.is_some_and(|value| value == 0 || value > 32) {
+                return Err(WorkflowError::validation(
+                    "invalid_step",
+                    "pipeline.max_concurrency 必须在 1–32",
+                ));
+            }
+            if stages.is_empty() {
+                return Err(WorkflowError::validation(
+                    "invalid_step",
+                    "pipeline.stages 不能为空",
+                ));
+            }
+            for stage in stages {
+                validate_action(&stage.action, depth + 1)?;
+            }
+        }
         StepAction::Pass { .. } => {}
     }
     Ok(())

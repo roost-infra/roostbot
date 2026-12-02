@@ -1,7 +1,7 @@
 //! Workflow 定义（线上 / 落库的 JSON 形状）。
 //!
-//! 形状对齐 `docs/design/workflow.md` §4。刻意只支持四种步骤：
-//! `agent` / `map` / `parallel` / `pass`。定义是**数据**，没有 eval。
+//! 形状对齐 `docs/design/workflow.md` §4。刻意只支持五种步骤：
+//! `agent` / `map` / `parallel` / `pipeline` / `pass`。定义是**数据**，没有 eval。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -175,6 +175,17 @@ pub enum StepAction {
     },
     /// 显式并发的多个子步骤。
     Parallel { steps: Vec<StepSpec> },
+    /// 对数组每一项**按顺序**跑多个阶段；每项独立，无阶段屏障。
+    ///
+    /// 对应 dsalpa 的 `pipeline(items, ...stages)`：item A 可以在 stage 2，
+    /// 而 item B 还在 stage 1，整次 run 的成本是最慢的一条链。
+    Pipeline {
+        /// 取值表达式，例如 `params.tickers`。
+        over: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrency: Option<usize>,
+        stages: Vec<StepSpec>,
+    },
     /// 常量 / 参数映射占位。
     Pass {
         #[serde(default)]
@@ -189,6 +200,7 @@ impl StepAction {
             Self::Agent(_) => "agent",
             Self::Map { .. } => "map",
             Self::Parallel { .. } => "parallel",
+            Self::Pipeline { .. } => "pipeline",
             Self::Pass { .. } => "pass",
         }
     }

@@ -15,10 +15,16 @@ pub struct BuiltinWorkflow {
 }
 
 /// 当前二进制内置的 workflow。
-pub const BUILTIN_WORKFLOWS: &[BuiltinWorkflow] = &[BuiltinWorkflow {
-    name: "ticker-briefs",
-    json: include_str!("../../../assets/workflows/ticker-briefs.json"),
-}];
+pub const BUILTIN_WORKFLOWS: &[BuiltinWorkflow] = &[
+    BuiltinWorkflow {
+        name: "ticker-briefs",
+        json: include_str!("../../../assets/workflows/ticker-briefs.json"),
+    },
+    BuiltinWorkflow {
+        name: "filing-risk-sweep",
+        json: include_str!("../../../assets/workflows/filing-risk-sweep.json"),
+    },
+];
 
 /// 内置名字（按声明顺序）。
 #[must_use]

@@ -1,4 +1,4 @@
-//! 简单模板插值：`{{params.x}}` / `{{steps.id}}` / `{{item}}` / `{{index}}`。
+//! 简单模板插值：`{{params.x}}` / `{{steps.id}}` / `{{item}}` / `{{index}}` / `{{prev}}`。
 //!
 //! **只做查表和 JSON 值替换，不支持任意表达式 / eval**（见设计 §4.3）。
 //! 解析失败是定义错误，不是静默空串——静默替换会把拼错的变量变成空 prompt。
@@ -16,6 +16,8 @@ pub struct TemplateContext<'a> {
     pub steps: &'a BTreeMap<String, Value>,
     pub item: Option<&'a Value>,
     pub index: Option<usize>,
+    /// 上一个 pipeline stage 的输出（map / 顶层步骤为 None）。
+    pub prev: Option<&'a Value>,
 }
 
 impl<'a> TemplateContext<'a> {
@@ -26,6 +28,7 @@ impl<'a> TemplateContext<'a> {
             steps,
             item: None,
             index: None,
+            prev: None,
         }
     }
 
@@ -33,6 +36,12 @@ impl<'a> TemplateContext<'a> {
     pub const fn with_item(mut self, item: &'a Value, index: usize) -> Self {
         self.item = Some(item);
         self.index = Some(index);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_prev(mut self, prev: &'a Value) -> Self {
+        self.prev = Some(prev);
         self
     }
 }
@@ -111,6 +120,7 @@ fn resolve(expression: &str, ctx: &TemplateContext<'_>) -> Result<Value, Workflo
             ctx.steps.get(step).and_then(|value| walk(value, segments))
         }
         "item" => ctx.item.and_then(|value| walk(value, segments)),
+        "prev" => ctx.prev.and_then(|value| walk(value, segments)),
         "index" => {
             if segments.next().is_some() {
                 None
