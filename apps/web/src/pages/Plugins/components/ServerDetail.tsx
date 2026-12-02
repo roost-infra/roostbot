@@ -110,7 +110,7 @@ export function ServerDetail({
     data.origin === 'user' || data.origin === 'brokerage' ? data.server : null;
   const builtin = data.origin === 'builtin' ? data.server : null;
   const scope = useConnectorScope(catalog?.name ?? builtin?.name ?? null);
-  const catalogTools = useMcpCatalogServerTools(catalog?.name ?? null);
+  const catalogTools = useMcpCatalogServerTools(catalog?.name ?? null, catalog?.workspace_id);
   const writes = useBindingWrites(catalog?.name ?? null);
   const keyFix = useKeyFix(catalog);
 
