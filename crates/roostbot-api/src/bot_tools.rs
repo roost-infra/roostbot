@@ -53,7 +53,7 @@ pub(crate) async fn attach(
         return registry;
     };
     let deps = roostbot_tools::BotToolsDeps {
-        actor,
+        actor: actor.clone(),
         directory: Arc::new(AppBotDirectory {
             state: state.clone(),
         }),
@@ -64,7 +64,8 @@ pub(crate) async fn attach(
             state: state.clone(),
         }),
     };
-    roostbot_tools::with_bot_tools(registry, deps)
+    let registry = roostbot_tools::with_bot_tools(registry, deps);
+    crate::bot_admin_tools::attach(registry, state, &actor)
 }
 
 /// 本轮身份。没有 bot 身份时用线程 owner（直连回合也要能建自己的 bot）。

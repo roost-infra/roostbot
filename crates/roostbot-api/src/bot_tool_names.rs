@@ -75,6 +75,12 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     "create_bot",
     "delegate_to_analyst",
     "report_to",
+    "send_bot_message",
+    "list_assignments",
+    "reply_guest_message",
+    "read_own_chat",
+    "manage_workspaces",
+    "manage_threads",
     // 行情 / 公司数据
     "get_quote",
     "get_daily_prices",
@@ -270,7 +276,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 51, "全量工具面是 51 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 57, "全量工具面是 57 个");
     }
 
     #[test]
