@@ -30,6 +30,8 @@ pub const REPLY_GUEST_MESSAGE_TOOL: &str = "reply_guest_message";
 pub const READ_OWN_CHAT_TOOL: &str = "read_own_chat";
 pub const MANAGE_WORKSPACES_TOOL: &str = "manage_workspaces";
 pub const MANAGE_THREADS_TOOL: &str = "manage_threads";
+pub const CREATE_ROOM_TOOL: &str = "create_room";
+pub const TODO_WRITE_TOOL: &str = "TodoWrite";
 
 pub(crate) fn attach(
     registry: roostbot_agent::ToolRegistry,
@@ -58,9 +60,14 @@ pub(crate) fn attach(
         actor: actor.clone(),
     }));
     registry.register(Arc::new(ManageThreads {
+        state: state.clone(),
+        actor: actor.clone(),
+    }));
+    registry.register(Arc::new(CreateRoom {
         state,
         actor: actor.clone(),
     }));
+    registry.register(Arc::new(TodoWrite));
     registry
 }
 
@@ -593,5 +600,153 @@ impl Tool for ManageThreads {
             }
             other => Err(ToolError::InvalidArgs(format!("未知 action: {other}"))),
         }
+    }
+}
+
+// ------------------------------------------------------------- create_room
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateRoomArgs {
+    pub name: String,
+    /// 成员 bot 的 name 或 id，逗号分隔（至少一个）。
+    pub members: String,
+}
+
+#[derive(Debug)]
+struct CreateRoom {
+    state: AppState,
+    actor: BotActor,
+}
+
+#[async_trait]
+impl Tool for CreateRoom {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<CreateRoomArgs>(
+            CREATE_ROOM_TOOL,
+            "创建一个 bot 群聊房间（至少一个成员）。members 用逗号分隔 bot name 或 id；先用 list_bots 找成员。",
+        )
+    }
+
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let args: CreateRoomArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let tokens: Vec<&str> = args
+            .members
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Err(ToolError::InvalidArgs("members 不能为空".to_owned()));
+        }
+        let mut ids = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            let bot = crate::bots_service::resolve(
+                &self.state,
+                &self.actor.user_id,
+                self.actor.workspace_id.map(|id| WorkspaceId::as_uuid(&id)),
+                token,
+            )
+            .await
+            .map_err(map_bot_error)?
+            .ok_or_else(|| ToolError::NotFound(format!("没有找到 bot: {token}")))?;
+            ids.push(bot.id.to_string());
+        }
+        let response = crate::routes::rooms::create_room(
+            State(self.state.clone()),
+            Principal::new(self.actor.user_id.clone()),
+            Json(crate::routes::rooms::CreateRoomBody {
+                name: args.name,
+                member_bot_ids: ids,
+                workspace_id: None,
+            }),
+        )
+        .await
+        .map_err(map_bot_error)?;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .map_err(|e| ToolError::Failed(e.to_string()))?;
+        let body: Value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({"status": status.as_u16()}));
+        Ok(out(body, "已创建房间"))
+    }
+}
+
+// ------------------------------------------------------------- TodoWrite
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TodoItem {
+    pub content: String,
+    #[serde(rename = "activeForm", default)]
+    pub active_form: String,
+    /// pending / in_progress / completed
+    pub status: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TodoWriteArgs {
+    /// 完整替换的 todo 列表。
+    pub todos: Vec<TodoItem>,
+}
+
+#[derive(Debug)]
+struct TodoWrite;
+
+#[async_trait]
+impl Tool for TodoWrite {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<TodoWriteArgs>(
+            TODO_WRITE_TOOL,
+            "完整替换当前会话的 todo 列表。长任务用它推进度；每次传整个列表，不要只传变化。",
+        )
+    }
+
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let args: TodoWriteArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let mut completed = 0;
+        let mut in_progress = 0;
+        for todo in &args.todos {
+            match todo.status.as_str() {
+                "completed" => completed += 1,
+                "in_progress" => in_progress += 1,
+                "pending" => {}
+                other => {
+                    return Err(ToolError::InvalidArgs(format!(
+                        "status 只能是 pending/in_progress/completed，收到 {other}"
+                    )));
+                }
+            }
+            if todo.content.trim().is_empty() {
+                return Err(ToolError::InvalidArgs("todo.content 不能为空".to_owned()));
+            }
+        }
+        let total = args.todos.len();
+        let payload = json!({
+            "todos": args.todos.iter().map(|todo| json!({
+                "content": todo.content,
+                "activeForm": todo.active_form,
+                "status": todo.status,
+            })).collect::<Vec<_>>(),
+            "total": total,
+            "completed": completed,
+            "in_progress": in_progress,
+            "pending": total.saturating_sub(completed + in_progress),
+        });
+        Ok(ToolOutput {
+            content: json!({"updated": true, "todos": total}).to_string(),
+            preview: format!("todo {}/{} 完成", completed, total),
+            events: vec![roostbot_agent::event::AgentEvent::Artifact {
+                artifact_type: "todo_update".to_owned(),
+                artifact_id: ctx.call_id.clone(),
+                payload,
+            }],
+            artifact: None,
+        })
     }
 }

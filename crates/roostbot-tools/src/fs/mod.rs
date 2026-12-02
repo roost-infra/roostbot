@@ -1367,7 +1367,87 @@ impl Tool for ListDir {
     }
 }
 
-/// 五个文件工具；顺序即暴露给模型的顺序。
+// ---------------------------------------------------------------- glob
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct GlobArgs {
+    /// Glob 模式：`*.rs`、`src/**/*.ts`；不含 `/` 时匹配文件名。
+    pub pattern: String,
+    /// 最多返回多少条，默认/上限 200。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// `glob`：按模式列出文件（不读正文）。
+#[derive(Debug)]
+pub struct Glob {
+    fs: Arc<dyn FileSystem>,
+}
+
+impl Glob {
+    #[must_use]
+    pub fn new(fs: Arc<dyn FileSystem>) -> Self {
+        Self { fs }
+    }
+}
+
+#[async_trait]
+impl Tool for Glob {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<GlobArgs>(
+            "glob",
+            "按 glob 模式查找工作区文件，如 `*.rs`、`src/**/*.ts`、`docs/**/*.md`。只返回相对路径与文件大小，不读正文；找到后用 read_file 读。",
+        )
+    }
+
+    fn supports_parallel(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+        let parsed: GlobArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let pattern = parsed.pattern.trim();
+        if pattern.is_empty() {
+            return Err(ToolError::InvalidArgs("pattern 不能为空".to_owned()));
+        }
+        let limit = parsed.limit.unwrap_or(200).clamp(1, 200) as usize;
+        let listing = self.fs.list_dir(".", 20).await?;
+        let mut rows: Vec<(String, u64)> = listing
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File && glob_match(pattern, &entry.path))
+            .map(|entry| (entry.path.clone(), entry.size))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let total = rows.len();
+        rows.truncate(limit);
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|(path, size)| format!("{path} ({size} B)"))
+            .collect();
+        let mut text = lines.join("\n");
+        if total > rows.len() {
+            text.push_str(&format!(
+                "\n…（共 {total} 个匹配，只显示前 {} 个）",
+                rows.len()
+            ));
+        }
+        Ok(ToolOutput {
+            content: serde_json::json!({
+                "pattern": pattern,
+                "total": total,
+                "files": rows.iter().map(|(p, s)| serde_json::json!({"path": p, "size": s})).collect::<Vec<_>>(),
+            })
+            .to_string(),
+            preview: if total == 0 { format!("没有匹配 {pattern} 的文件") } else { format!("{total} 个文件匹配 {pattern}") },
+            events: Vec::new(),
+            artifact: None,
+        })
+    }
+}
+
+/// 六个文件工具；顺序即暴露给模型的顺序。
 #[must_use]
 pub fn fs_tools(fs: Arc<dyn FileSystem>) -> Vec<Arc<dyn Tool>> {
     vec![
@@ -1375,6 +1455,7 @@ pub fn fs_tools(fs: Arc<dyn FileSystem>) -> Vec<Arc<dyn Tool>> {
         Arc::new(WriteFile::new(Arc::clone(&fs))),
         Arc::new(EditFile::new(Arc::clone(&fs))),
         Arc::new(Grep::new(Arc::clone(&fs))),
+        Arc::new(Glob::new(Arc::clone(&fs))),
         Arc::new(ListDir::new(fs)),
     ]
 }
