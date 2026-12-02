@@ -78,6 +78,8 @@ export interface StreamResult {
   disconnected: boolean;
   aborted: boolean;
   contentLocation: string | null;
+  /** The inbox took the send (`steered` / `queued` / `interrupted`), so there is no run of its own to stream. */
+  queued?: 'steered' | 'queued' | 'interrupted';
   /** The page came back to find the stream quiet, which says nothing against the link. */
   silentOnReturn?: boolean;
 }

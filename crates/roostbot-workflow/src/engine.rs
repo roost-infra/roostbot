@@ -343,6 +343,29 @@ impl RunState<'_> {
                     .await
             }
             StepAction::Parallel { steps } => self.run_parallel(steps, context, step_id).await,
+            StepAction::Pipeline {
+                over,
+                max_concurrency,
+                stages,
+            } => {
+                let expression = if over.contains("{{") {
+                    over.clone()
+                } else {
+                    format!("{{{{{over}}}}}")
+                };
+                let over = render(&expression, context)?;
+                let Value::Array(items) = over else {
+                    return Err(WorkflowError::validation(
+                        "invalid_step",
+                        format!("pipeline.over 必须解析为数组（{step_id}）"),
+                    ));
+                };
+                let concurrency = max_concurrency
+                    .unwrap_or(self.limits.max_concurrency)
+                    .clamp(1, 32);
+                self.run_pipeline(&items, stages, context, step_id, concurrency)
+                    .await
+            }
         }
     }
 
@@ -381,6 +404,71 @@ impl RunState<'_> {
                 Err(err) if self.fail_fast => return Err(err),
                 Err(err) => {
                     self.log(&format!("map 单项失败，slot 置 null: {err}"))
+                        .await;
+                    values.push(Value::Null);
+                }
+            }
+        }
+        Ok(Value::Array(values))
+    }
+
+    async fn run_pipeline(
+        &self,
+        items: &[Value],
+        stages: &[StepSpec],
+        context: &TemplateContext<'_>,
+        step_id: &str,
+        concurrency: usize,
+    ) -> Result<Value, WorkflowError> {
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let futures = items.iter().enumerate().map(|(index, item)| {
+            let permit = semaphore.clone();
+            async move {
+                let permit = permit
+                    .acquire()
+                    .await
+                    .map_err(|_| WorkflowError::Internal("pipeline 信号量已关闭".to_owned()))?;
+                if self.cancel.is_cancelled() {
+                    return Err(WorkflowError::Cancelled);
+                }
+                let _permit = permit;
+                let mut prev = Value::Null;
+                for (stage_index, stage) in stages.iter().enumerate() {
+                    if self.cancel.is_cancelled() {
+                        return Err(WorkflowError::Cancelled);
+                    }
+                    let stage_context = context.with_item(item, index).with_prev(&prev);
+                    let child_id = format!("{step_id}.{index}.{stage_index}");
+                    match self
+                        .run_action(&stage.action, &stage_context, &child_id)
+                        .await
+                    {
+                        Ok(value) => prev = value,
+                        Err(err) if Self::abort_on(&err) => return Err(err),
+                        // dsalpa: a throwing/empty stage nulls the item and
+                        // skips its remaining stages; fail_fast still aborts.
+                        Err(err) if self.fail_fast => return Err(err),
+                        Err(err) => {
+                            self.log(&format!(
+                                "pipeline 条目 {index} 的 stage {stage_index} 失败，置 null: {err}"
+                            ))
+                            .await;
+                            return Ok(Value::Null);
+                        }
+                    }
+                }
+                Ok(prev)
+            }
+        });
+        let results = futures_util::future::join_all(futures).await;
+        let mut values = Vec::with_capacity(results.len());
+        for result in results {
+            match result {
+                Ok(value) => values.push(value),
+                Err(err) if Self::abort_on(&err) => return Err(err),
+                Err(err) if self.fail_fast => return Err(err),
+                Err(err) => {
+                    self.log(&format!("pipeline 单项失败，slot 置 null: {err}"))
                         .await;
                     values.push(Value::Null);
                 }
@@ -688,6 +776,56 @@ mod tests {
             json!(["item=1", "item=2", "item=3", "item=4", "item=5", "item=6"])
         );
         assert!(host.peak.load(Ordering::SeqCst) <= 2);
+    }
+
+    #[tokio::test]
+    async fn pipeline_runs_stages_per_item_with_prev_and_no_barrier() {
+        let host = FakeHost::default();
+        let def = definition(json!({
+            "max_concurrency": 2,
+            "steps": [{
+                "id": "review", "type": "pipeline", "over": "params.items", "max_concurrency": 2,
+                "stages": [
+                    {"type": "agent", "prompt": "read {{item}}"},
+                    {"type": "agent", "prompt": "challenge {{prev}} for {{item}}"}
+                ]
+            }]
+        }));
+        let params = json!({"items": ["a", "b", "c"]});
+        let outcome = execute(&def, &params, &host, &NoopObserver, &CancelToken::new())
+            .await
+            .expect("pipeline 成功");
+        assert_eq!(
+            outcome.outputs["review"],
+            json!([
+                "challenge read a for a",
+                "challenge read b for b",
+                "challenge read c for c"
+            ])
+        );
+        assert_eq!(host.calls.load(Ordering::SeqCst), 6);
+        assert!(host.peak.load(Ordering::SeqCst) <= 2);
+    }
+
+    #[tokio::test]
+    async fn pipeline_failed_stage_nulls_the_item_and_skips_later_stages() {
+        let host = FakeHost::default();
+        let def = definition(json!({
+            "steps": [{
+                "id": "review", "type": "pipeline", "over": "params.items",
+                "stages": [
+                    {"type": "agent", "prompt": "read {{item}}"},
+                    {"type": "agent", "prompt": "challenge {{prev}}"}
+                ]
+            }]
+        }));
+        let params = json!({"items": ["a", "FAIL"]});
+        let outcome = execute(&def, &params, &host, &NoopObserver, &CancelToken::new())
+            .await
+            .expect("非 fail_fast：单项失败置 null");
+        assert_eq!(outcome.outputs["review"], json!(["challenge read a", null]));
+        let prompts = host.prompts.lock().expect("锁未毒化").clone();
+        assert!(!prompts.iter().any(|prompt| prompt == "challenge read FAIL"));
     }
 
     #[tokio::test]

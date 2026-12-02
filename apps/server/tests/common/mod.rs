@@ -41,12 +41,12 @@ impl Harness {
 
     /// 小容量夹具：避免测试真的写 8 MiB。
     pub fn with_limits(limits: MemoryLimits) -> Self {
-        Self::build(limits, None, None)
+        Self::build(limits, None, None, None)
     }
 
     /// 注入假 GitHub 连接器（coding 契约测试离网跑成功路径）。
     pub fn with_github_api(api: Arc<dyn roostbot_coding::GitHubApi>) -> Self {
-        Self::build(MemoryLimits::default(), Some(api), None)
+        Self::build(MemoryLimits::default(), Some(api), None, None)
     }
 
     /// 注入假 GitHub 连接器 + GitHub App 授权（app 安装入口离网测试）。
@@ -54,13 +54,27 @@ impl Harness {
         api: Arc<dyn roostbot_coding::GitHubApi>,
         app: Arc<roostbot_coding::GitHubAppAuth>,
     ) -> Self {
-        Self::build(MemoryLimits::default(), Some(api), Some(app))
+        Self::build(MemoryLimits::default(), Some(api), Some(app), None)
+    }
+
+    /// 同时注入假 GitHub 与 git 上游基地址（写闭环：clone / push 指向本地裸仓库）。
+    pub fn with_github_git(
+        api: Arc<dyn roostbot_coding::GitHubApi>,
+        git_base: impl Into<String>,
+    ) -> Self {
+        Self::build(
+            MemoryLimits::default(),
+            Some(api),
+            None,
+            Some(git_base.into()),
+        )
     }
 
     fn build(
         limits: MemoryLimits,
         github_api: Option<Arc<dyn roostbot_coding::GitHubApi>>,
         app_auth: Option<Arc<roostbot_coding::GitHubAppAuth>>,
+        git_base: Option<String>,
     ) -> Self {
         let data_dir = tempfile::tempdir().expect("建临时 data_dir");
         let settings = Settings {
@@ -92,6 +106,9 @@ impl Harness {
             // 未注入 App 的夹具显式关闭：否则开发机配了有效 App id/私钥时，
             // `app_mode_without_deployment_config_is_503` 会走上真实 HTTP 传输。
             builder = builder.without_github_app();
+        }
+        if let Some(git_base) = git_base {
+            builder = builder.with_github_git_base(git_base);
         }
         let state = builder.build();
         Self {

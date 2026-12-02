@@ -174,4 +174,12 @@ pub trait ThreadMetaStore: Send + Sync + std::fmt::Debug {
         thread_id: ThreadId,
         user_id: &str,
     ) -> Result<Vec<String>, ThreadMetaStoreError>;
+
+    /// 覆盖当前线程的 watch 列表（空 = 清空）。
+    async fn set_market_watch(
+        &self,
+        thread_id: ThreadId,
+        user_id: &str,
+        symbols: &[String],
+    ) -> Result<(), ThreadMetaStoreError>;
 }

@@ -293,6 +293,11 @@ pub(crate) fn ensure_dir(path: &Path) -> Result<(), ApiError> {
 /// 远端 provider 是沙箱里的映射路径（`/home/workspace/<dir>`）。两套根共用
 /// 这一份权限语义，避免"宿主能写、沙箱不能写"的漂移。
 fn access_policy(access: WorkspaceAccess, writable_root: String) -> SandboxPolicy {
+    // 本地开发逃生门：显式 `ROOSTBOT_UNSAFE_FULL_ACCESS=1` 时忽略 access。
+    // 生产不得设置；名字里的 UNSAFE 是字面意思。
+    if roostbot_sandbox::unsafe_full_access_from_env() {
+        return SandboxPolicy::DangerFullAccess;
+    }
     match access {
         WorkspaceAccess::ReadOnly => SandboxPolicy::ReadOnly {
             network_access: false,
@@ -450,7 +455,8 @@ pub(crate) fn workspace_composite_fs_in(
 ) -> Result<Arc<dyn FileSystem>, ApiError> {
     let backend = workspace_backend(state, workspace)?;
     // `.agents/**` 的写权限跟工作区 `access` 一致：只读工作区里连记忆也不能写。
-    let writable = !matches!(workspace.access, WorkspaceAccess::ReadOnly);
+    let writable = roostbot_sandbox::unsafe_full_access_from_env()
+        || !matches!(workspace.access, WorkspaceAccess::ReadOnly);
 
     // 用户记忆（跨工作区）：根由服务端按 principal 决定，不接受客户端传。
     let user_root = state.stores.memory.user_root(&principal.user_id);
@@ -1497,7 +1503,14 @@ mod tests {
         assert_eq!(tool_names(narrowed), tool_names(full.clone()));
         assert_eq!(
             tool_names(full),
-            vec!["edit_file", "grep", "list_dir", "read_file", "write_file"]
+            vec![
+                "edit_file",
+                "glob",
+                "grep",
+                "list_dir",
+                "read_file",
+                "write_file"
+            ]
         );
         // 而投影确实被收窄了（脚本经控制面读同一个 SkillFs，因此同样看不到 b）。
         let narrowed = workspace_composite_fs(&state, &principal, &workspace, &[], Some(&allow))

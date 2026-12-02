@@ -88,6 +88,18 @@ a skill in the manifest that can never be materialized"**——行存在但字�
 3. **agent 自装发现**：扫描 `<ws>/.agents/skills/*/SKILL.md`，
    不在 DB 也不在 lock 的 → 标 `owner=user, sourceType=agent`，**写进 lock**，
    API 列表里 `source: "agent"`；**同步永不删除它们**。
+   **lock 丢失/损坏的恢复口径**：lock 是派生索引，不是真相；归属只认**可信的持久
+   记录**。`.roostbot/skills-sync.json` 里保存同一份所有权快照 + 每个托管目录上次
+   物化的文件路径 + 上次提交的可见清单。lock 文件丢失/损坏时用它恢复；恢复条目只有
+   在**实际物化目标**（不是"扫描到的技能目录"）**严格**等于快照文件集——额外
+   `.git*` / `__pycache__` / 符号链接等非普通文件都算未知——且内容 hash 与
+   `computedHash` 一致时，才允许按托管覆盖/删除；否则保留目录、改记 agent 自装并
+   报告 `collisions`（冲突目录正文读不出来也算保护成功，不让整次同步失败）。快照
+   路径与 `computedHash` 必须是同一次物化的结果（停用等场景沿用上一份），否则会
+   误判。快照也没有（旧 state 或 state 也丢了）→ 同样保守保护。快速路径返回**已
+   提交**的可见清单，不从 DB 行重新推断。**不**靠"内容碰巧与 DB 相同"推断归属
+   （内容相同的 agent 自装被认领，会被后续 DB 更新覆盖/裁剪，违反 agent 技能永不
+   替换的约束）。
 4. **路由**：`POST /skills` 支持 multipart zip 与 JSON（content 或 files）；
    `GET /skills/{name}/content` 返回整棵文件树；`POST /skills/{name}/move` 实现；
    `GET /skills/limits` 返回真实上限。

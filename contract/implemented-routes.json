@@ -1690,5 +1690,33 @@
   {
     "method": "POST",
     "path": "/api/v1/workspaces/{workspace_id}/coding/github/repos/{owner}/{repo}/pull-requests/{number}/task"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/clone"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/worktrees"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/worktrees"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/commit"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/push"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/pull-requests"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/coding/repos/{owner}/{repo}/status"
   }
 ]

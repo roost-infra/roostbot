@@ -369,6 +369,10 @@ pub struct AppState {
     /// `None` = 部署没有配 `ROOSTBOT_GITHUB_APP_ID` / 私钥：PAT 连接仍可用，
     /// app 安装入口返回 503 `github_app_unconfigured`。
     pub github_app: Option<Arc<roostbot_coding::GitHubAppAuth>>,
+    /// Coding 写闭环的 git（smart HTTP）基地址（issue #340）。
+    ///
+    /// 默认 `https://github.com`；契约测试注入本地裸仓库，clone / push 全部离网。
+    pub github_git_base: String,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
     ///
     /// `None` = 显式禁用（`ROOSTBOT_MARKET_DISABLED=1`）。未配置
@@ -429,6 +433,8 @@ pub struct AppStateBuilder {
     github_app: Option<Arc<roostbot_coding::GitHubAppAuth>>,
     /// 显式关闭 GitHub App：测试要确定地命中 503，而不是碰运气看进程环境变量。
     github_app_disabled: bool,
+    /// git 上游基地址；默认从环境变量读，测试可指向本地裸仓库。
+    github_git_base: Option<String>,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
@@ -632,6 +638,13 @@ impl AppStateBuilder {
     pub fn without_github_app(mut self) -> Self {
         self.github_app = None;
         self.github_app_disabled = true;
+        self
+    }
+
+    /// 显式指定 git 上游（契约测试用本地裸仓库，离网跑 clone / push）。
+    #[must_use]
+    pub fn with_github_git_base(mut self, base: impl Into<String>) -> Self {
+        self.github_git_base = Some(base.into());
         self
     }
 
@@ -1070,6 +1083,9 @@ impl AppStateBuilder {
                     }
                 }
             }),
+            github_git_base: self
+                .github_git_base
+                .unwrap_or_else(roostbot_coding::git::GitWorkspace::from_env_base_url),
             market_provider,
             // 推送层由入口 / 测试在 `build()` 之后注入（连 Redis 是异步的）。
             market_stream: None,
@@ -1230,6 +1246,7 @@ impl AppState {
             github_api: None,
             github_app: None,
             github_app_disabled: false,
+            github_git_base: None,
             memory: None,
             skills: None,
             catalog: None,

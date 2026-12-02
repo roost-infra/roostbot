@@ -216,6 +216,20 @@ impl ThreadMetaStore for MemoryThreadMetaStore {
             .cloned()
             .unwrap_or_default())
     }
+
+    async fn set_market_watch(
+        &self,
+        thread_id: ThreadId,
+        user_id: &str,
+        symbols: &[String],
+    ) -> Result<(), ThreadMetaStoreError> {
+        self.inner
+            .lock()
+            .expect("元数据存储锁未被毒化")
+            .market_watch
+            .insert((thread_id, user_id.to_owned()), symbols.to_vec());
+        Ok(())
+    }
 }
 
 /// 到期判定：解析失败的行**不算**到期（坏数据不该触发回合）。

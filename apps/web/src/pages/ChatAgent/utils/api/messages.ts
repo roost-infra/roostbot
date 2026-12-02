@@ -244,7 +244,20 @@ export async function sendChatMessageStream(
   // own to subscribe to, and the running stream delivers it.
   const contentLocation = response.headers.get('Content-Location');
   const runId = parseRunIdFromContentLocation(contentLocation);
-  if (!runId) return { disconnected: false, aborted: false, contentLocation } as StreamResult;
+  if (!runId) {
+    // 202 with no run: the inbox took this send. The body says whether it was
+    // steered into the live run or queued for the next one; without it the
+    // caller would finalize an empty bubble and never attach to the run that
+    // consumes the message.
+    const body = typeof response.clone === 'function'
+      ? await response.clone().json().catch(() => null) as { disposition?: unknown } | null
+      : null;
+    const disposition = body?.disposition;
+    const queued = disposition === 'steered' || disposition === 'queued' || disposition === 'interrupted'
+      ? disposition
+      : undefined;
+    return { disconnected: false, aborted: false, contentLocation, queued } as StreamResult;
+  }
 
   const resolvedThread = parseThreadIdFromContentLocation(contentLocation) ?? targetThread;
   onRunIdResolved?.(runId, resolvedThread);

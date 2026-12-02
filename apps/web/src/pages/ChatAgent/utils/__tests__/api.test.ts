@@ -1270,6 +1270,38 @@ describe('sendChatMessageStream: the subagents setting', () => {
 // A send into a turn the view shows running may only steer it: with none
 // running the server refuses it as `not_running` rather than opening a turn
 // on a connection that reads only the acceptance.
+describe('sendChatMessageStream: inbox acceptance', () => {
+  let originalFetch: typeof global.fetch;
+
+  beforeEach(() => {
+    originalFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it('reports the disposition when the inbox took the send', async () => {
+    global.fetch = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ inbox_id: 'i-1', disposition: 'queued' }),
+      { status: 202, headers: { 'Content-Type': 'application/json' } },
+    ));
+
+    const result = await sendChatMessageStream('hi', 'ws-1', 't-1', { onEvent: () => {} });
+    expect(result).toMatchObject({ queued: 'queued', disconnected: false, contentLocation: null });
+  });
+
+  it('leaves an ordinary run without a disposition', async () => {
+    global.fetch = vi.fn().mockResolvedValue(new Response('', {
+      status: 202,
+      headers: { 'Content-Location': '/api/v1/runs/r-1' },
+    }));
+
+    const result = await sendChatMessageStream('hi', 'ws-1', 't-1', { onEvent: () => {} });
+    expect(result.queued).toBeUndefined();
+  });
+});
+
 describe('sendChatMessageStream: steer_only', () => {
   let originalFetch: typeof global.fetch;
 

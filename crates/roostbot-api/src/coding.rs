@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use roostbot_agent::tool::ToolRegistry;
 use roostbot_coding::{
-    CodingError, GitHubApi, GitHubCommentTool, GitHubPullRequestTool, RepoScope, RepoSlug, Viewer,
+    CodingError, GitHubApi, GitHubCommentTool, GitHubPullRequestTool, GitHubTokenProvider,
+    RepoScope, RepoSlug, Viewer,
 };
 use roostbot_core::WorkspaceId;
 use roostbot_store::{IntegrationAccount, NewIntegrationAccount};
@@ -532,4 +533,35 @@ pub async fn attach(
         GitHubCommentTool::new(api, connection.token).with_repo_scope(repo_scope),
     ));
     registry
+}
+
+/// 写闭环的 token provider：复用 App/PAT 连接解析，但把 API 错误折叠成
+/// `CodingError`，供 `roostbot-coding::git` 使用。
+#[derive(Debug)]
+pub struct WorkspaceTokenProvider {
+    state: AppState,
+    user_id: String,
+    workspace_id: WorkspaceId,
+}
+
+impl WorkspaceTokenProvider {
+    #[must_use]
+    pub fn new(state: &AppState, user_id: &str, workspace_id: WorkspaceId) -> Self {
+        Self {
+            state: state.clone(),
+            user_id: user_id.to_owned(),
+            workspace_id,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl GitHubTokenProvider for WorkspaceTokenProvider {
+    async fn token(&self, repo: &RepoSlug) -> Result<String, CodingError> {
+        match connection_for_repo(&self.state, &self.user_id, self.workspace_id, Some(repo)).await {
+            Ok(Some(connection)) => Ok(connection.token().to_owned()),
+            Ok(None) => Err(CodingError::NotConnected),
+            Err(err) => Err(CodingError::LocalUnavailable(format!("{err:?}"))),
+        }
+    }
 }

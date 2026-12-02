@@ -9,8 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    CheckRun, CheckRuns, CodingError, GitHubApi, NewComment, PostedComment, PullRequest,
-    PullRequestFile, RepoSlug, ReviewComment, Viewer, validate_pr_state,
+    CheckRun, CheckRuns, CodingError, GitHubApi, NewComment, NewPullRequest, PostedComment,
+    PullRequest, PullRequestFile, RepoSlug, ReviewComment, Viewer, git::validate_branch_name,
+    validate_pr_state,
 };
 
 /// 部署配置：GitHub API 基地址（企业版 / 契约测试的本地假上游）。
@@ -23,6 +24,9 @@ pub const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
 const PAGE_SIZE: usize = 100;
 /// 评论正文上限：与本地 code review 的口径一致，避免把整篇文档塞进 PR 评论。
 const MAX_COMMENT_CHARS: usize = 10_000;
+/// PR 标题 / 正文上限（GitHub 的宽松口径，主要防呆）。
+const MAX_PR_TITLE_CHARS: usize = 256;
+const MAX_PR_BODY_CHARS: usize = 30_000;
 /// HTTP 超时。连接器是交互式路径，宁可快速失败。
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -162,7 +166,8 @@ impl HttpGitHubApi {
             401 => Err(CodingError::Unauthorized),
             403 if is_rate_limited(&headers)
                 || is_secondary_rate_limited(&headers)
-                || looks_like_secondary_rate_limit(&message) =>
+                || looks_like_secondary_rate_limit(&message)
+                || is_abuse_or_secondary_limit(&text) =>
             {
                 Err(CodingError::RateLimited {
                     retry_after_secs: retry_after_secs(&headers),
@@ -170,6 +175,13 @@ impl HttpGitHubApi {
             }
             403 => Err(CodingError::Forbidden(message)),
             404 => Err(CodingError::NotFound),
+            409 => Err(CodingError::Conflict(message)),
+            // 422 是 GitHub 的请求校验失败（如 PR 的 base 分支不存在）；少数是
+            // 反滥用限制，不能当成参数错误让调用方改请求。
+            422 if is_abuse_or_secondary_limit(&text) => Err(CodingError::RateLimited {
+                retry_after_secs: retry_after_secs(&headers),
+            }),
+            422 => Err(CodingError::InvalidRequest(message)),
             429 => Err(CodingError::RateLimited {
                 retry_after_secs: retry_after_secs(&headers),
             }),
@@ -215,6 +227,23 @@ pub(crate) fn is_secondary_rate_limited(headers: &HeaderMap) -> bool {
 pub(crate) fn looks_like_secondary_rate_limit(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("secondary rate limit") || message.contains("abuse detection")
+}
+
+/// GitHub 把二级限流 / 反滥用放在 403 / 422 的顶层 `message` 里（没有限流头）。
+/// 只看顶层 message：`errors` 里可能出现用户输入（例如分支名 `spam-fix`），不能
+/// 因此把普通校验失败误判成限流。
+fn is_abuse_or_secondary_limit(text: &str) -> bool {
+    let message = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| text.to_owned());
+    let lower = message.to_ascii_lowercase();
+    lower.contains("secondary rate limit") || lower.contains("abuse") || lower.contains("spam")
 }
 
 pub(crate) fn retry_after_secs(headers: &HeaderMap) -> u64 {
@@ -585,6 +614,47 @@ impl GitHubApi for HttpGitHubApi {
             .await?;
         decode::<RawPostedComment>(value).map(PostedComment::from)
     }
+
+    async fn create_pull_request(
+        &self,
+        token: &str,
+        repo: &RepoSlug,
+        input: NewPullRequest<'_>,
+    ) -> Result<PullRequest, CodingError> {
+        let title = input.title.trim();
+        if title.is_empty() || title.chars().count() > MAX_PR_TITLE_CHARS {
+            return Err(CodingError::InvalidRequest(format!(
+                "PR 标题不能为空且不能超过 {MAX_PR_TITLE_CHARS} 字符"
+            )));
+        }
+        validate_branch_name(input.base)?;
+        validate_branch_name(input.head)?;
+        if input.base == input.head {
+            return Err(CodingError::InvalidRequest(
+                "PR 的 base 与 head 不能相同".to_owned(),
+            ));
+        }
+        let body = input.body.unwrap_or_default().trim();
+        if body.chars().count() > MAX_PR_BODY_CHARS {
+            return Err(CodingError::InvalidRequest(format!(
+                "PR 正文不能超过 {MAX_PR_BODY_CHARS} 字符"
+            )));
+        }
+        let value = self
+            .call(
+                token,
+                reqwest::Method::POST,
+                &format!("/repos/{}/{}/pulls", repo.owner(), repo.name()),
+                Some(json!({
+                    "title": title,
+                    "body": body,
+                    "head": input.head,
+                    "base": input.base,
+                })),
+            )
+            .await?;
+        decode::<RawPullRequest>(value).map(PullRequest::from)
+    }
 }
 
 fn validate_path(path: &str) -> Result<(), CodingError> {
@@ -661,5 +731,22 @@ mod tests {
         assert!(validate_path("src/lib.rs").is_ok());
         assert!(validate_path("../secret").is_err());
         assert!(validate_path("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn secondary_rate_limit_is_not_a_validation_error() {
+        assert!(is_abuse_or_secondary_limit(
+            r#"{"message":"You have exceeded a secondary rate limit"}"#
+        ));
+        assert!(is_abuse_or_secondary_limit(
+            r#"{"message":"abuse detection mechanism"}"#
+        ));
+        assert!(!is_abuse_or_secondary_limit(
+            r#"{"message":"Validation Failed","errors":[{"resource":"PullRequest"}]}"#
+        ));
+        // 用户输入里出现 spam 不是限流：只看顶层 message。
+        assert!(!is_abuse_or_secondary_limit(
+            r#"{"message":"Validation Failed","errors":[{"field":"head","code":"missing","message":"spam-fix not found"}]}"#
+        ));
     }
 }

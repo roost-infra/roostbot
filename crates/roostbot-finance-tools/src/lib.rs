@@ -247,6 +247,12 @@ impl MarketToolsDeps {
     pub const fn is_available(&self) -> bool {
         self.gateway.is_some()
     }
+
+    /// 行情网关（middleware 注入 ambient quote 用）。
+    #[must_use]
+    pub fn gateway(&self) -> Option<Arc<dyn MarketGateway>> {
+        self.gateway.clone()
+    }
 }
 
 impl std::fmt::Debug for MarketToolsDeps {

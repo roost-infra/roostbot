@@ -21,6 +21,7 @@ roostbot-finance-tools = { workspace = true }
 roostbot-coding = { workspace = true }
 roostbot-protocol = { workspace = true }
 roostbot-agent = { workspace = true }
+schemars = { workspace = true }
 # 上下文压缩：引擎只认 trait，具体策略（摘要/预算）在这个 crate。
 roostbot-compaction = { workspace = true }
 roostbot-frame = { workspace = true }

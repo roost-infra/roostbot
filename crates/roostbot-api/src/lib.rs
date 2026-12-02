@@ -30,6 +30,7 @@ pub mod artifacts;
 pub mod auth;
 pub mod automations;
 pub mod billing;
+pub mod bot_admin_tools;
 pub mod bot_market;
 pub mod bot_resolver;
 pub mod bot_tool_names;
@@ -80,6 +81,7 @@ pub mod knowledge_frontmatter;
 pub mod knowledge_index;
 pub mod market;
 pub mod market_tools;
+pub mod market_watch_middleware;
 pub mod mcp_args;
 pub mod mcp_direct;
 pub mod mcp_oauth;
@@ -158,5 +160,7 @@ pub use sec_fetch::{FetchedDocument, HttpSecFetcher, SecFetchError, SecFetcher};
 pub use secrets::{SecretBox, SecretError, V1SecretBox, V2SecretBox, VAULT_KEY_ENV};
 pub use skills_fs::SkillFs;
 pub use skills_prompt::{content_hash, render_skills_prompt, skills_append};
-pub use skills_sync::{SkillSyncReport, is_agent_installed, sync_workspace_skills};
+pub use skills_sync::{
+    SkillSyncReport, is_agent_installed, sync_workspace_skills, sync_workspace_skills_force,
+};
 pub use state::{AppState, AppStateBuilder, Stores};

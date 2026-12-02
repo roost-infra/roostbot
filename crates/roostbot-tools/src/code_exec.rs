@@ -196,6 +196,27 @@ impl Capability {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapabilitySet {
     inner: BTreeSet<Capability>,
+    /// 逃生门：不按集合裁剪，任何合法能力都放行（仅本地开发）。
+    unlimited: bool,
+}
+
+/// 与 `roostbot-sandbox` 的逃生门同名字段；tools 不能反向依赖 sandbox，
+/// 所以这里只读环境，语义保持同一套（dev/local/test + explicit flag）。
+fn unsafe_full_access_from_env() -> bool {
+    let enabled = matches!(
+        std::env::var("ROOSTBOT_UNSAFE_FULL_ACCESS")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase()),
+        Some(ref value) if matches!(value.as_str(), "1" | "true" | "yes")
+    );
+    enabled
+        && matches!(
+            std::env::var("ROOSTBOT_ENV")
+                .ok()
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("dev" | "local" | "test")
+        )
 }
 
 impl CapabilitySet {
@@ -205,6 +226,15 @@ impl CapabilitySet {
         let mut set = Self::default();
         set.insert(Capability::FsRead);
         set
+    }
+
+    /// 不裁剪的集合（`ROOSTBOT_UNSAFE_FULL_ACCESS=1` 时给部署上限用）。
+    #[must_use]
+    pub fn unlimited() -> Self {
+        Self {
+            inner: BTreeSet::new(),
+            unlimited: true,
+        }
     }
 
     /// 解析显式声明。空列表 = 只读（`fs:read` 隐式存在）。
@@ -225,6 +255,9 @@ impl CapabilitySet {
     /// 联网能力由部署配置显式放行。
     #[must_use]
     pub fn deployment_ceiling() -> Self {
+        if unsafe_full_access_from_env() {
+            return Self::unlimited();
+        }
         let mut set = Self::default();
         set.insert(Capability::FsRead);
         set.insert(Capability::FsWriteWorkspace);
@@ -245,21 +278,23 @@ impl CapabilitySet {
     /// 是否包含某条能力。
     #[must_use]
     pub fn contains(&self, capability: &Capability) -> bool {
-        self.inner.contains(capability)
+        self.unlimited || self.inner.contains(capability)
     }
 
     /// 是否允许写工作区。
     #[must_use]
     pub fn allows_write(&self) -> bool {
-        self.inner.contains(&Capability::FsWriteWorkspace)
+        self.unlimited || self.inner.contains(&Capability::FsWriteWorkspace)
     }
 
     /// 是否声明了任何联网能力。
     #[must_use]
     pub fn allows_network(&self) -> bool {
-        self.inner
-            .iter()
-            .any(|capability| matches!(capability, Capability::Net(_)))
+        self.unlimited
+            || self
+                .inner
+                .iter()
+                .any(|capability| matches!(capability, Capability::Net(_)))
     }
 
     /// 规范顺序的字符串列表（账本 / env 用）。
@@ -3513,6 +3548,11 @@ write_file("out.txt", "x")
         assert_eq!(Capability::parse("net:"), None);
         assert_eq!(Capability::parse("gpu:1"), None);
         assert!(CapabilitySet::parse(&[]).unwrap().to_csv() == "fs:read");
+
+        let unlimited = CapabilitySet::unlimited();
+        assert!(unlimited.contains(&Capability::Net("anything".to_owned())));
+        assert!(unlimited.allows_write());
+        assert!(unlimited.allows_network());
     }
 
     #[test]

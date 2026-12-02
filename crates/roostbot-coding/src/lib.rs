@@ -1,21 +1,23 @@
-//! Coding 领域（issue #181）的最小闭环：GitHub 连接器 + agent 工具。
+//! Coding 领域：GitHub 连接器 + agent 工具 + 写闭环。
 //!
-//! 范围刻意收窄（见 `docs/adr/0041-github-coding-connector.md`）：
-//!
-//! - **只读 + 评论**：列出 PR、读 PR 的 diff / review 评论 / CI 状态、
-//!   把行内评论写回 GitHub。**不**在本 crate 里 clone、commit、push 或开 PR；
-//!   代码改动仍发生在工作区（本地 worktree / 沙箱），由现有文件工具完成。
-//! - **GitHub 是评论的 source of truth**：平台不另存一份评论；每次读取都打
-//!   GitHub。这样"平台里看到的"和 PR 上的一定一致。
+//! - **读 + 评论**（issue #181，`docs/adr/0045-github-coding-connector.md`）：
+//!   列出 PR、读 diff / review 评论 / CI 状态，把行内评论写回 GitHub。
+//! - **写闭环**（issue #340，`docs/adr/0053-coding-write-loop.md`）：clone、
+//!   任务级 worktree / branch、commit、push、开 PR。git 命令在 [`git`] 模块，
+//!   凭据只经 [`GitHubTokenProvider`] 取到后传入，不落盘、不进 argv。
+//! - **GitHub 是 PR / 评论的 source of truth**：平台不另存评论副本。
 //! - **凭据不落在这里**：本 crate 只接受调用方给的 token，存储/加解密在 API 层
 //!   （`integration_accounts` + `SecretBox`）。
 //!
 //! 公开形状：
 //! - [`GitHubApi`]：可注入的传输层，契约测试用它离网跑成功路径；
 //! - [`HttpGitHubApi`]：真实 REST 实现；
+//! - [`GitHubTokenProvider`]：PAT / GitHub App 安装 token 的统一取用抽象；
+//! - [`git::GitWorkspace`]：本地 clone / worktree / commit / push；
 //! - [`GitHubPullRequestTool`] / [`GitHubCommentTool`]：注册进 agent 的两个工具。
 
 pub mod app;
+pub mod git;
 pub mod github;
 pub mod tool;
 
@@ -126,6 +128,10 @@ pub enum CodingError {
     Forbidden(String),
     #[error("GitHub 资源不存在")]
     NotFound,
+    #[error("目标已存在: {0}")]
+    Conflict(String),
+    #[error("这个工作区还没有连接 GitHub")]
+    NotConnected,
     #[error("GitHub 上游限流，{retry_after_secs} 秒后重试")]
     RateLimited { retry_after_secs: u64 },
     #[error("GitHub 上游不可用: {0}")]
@@ -134,6 +140,12 @@ pub enum CodingError {
     InvalidResponse(String),
     #[error("GitHub App 配置无效: {0}")]
     AppConfig(String),
+    /// 本地凭据存储读失败（不是上游故障，不能伪装成 502）。
+    #[error("本地凭据存储不可用: {0}")]
+    LocalUnavailable(String),
+    /// 本地凭据解封 / 处理失败（不是上游故障）。
+    #[error("本地凭据处理失败: {0}")]
+    LocalInternal(String),
 }
 
 /// `GET /user` 的最小形状。
@@ -271,6 +283,15 @@ pub struct NewComment<'a> {
     pub commit_id: Option<&'a str>,
 }
 
+/// 新建 PR 的输入（写闭环终点）。
+#[derive(Debug, Clone, Copy)]
+pub struct NewPullRequest<'a> {
+    pub title: &'a str,
+    pub body: Option<&'a str>,
+    pub base: &'a str,
+    pub head: &'a str,
+}
+
 /// 写回 GitHub 后的评论形状。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostedComment {
@@ -336,6 +357,25 @@ pub trait GitHubApi: Send + Sync + fmt::Debug {
         number: u64,
         input: NewComment<'_>,
     ) -> Result<PostedComment, CodingError>;
+
+    /// 新建 PR。默认实现显式失败：只读传输（如契约测试的假实现）不该假装支持。
+    async fn create_pull_request(
+        &self,
+        _token: &str,
+        _repo: &RepoSlug,
+        _input: NewPullRequest<'_>,
+    ) -> Result<PullRequest, CodingError> {
+        Err(CodingError::Unavailable(
+            "当前 GitHub 客户端不支持创建 PR".to_owned(),
+        ))
+    }
+}
+
+/// 取 token 的抽象：PAT 连接（当前）与 GitHub App 安装 token（后续）共用同一套
+/// clone / push 代码。实现方负责短期凭据的获取与刷新，**不得**把 token 打进日志。
+#[async_trait::async_trait]
+pub trait GitHubTokenProvider: Send + Sync + fmt::Debug {
+    async fn token(&self, repo: &RepoSlug) -> Result<String, CodingError>;
 }
 
 /// PR 列表允许的 `state` 取值。未知值按 400 拒绝，不静默发上游。

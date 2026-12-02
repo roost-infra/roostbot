@@ -28,4 +28,5 @@ chrono = { workspace = true }
 
 [dev-dependencies]
 roostbot-core = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }

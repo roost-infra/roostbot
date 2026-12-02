@@ -247,6 +247,23 @@ impl ThreadMetaRepo {
 
     // ------------------------------------------------------ 市场观察
 
+    pub async fn market_watch_set(
+        pool: &PgPool,
+        thread_id: Uuid,
+        user_id: &str,
+        symbols: &[String],
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into thread_market_watch (thread_id, user_id, symbols, updated_at)              values ($1, $2, $3, now())              on conflict (thread_id, user_id) do update              set symbols = excluded.symbols, updated_at = now()",
+        )
+        .bind(thread_id)
+        .bind(user_id)
+        .bind(symbols)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn market_watch_get(
         pool: &PgPool,
         thread_id: Uuid,
