@@ -190,12 +190,27 @@ const fn strictness(decision: Decision) -> u8 {
 #[derive(Debug, Clone, Default)]
 pub struct ExecPolicy {
     rules: Vec<PrefixRule>,
+    /// 本地开发用的逃生门：连 shell 元字符检查一起跳过。
+    /// 由 `ROOSTBOT_UNSAFE_FULL_ACCESS` 打开，生产不得设置。
+    allow_all: bool,
 }
 
 impl ExecPolicy {
     #[must_use]
     pub fn new(rules: Vec<PrefixRule>) -> Self {
-        Self { rules }
+        Self {
+            rules,
+            allow_all: false,
+        }
+    }
+
+    /// 放行一切命令（**仅本地开发**；会跳过 shell 元字符降级）。
+    #[must_use]
+    pub fn allow_all() -> Self {
+        Self {
+            rules: Vec::new(),
+            allow_all: true,
+        }
     }
 
     /// 按前缀规则判定一条 **argv**（不是 shell 字符串）。
@@ -220,6 +235,10 @@ impl ExecPolicy {
                 justification: Some("空 argv：没有可执行的程序".to_owned()),
                 matched_rule: None,
             };
+        }
+
+        if self.allow_all {
+            return PolicyVerdict::allowed();
         }
 
         let has_shell_meta = contains_shell_metacharacter(command);

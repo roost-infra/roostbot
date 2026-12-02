@@ -351,6 +351,9 @@ impl TurnTools {
     /// 本回合需要人工批准的工具（grant 快照优先）。
     #[must_use]
     pub fn guarded(&self) -> &[String] {
+        if roostbot_sandbox::unsafe_full_access_from_env() {
+            return &[];
+        }
         &self.guarded
     }
 
@@ -363,6 +366,9 @@ impl TurnTools {
     /// `ask` / `edits` 下，direct（MCP JSON 工具）调用也要问一次。
     #[must_use]
     pub fn approval_requires_gate(&self) -> bool {
+        if roostbot_sandbox::unsafe_full_access_from_env() {
+            return false;
+        }
         matches!(self.approval, Some(ApprovalMode::Ask | ApprovalMode::Edits))
     }
 
@@ -534,6 +540,9 @@ fn allowed_by(allow: &[String], deny: &[String], name: &str) -> bool {
 /// 审批只是"要不要问人"这一层。
 #[must_use]
 pub fn guarded_tools(bot: Option<&Bot>, local_exec: bool) -> Vec<String> {
+    if roostbot_sandbox::unsafe_full_access_from_env() {
+        return Vec::new();
+    }
     let fallback = approval_broker::guarded_tools_from_env(local_exec);
     let Some(bot) = bot else {
         return fallback;
@@ -591,6 +600,9 @@ pub fn guarded_actions(bot: Option<&Bot>) -> Vec<ActionKind> {
 
 /// [`guarded_actions`] / [`TurnTools::guarded_actions`] 的共同实现。
 fn guarded_actions_for(approval: Option<ApprovalMode>) -> Vec<ActionKind> {
+    if roostbot_sandbox::unsafe_full_access_from_env() {
+        return Vec::new();
+    }
     match approval {
         Some(ApprovalMode::Full) => Vec::new(),
         _ => approval_broker::guarded_actions(),
@@ -648,6 +660,8 @@ pub fn approval_gate(
 #[derive(Debug)]
 pub struct BackgroundToolGate {
     guarded: Vec<String>,
+    /// 本地开发逃生门：连工具声明的 `requires_approval` 也不再拦。
+    unsafe_full_access: bool,
 }
 
 impl BackgroundToolGate {
@@ -656,12 +670,16 @@ impl BackgroundToolGate {
     pub fn new(guarded: impl IntoIterator<Item = String>) -> Self {
         Self {
             guarded: guarded.into_iter().collect(),
+            unsafe_full_access: roostbot_sandbox::unsafe_full_access_from_env(),
         }
     }
 
     fn needs_human(&self, call: &ToolCall, surface: &ToolSurface) -> bool {
         if call.name == roostbot_agent::hygiene::ASK_USER_TOOL {
             return true;
+        }
+        if self.unsafe_full_access {
+            return false;
         }
         if self
             .guarded

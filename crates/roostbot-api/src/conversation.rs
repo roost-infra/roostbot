@@ -1376,11 +1376,12 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                 code_cwd.clone(),
             ));
 
-            let mut tool = RunCommand::new(
-            exec.server,
-            roostbot_policy::ExecPolicy::default(),
-            command_wait,
-        )
+            let exec_policy = if roostbot_sandbox::unsafe_full_access_from_env() {
+                roostbot_policy::ExecPolicy::allow_all()
+            } else {
+                roostbot_policy::ExecPolicy::default()
+            };
+            let mut tool = RunCommand::new(exec.server, exec_policy, command_wait)
         .with_default_cwd(exec.cwd)
         // `command_jobs_running` 的生命周期在工具层（交棒后后台 waiter 收口），
         // 所以指标句柄从这里交给 `RunCommand`；disabled 时全部 no-op。
