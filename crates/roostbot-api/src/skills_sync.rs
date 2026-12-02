@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use roostbot_core::WorkspaceId;
 use roostbot_store::{
@@ -37,6 +38,7 @@ use roostbot_store::{
     tree_hash,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// 技能目录（相对工作区根）。
@@ -64,6 +66,8 @@ pub const SOURCE_TYPE_PLATFORM: &str = "platform";
 pub const PLATFORM_MANIFEST_FILE: &str = roostbot_tools::PLATFORM_SKILLS_MANIFEST;
 /// 平台清单的 schema 版本。不认识就不 GC（宁可留着旧目录，也不按读不懂的清单删东西）。
 pub const PLATFORM_MANIFEST_VERSION: u32 = 1;
+/// 同步快速路径的状态文件（相对工作区根）。它只记录指纹，不是技能真相。
+pub const SKILLS_SYNC_STATE_FILE: &str = ".roostbot/skills-sync.json";
 /// agent 在沙箱里自己装的技能：没有服务端来源，**同步永不替换、永不删除**。
 pub const SOURCE_TYPE_AGENT: &str = "agent";
 
@@ -895,10 +899,53 @@ pub async fn sync_workspace_skills(
     workspace_id: WorkspaceId,
     root: &Path,
 ) -> Result<SkillSyncReport, SkillSyncError> {
+    sync_workspace_skills_inner(store, user_id, workspace_id, root, false).await
+}
+
+/// 显式同步：跳过快速路径，重新核对/物化。API 的 `POST /skills/sync` 用这条。
+pub async fn sync_workspace_skills_force(
+    store: &dyn SkillStore,
+    user_id: &str,
+    workspace_id: WorkspaceId,
+    root: &Path,
+) -> Result<SkillSyncReport, SkillSyncError> {
+    sync_workspace_skills_inner(store, user_id, workspace_id, root, true).await
+}
+
+async fn sync_workspace_skills_inner(
+    store: &dyn SkillStore,
+    user_id: &str,
+    workspace_id: WorkspaceId,
+    root: &Path,
+    force: bool,
+) -> Result<SkillSyncReport, SkillSyncError> {
     let dir = skills_dir(root);
     let mut report = SkillSyncReport::default();
     let mut lock = read_lock(&dir);
     let records = merged_records(store, user_id, workspace_id).await?;
+    let db_hash = records_fingerprint(&records);
+    let platform_hash = platform_fingerprint();
+    let disk_hash = disk_stat_fingerprint(&dir);
+    if !force
+        && let Some(state) = read_sync_state(root)
+        && state.db == db_hash
+        && state.platform == platform_hash
+        && state.disk == disk_hash
+    {
+        report.unchanged = records.values().map(|record| record.name.clone()).collect();
+        report.unchanged.sort();
+        report.unchanged.dedup();
+        report.visible = records
+            .values()
+            .filter(|record| record.enabled)
+            .map(|record| record.name.clone())
+            .collect();
+        report.platform_unchanged = crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .map(|skill| skill.name.to_owned())
+            .collect();
+        return Ok(report);
+    }
     let disk = list_skill_dirs(&dir);
     // 平台清单先读：发现阶段要用它把"我们写过的目录"和 agent 自装分开。
     // 空工作区也要物化全部平台技能，所以这里不再因为"什么都没有"提前返回。
@@ -1085,7 +1132,130 @@ pub async fn sync_workspace_skills(
 
     write_manifest(&dir, &visible)?;
     write_lock(&dir, &lock)?;
+    // 状态只在完整同步成功后推进；任意一步失败，下一回合会保守地重跑。
+    let _ = write_sync_state(
+        root,
+        &SyncState {
+            db: records_fingerprint(&records),
+            platform: platform_fingerprint().to_owned(),
+            disk: disk_stat_fingerprint(&dir),
+        },
+    );
     Ok(report)
+}
+
+// ---------------------------------------------------------------- 同步快速路径
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SyncState {
+    db: String,
+    platform: String,
+    disk: String,
+}
+
+fn state_path(root: &Path) -> PathBuf {
+    root.join(SKILLS_SYNC_STATE_FILE)
+}
+
+fn read_sync_state(root: &Path) -> Option<SyncState> {
+    let bytes = fs::read(state_path(root)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_sync_state(root: &Path, state: &SyncState) -> std::io::Result<()> {
+    let path = state_path(root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(tmp, path)
+}
+
+/// DB 指纹：只看会让磁盘投影变化的字段，不读技能正文。
+fn records_fingerprint(records: &BTreeMap<String, SkillRecord>) -> String {
+    let mut hasher = Sha256::new();
+    for (key, record) in records {
+        hasher.update(key.as_bytes());
+        hasher.update([0]);
+        hasher.update(record.name.as_bytes());
+        hasher.update([0]);
+        if record.content_hash.is_empty() {
+            let files = record.effective_files();
+            hasher.update(tree_hash(&files).as_bytes());
+        } else {
+            hasher.update(record.content_hash.as_bytes());
+        }
+        hasher.update([0]);
+        hasher.update(record.updated_at.as_bytes());
+        hasher.update([0]);
+        hasher.update([u8::from(record.enabled)]);
+        hasher.update([0]);
+        if let Some(workspace) = record.workspace_id {
+            hasher.update(workspace.to_string().as_bytes());
+        }
+        hasher.update(b"\n");
+    }
+    format!("sha256:{}", roostbot_core::hash::to_hex(&hasher.finalize()))
+}
+
+/// 平台资产指纹只算一次；资产编进二进制，进程内不会变化。
+fn platform_fingerprint() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        for skill in crate::platform_skills::PLATFORM_SKILLS {
+            hasher.update(skill.name.as_bytes());
+            for (path, body) in skill.files {
+                hasher.update(path.as_bytes());
+                hasher.update([0]);
+                hasher.update(body.as_bytes());
+                hasher.update([0]);
+            }
+        }
+        format!("sha256:{}", roostbot_core::hash::to_hex(&hasher.finalize()))
+    })
+}
+
+/// 磁盘指纹：递归 stat（path + mtime + size），不读正文；跳过两份索引文件。
+fn disk_stat_fingerprint(dir: &Path) -> String {
+    fn walk(dir: &Path, root: &Path, hasher: &mut Sha256) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == SKILLS_MANIFEST_FILE || name == SKILLS_LOCK_FILE {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            hasher.update(rel.to_string_lossy().replace('\\', "/").as_bytes());
+            hasher.update([0]);
+            if meta.is_dir() {
+                hasher.update(b"d");
+                walk(&path, root, hasher);
+            } else {
+                hasher.update(b"f");
+                hasher.update(meta.len().to_le_bytes());
+                if let Ok(modified) = meta.modified()
+                    && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+                {
+                    hasher.update(duration.as_nanos().to_le_bytes());
+                }
+            }
+            hasher.update([0]);
+        }
+    }
+    let mut hasher = Sha256::new();
+    walk(dir, dir, &mut hasher);
+    format!("sha256:{}", roostbot_core::hash::to_hex(&hasher.finalize()))
 }
 
 // ---------------------------------------------------------------- agent 自装（读侧）
@@ -1420,6 +1590,39 @@ mod tests {
             read(&root(&temp), "mine/SKILL.md").is_some(),
             "agent 自装永不删除"
         );
+    }
+
+    #[tokio::test]
+    async fn unchanged_sync_takes_the_fingerprint_fast_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_with(skill_files(), "demo").await;
+        let workspace = WorkspaceId::now();
+        let root = root(&temp);
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert!(
+            root.join(SKILLS_SYNC_STATE_FILE).is_file(),
+            "完整同步后应写状态文件"
+        );
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert!(report.written.is_empty(), "没变化不该重写: {report:?}");
+        assert_eq!(report.unchanged, vec!["demo".to_owned()]);
+
+        // 沙箱里 agent 自装/改一个文件：stat 指纹变化，不能命中 fast path。
+        write(
+            &root,
+            "mine/SKILL.md",
+            "---\nname: mine\ndescription: agent 自己装的\n---\n# mine\n",
+        );
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root)
+            .await
+            .unwrap();
+        assert_eq!(report.discovered, vec!["mine".to_owned()]);
     }
 
     #[tokio::test]

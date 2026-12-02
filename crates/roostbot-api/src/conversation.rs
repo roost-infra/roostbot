@@ -1228,14 +1228,36 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // issue #93：同一份集合也是工具门控的"可用技能"依据（停用 / 白名单过滤
         // 已在清单里应用过）。`filter` 会消费 Option，先留一份给装配期。
         let available_skills = known_skills.clone();
+        // 同回合工具闸门：装配期不再摘掉可用技能的 gated_tools，等读完 SKILL.md
+        // 的下一步由这个 gate 放行。`available_skills=None/空` 不装闸门。
+        let initial_loaded_skills = store
+            .load_thread(thread_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|thread| thread.settings.skills_loaded)
+            .unwrap_or_default();
+        let skill_gate: Option<Arc<dyn roostbot_agent::SkillToolGate>> = available_skills
+            .as_ref()
+            .filter(|names| !names.is_empty())
+            .map(|names| {
+                Arc::new(crate::platform_skills::SkillToolGate::new(
+                    initial_loaded_skills,
+                    names,
+                )) as Arc<dyn roostbot_agent::SkillToolGate>
+            });
         if let Some(known) = known_skills.filter(|names| !names.is_empty()) {
-            middlewares.push(Arc::new(roostbot_agent::SkillsReadMiddleware::new(
+            let mut skills_read = roostbot_agent::SkillsReadMiddleware::new(
                 known,
                 Arc::new(crate::skills_read::ApiSkillRecorder::new(
                     store.clone(),
                     thread_id,
                 )),
-            )));
+            );
+            if let Some(gate) = &skill_gate {
+                skills_read = skills_read.with_tool_gate(Arc::clone(gate));
+            }
+            middlewares.push(Arc::new(skills_read));
         }
         // issue #214：编辑后自动跑受影响 crate 的 `cargo check`，把证据作为
         // tool result 的附加段回给模型。只在**宿主就是工作区**时装配：远端
@@ -1479,9 +1501,13 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             .map(|thread| thread.settings.skills_loaded)
             .unwrap_or_default();
         loaded_skills.extend(skills.iter().map(|skill| skill.name.clone()));
-        let toolset = crate::platform_skills::apply_tool_gating(
+        if let Some(gate) = &skill_gate {
+            for name in &loaded_skills {
+                gate.mark_loaded(name);
+            }
+        }
+        let toolset = crate::platform_skills::apply_available_tool_gating(
             toolset,
-            &loaded_skills,
             available_skills.as_deref(),
         );
         // T4：直接工具面。顺序是刻意的——**身份窄化之后**才并入 direct 工具，

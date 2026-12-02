@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use crate::middleware::{Flow, Middleware, TurnCtx};
-use crate::tool::ToolOutput;
+use crate::model::ModelRequest;
+use crate::tool::{ToolOutput, ToolSurface};
 
 /// 读触发只认这个工具名（文件工具的唯一读取入口）。
 pub const READ_FILE_TOOL: &str = "read_file";
@@ -85,6 +86,17 @@ pub fn skill_name_from_read_path(path: &str) -> Option<String> {
     Some(name.to_lowercase())
 }
 
+/// 同回合工具闸门：由装配方实现（知道平台技能的 gated_tools），
+/// `roostbot-agent` 不依赖 `roostbot-api`。
+pub trait SkillToolGate: Send + Sync + std::fmt::Debug {
+    /// 这一模型步是否允许出现该工具。
+    fn visible(&self, tool: &str) -> bool;
+    /// 隐藏原因；`None` = 可见。
+    fn hidden_reason(&self, tool: &str) -> Option<String>;
+    /// 读到 SKILL.md 后标记加载。
+    fn mark_loaded(&self, name: &str);
+}
+
 /// 把"读了某个技能"识别出来并回调 [`SkillLoadedRecorder`]。
 ///
 /// 只记录**本回合清单里出现过的**技能（`known`），同一回合内同名的重复读只回调
@@ -94,6 +106,8 @@ pub struct SkillsReadMiddleware {
     known: HashSet<String>,
     seen: Mutex<HashSet<String>>,
     recorder: Arc<dyn SkillLoadedRecorder>,
+    /// 同回合工具闸门；`None` = 不门控（没有可信清单 / 旧调用方）。
+    gate: Option<Arc<dyn SkillToolGate>>,
 }
 
 impl SkillsReadMiddleware {
@@ -107,7 +121,15 @@ impl SkillsReadMiddleware {
             known: known.into_iter().map(|name| name.to_lowercase()).collect(),
             seen: Mutex::new(HashSet::new()),
             recorder,
+            gate: None,
         }
+    }
+
+    /// 接上同回合工具闸门。装配方传入的 gate 与工具面使用同一份可用技能集合。
+    #[must_use]
+    pub fn with_tool_gate(mut self, gate: Arc<dyn SkillToolGate>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 }
 
@@ -115,6 +137,27 @@ impl SkillsReadMiddleware {
 impl Middleware for SkillsReadMiddleware {
     fn name(&self) -> &'static str {
         "skills_read"
+    }
+
+    async fn before_model(&self, _ctx: &mut TurnCtx<'_>, request: &mut ModelRequest) -> Flow {
+        if let Some(gate) = &self.gate {
+            request.tools.retain(|tool| gate.visible(&tool.name));
+        }
+        Flow::Continue
+    }
+
+    async fn before_tool(
+        &self,
+        _ctx: &mut TurnCtx<'_>,
+        call: &crate::message::ToolCall,
+        _surface: &ToolSurface,
+    ) -> Flow {
+        if let Some(gate) = &self.gate
+            && let Some(reason) = gate.hidden_reason(&call.name)
+        {
+            return Flow::Refuse { reason };
+        }
+        Flow::Continue
     }
 
     async fn after_tool(
@@ -145,6 +188,9 @@ impl Middleware for SkillsReadMiddleware {
                 // 同一回合内重复读同一个技能：不重复回调（跨回合去重在存储层）。
                 return Flow::Continue;
             }
+        }
+        if let Some(gate) = &self.gate {
+            gate.mark_loaded(&name);
         }
         self.recorder.record_loaded(&name).await;
         Flow::Continue
@@ -250,6 +296,91 @@ mod tests {
             skill_name_from_read_path(&format!(".agents/skills/{too_long}/SKILL.md")),
             None
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeGate {
+        loaded: Mutex<bool>,
+    }
+
+    impl SkillToolGate for FakeGate {
+        fn visible(&self, tool: &str) -> bool {
+            tool != "draw_chart_annotation" || *self.loaded.lock().expect("gate 锁未毒化")
+        }
+
+        fn hidden_reason(&self, tool: &str) -> Option<String> {
+            (!self.visible(tool)).then(|| format!("{tool} 未加载"))
+        }
+
+        fn mark_loaded(&self, _name: &str) {
+            *self.loaded.lock().expect("gate 锁未毒化") = true;
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_gate_filters_and_unlocks_after_skill_read() {
+        let recorder = Arc::new(RecordingRecorder::default());
+        let gate = Arc::new(FakeGate::default());
+        let middleware = SkillsReadMiddleware::new(["demo".to_owned()], recorder.clone())
+            .with_tool_gate(gate.clone());
+        let scope = AgentScope::root(ThreadId::now(), RunId::now());
+        let sink = NullSink;
+        let mut ctx = TurnCtx::new(scope, Vec::new(), &sink);
+        let mut request = crate::model::ModelRequest {
+            system: None,
+            messages: Vec::new(),
+            tools: vec![crate::tool::ToolSpec {
+                name: "draw_chart_annotation".to_owned(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            }],
+            temperature: None,
+            max_output_tokens: None,
+        };
+
+        let _ = middleware.before_model(&mut ctx, &mut request).await;
+        assert!(request.tools.is_empty(), "未加载的工具不应出现在广告面");
+
+        let surface = crate::tool::ToolRegistry::new().surface();
+        let before = middleware
+            .before_tool(
+                &mut ctx,
+                &call("c1", "draw_chart_annotation", serde_json::json!({})),
+                &surface,
+            )
+            .await;
+        assert!(
+            matches!(before, Flow::Refuse { .. }),
+            "硬调用未加载工具应被拒绝"
+        );
+
+        run_after_tool(
+            &middleware,
+            vec![call(
+                "c2",
+                READ_FILE_TOOL,
+                serde_json::json!({ "path": ".agents/skills/demo/SKILL.md" }),
+            )],
+            ToolOutput::text("正文"),
+        )
+        .await;
+        assert_eq!(recorder.names(), vec!["demo"]);
+
+        request.tools = vec![crate::tool::ToolSpec {
+            name: "draw_chart_annotation".to_owned(),
+            description: String::new(),
+            parameters: serde_json::json!({}),
+        }];
+        let _ = middleware.before_model(&mut ctx, &mut request).await;
+        assert_eq!(request.tools.len(), 1, "读完 SKILL.md 后下一步应看到工具");
+        let after = middleware
+            .before_tool(
+                &mut ctx,
+                &call("c3", "draw_chart_annotation", serde_json::json!({})),
+                &surface,
+            )
+            .await;
+        assert!(after.is_continue());
     }
 
     #[tokio::test]

@@ -39,7 +39,7 @@ use crate::routes::workspaces::{ensure_dir, workspace_for};
 use crate::routes::{Module, Route, route};
 use crate::skills_sync::{
     AgentSkillMeta, SKILLS_LOCK_FILE, SKILLS_MANIFEST_FILE, list_agent_skills,
-    normalize_skill_path, parse_frontmatter, sync_workspace_skills,
+    normalize_skill_path, parse_frontmatter,
 };
 use crate::state::AppState;
 
@@ -1243,7 +1243,7 @@ pub async fn sync_workspace(
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
     let root = state.workspace_root(&workspace);
     ensure_dir(&root)?;
-    let report = sync_workspace_skills(
+    let report = crate::sync_workspace_skills_force(
         state.stores.skills.as_ref(),
         &principal.user_id,
         workspace.id,
