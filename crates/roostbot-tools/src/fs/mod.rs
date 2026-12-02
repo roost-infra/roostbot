@@ -1428,10 +1428,11 @@ impl Tool for Glob {
             .collect();
         let mut text = lines.join("\n");
         if total > rows.len() {
-            text.push_str(&format!(
-                "\n…（共 {total} 个匹配，只显示前 {} 个）",
-                rows.len()
-            ));
+            text.push_str("\n…（共 ");
+            text.push_str(&total.to_string());
+            text.push_str(" 个匹配，只显示前 ");
+            text.push_str(&rows.len().to_string());
+            text.push_str(" 个）");
         }
         Ok(ToolOutput {
             content: serde_json::json!({

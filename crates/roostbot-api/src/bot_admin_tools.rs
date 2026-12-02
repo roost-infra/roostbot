@@ -740,7 +740,7 @@ impl Tool for TodoWrite {
         });
         Ok(ToolOutput {
             content: json!({"updated": true, "todos": total}).to_string(),
-            preview: format!("todo {}/{} 完成", completed, total),
+            preview: format!("todo {completed}/{total} 完成"),
             events: vec![roostbot_agent::event::AgentEvent::Artifact {
                 artifact_type: "todo_update".to_owned(),
                 artifact_id: ctx.call_id.clone(),
