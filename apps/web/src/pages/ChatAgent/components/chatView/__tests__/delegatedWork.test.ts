@@ -160,7 +160,7 @@ describe('taskRoster', () => {
     const messages = [taskReport(300, 'a'), assistant(301), taskReport(400, 'a', true), assistant(401)];
     const args = {
       // Its close never reached this view, so the card still reads live.
-      cards: { 'subagent-task:a': { subagentData: { status: 'active', description: 'Pull filings', messages: [] } } },
+      cards: { 'subagent-task:a': { subagentData: { status: 'active', isActive: true, description: 'Pull filings', messages: [] } } },
       history: {},
       messages,
       turnStarts: countedTurnStarts(messages),
@@ -194,7 +194,7 @@ describe('taskRoster', () => {
 
   it('calls a task running only while work can run, and lists running ones first', () => {
     const args = {
-      cards: { 'subagent-task:live': { subagentData: { status: 'active', description: 'Live', messages: [] } } },
+      cards: { 'subagent-task:live': { subagentData: { status: 'active', isActive: true, description: 'Live', messages: [] } } },
       history: { 'task:done': entry('Done', 90) },
       messages: [],
       turnStarts: [],

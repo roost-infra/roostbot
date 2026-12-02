@@ -19,6 +19,7 @@ vi.mock('../../../utils/api', async (importOriginal) => ({
 
 import { fetchWakeups, type OwedReportKind } from '../../../utils/api';
 import { trayWorking, useTrayContents } from '../useTrayContents';
+import { taskRoster } from '../delegatedWork';
 
 const THREAD = '7d1c2a4e-0b3f-4c55-9a61-2f8e5d9b0c17';
 
@@ -42,6 +43,36 @@ function readTray(hasActiveSubagents: boolean) {
   }), { wrapper });
   return result.current;
 }
+
+describe('taskRoster: liveness belongs to the task, not the main turn', () => {
+  const history = {
+    'task:old': { description: 'old task', status: 'active', messages: [], lastActivityMs: 1_700_000_000_000 },
+  };
+
+  it('does not spin a historical active task while the main turn runs', () => {
+    const rows = taskRoster({
+      cards: {},
+      history,
+      messages: [],
+      turnStarts: [1_700_000_100_000],
+      workRunning: true,
+    });
+    expect(rows.find((row) => row.id === 'task:old')?.running).toBe(false);
+  });
+
+  it('spins the same task when its live card marks it active', () => {
+    const rows = taskRoster({
+      cards: {
+        'subagent-task:old': { subagentData: { status: 'active', isActive: true, description: 'old task', messages: [] } },
+      },
+      history,
+      messages: [],
+      turnStarts: [1_700_000_100_000],
+      workRunning: true,
+    });
+    expect(rows.find((row) => row.id === 'task:old')?.running).toBe(true);
+  });
+});
 
 describe('useTrayContents: a running task no row names', () => {
   it('keeps the settled rows and still reads as working', () => {

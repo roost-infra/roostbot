@@ -81,6 +81,8 @@ interface TaskCardLike {
     messages?: unknown[];
     ownerTaskId?: string;
     lastActivityMs?: number;
+    /** A live card, not a history projection. Historical active status alone is not liveness. */
+    isActive?: boolean;
   };
 }
 
@@ -99,6 +101,7 @@ interface TaskDraft {
   description: string;
   status: SidebarAgentRow['status'];
   lastActivityMs: number | null;
+  live: boolean;
 }
 
 /**
@@ -132,6 +135,7 @@ export function taskRoster({
       status: deriveSubagentStatus({ status: entry.status, messages: entry.messages }),
       // Before the ledger reported activity, the newest run's start.
       lastActivityMs: latest(entry.lastActivityMs ?? entry.projectedRunStartedMs),
+      live: false,
     });
   }
 
@@ -148,6 +152,7 @@ export function taskRoster({
       // The card is live; history is the page load.
       status: deriveSubagentStatus({ status: sd.status ?? 'initializing', messages: sd.messages }),
       lastActivityMs: latest(sd.lastActivityMs, known?.lastActivityMs),
+      live: sd.isActive === true,
     });
   }
 
@@ -172,12 +177,15 @@ export function taskRoster({
         status: stale ? outcome : known.status,
         lastActivityMs: latest(known.lastActivityMs, reportedMs),
       }
-      : { name: displayId, description: description ?? '', status: outcome, lastActivityMs: reportedMs });
+      : { name: displayId, description: description ?? '', status: outcome, lastActivityMs: reportedMs, live: false });
   }
 
   const rows: (RosterTask & { lastActivityMs: number | null })[] = [];
   for (const [id, draft] of drafts) {
-    const running = workRunning && !isTerminalStatus(draft.status);
+    // A task is running only while its card is live. `workRunning` is true for
+    // the whole main turn too; using it here made every historical
+    // non-terminal task spin on every new message.
+    const running = workRunning && draft.live && !isTerminalStatus(draft.status);
     if (!staysOnRoster(running, draft.lastActivityMs, turnStarts)) continue;
     rows.push({
       id,
