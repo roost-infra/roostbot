@@ -1241,11 +1241,18 @@ async fn start_detached(
 /// `sh` 就返回。名字从 pidfile 的 `<key>.<n>.pid` 里切出来，和本次要装的 key
 /// 集合比对——保留的那些一根手指都不碰（重装不该打断正在跑的服务）。
 async fn reap_removed(ctx: &Ctx<'_>, specs: &[(String, ServerSandboxSpec)]) {
-    let keep = specs
-        .iter()
-        .map(|(key, _)| key.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    // 保留集合是 **(key, index) 对**，不是 server key：`news` 从两条 `start`
+    // 改成一条时，`news.1.pid` 对应的进程在新清单里已经不存在了，只按 key 比对会
+    // 把它一直留着——接着占端口、占内存，而没有任何东西指向它。
+    let mut keep = String::new();
+    for (key, spec) in specs {
+        for index in 0..spec.start.len() {
+            keep.push_str(key);
+            keep.push('.');
+            keep.push_str(&index.to_string());
+            keep.push('\n');
+        }
+    }
     let run_dir = format!("{}/run", ctx.paths.data);
     let _ = ctx
         .run(
@@ -1253,8 +1260,8 @@ async fn reap_removed(ctx: &Ctx<'_>, specs: &[(String, ServerSandboxSpec)]) {
                 "sh".to_owned(),
                 "-c".to_owned(),
                 "keep=\"$2\"; for f in \"$1\"/*.pid; do [ -f \"$f\" ] || continue; \
-                 base=$(basename \"$f\" .pid); name=${base%.*}; \
-                 case \"\n$keep\n\" in *\"\n$name\n\"*) continue;; esac; \
+                 base=$(basename \"$f\" .pid); \
+                 case \"\n$keep\" in *\"\n$base\n\"*) continue;; esac; \
                  p=$(cat \"$f\" 2>/dev/null); \
                  [ -n \"$p\" ] && { kill -TERM -- \"-$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null || true; }; \
                  rm -f \"$f\"; done; true"
@@ -2155,6 +2162,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reap_keeps_only_the_start_commands_that_still_exist() {
+        let no_secrets = BTreeMap::new();
+        let sandbox = FakeSandbox::new();
+        let package = files(&[]);
+        // `news` 上一版是两条 `start`，这一版改成一条：`news.1.pid` 对应的进程在
+        // 新清单里已经不存在了，必须被回收，而 `news.0` 一根手指都不碰。
+        sandbox.write("/ws/.roostbot/plugins/demo/data/run/news.0.pid", "11\n");
+        sandbox.write("/ws/.roostbot/plugins/demo/data/run/news.1.pid", "22\n");
+        sandbox.write("/ws/.roostbot/plugins/demo/data/run/old.0.pid", "33\n");
+        provision(
+            &target(&sandbox),
+            ProvisionRequest {
+                plugin: "demo",
+                content_hash: "sha256:abc",
+                files: &package,
+                servers: vec![(
+                    "news".to_owned(),
+                    spec(vec![], vec![vec!["python3", "-m", "news_mcp"]]),
+                )],
+                force: false,
+                secrets: &no_secrets,
+            },
+        )
+        .await
+        .unwrap();
+        let reap = sandbox
+            .commands()
+            .into_iter()
+            .find(|argv| {
+                argv.join(" ").contains("kill -TERM")
+                    && argv.last().is_some_and(|keep| keep.contains("news.0"))
+            })
+            .expect("落地前要有一次回收");
+        let keep = reap.last().unwrap();
+        assert!(keep.contains("news.0"), "还在清单里的要保留: {keep:?}");
+        assert!(
+            !keep.contains("news.1"),
+            "被删掉的第二条 start 要回收: {keep:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn force_restarts_the_managed_process() {
         let no_secrets = BTreeMap::new();
         let sandbox = FakeSandbox::new();
@@ -2185,9 +2234,16 @@ mod tests {
         forced.force = true;
         provision(&target(&sandbox), forced).await.unwrap();
         let commands = sandbox.commands();
-        let stop = commands
-            .iter()
-            .position(|argv| argv.join(" ").contains("kill -TERM"));
+        // **要认准"停的是这台的那个 pidfile"**，不能只看到 `kill -TERM` 就算：
+        // `reap_removed` 每次落地前都会发一条带 `kill -TERM` 的回收脚本（它最后
+        // 一个参数是保留名单，不是 pidfile）。按整条命令模糊匹配的话，把
+        // `stop_pidfile` 整个删掉测试照样绿——那就白测了。
+        let stop = commands.iter().position(|argv| {
+            argv.join(" ").contains("kill -TERM")
+                && argv
+                    .last()
+                    .is_some_and(|last| last.ends_with("run/news.0.pid"))
+        });
         let start = commands.iter().position(|argv| {
             argv.first().map(String::as_str) == Some("sh")
                 && argv
