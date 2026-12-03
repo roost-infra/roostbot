@@ -116,6 +116,17 @@ describe('buildConversationItems', () => {
     if (ordinary?.kind === 'thread') expect(ordinary.thread.title).toBe('amd title');
   });
 
+  it('does not list a room internal thread as a chat', () => {
+    const items = buildConversationItems(
+      [room('room', { thread_id: 'room-thread', updated_at: '2026-11-10T10:00:00Z' })],
+      [],
+      [],
+      [thread('room-thread', '2026-11-10T12:00:00Z')],
+    );
+
+    expect(items.map((item) => item.key)).toEqual(['room:room']);
+  });
+
   it('keeps a pinned thread above newer activity', () => {
     const pinned = { ...thread('pinned', '2026-11-01T00:00:00Z'), is_pinned: true };
     const items = buildConversationItems(

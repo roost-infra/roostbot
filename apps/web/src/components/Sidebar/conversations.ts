@@ -52,6 +52,12 @@ export function buildConversationItems(
   const primaryIds = new Set(
     bots.map((bot) => bot.primary_thread_id).filter((id): id is string => Boolean(id)),
   );
+  // A room has an internal thread that carries its log. It is not a chat:
+  // listing it under "threads" opens an empty conversation instead of the
+  // room. Rooms are drawn from `rooms`, so their thread stays out of here.
+  const roomThreadIds = new Set(
+    rooms.map((room) => room.thread_id).filter((id): id is string => Boolean(id)),
+  );
   const items: ConversationItem[] = [];
 
   for (const room of rooms) {
@@ -88,7 +94,7 @@ export function buildConversationItems(
   }
 
   for (const thread of threads) {
-    if (primaryIds.has(thread.thread_id)) continue;
+    if (primaryIds.has(thread.thread_id) || roomThreadIds.has(thread.thread_id)) continue;
     items.push({
       kind: 'thread',
       key: `thread:${thread.thread_id}`,

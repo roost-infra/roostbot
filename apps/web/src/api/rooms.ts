@@ -41,6 +41,8 @@ export type RoomLogKind = 'message' | 'status' | 'pass' | 'system';
 /** One room as the list returns it; members need the detail read. */
 export interface RoomInfo {
   room_id: string;
+  /** Internal thread holding the room log; never a chat row of its own. */
+  thread_id?: string;
   workspace_id: string;
   name: string;
   host_bot_id: string | null;
