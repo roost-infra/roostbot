@@ -164,6 +164,10 @@ pub struct ValidatedPackage {
     /// 找到清单的方言：`canonical` / `claude` / `codex` / `cursor` / `bare`。
     pub dialect: &'static str,
     /// 整包规范化内容指纹（sha256，`sha256:<hex>`）。更新时写回 `plugins.content_hash`。
+    ///
+    /// 输入是 [`Self::files`] 这棵**完整**归一化包树（含 `servers/` 这类没被
+    /// 插件模型建模的文件），所以它同时是控制面留档（[`stash_package`]）与沙箱
+    /// 重建（`reprovision`）的键：任何一个文件改一个字节都必须换新键。
     pub content_hash: String,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -193,50 +197,29 @@ impl ValidatedPackage {
     }
 }
 
-/// 规范化内容指纹：manifest 原文 + mcp 原文 + README + 技能正文 + subagent 记录。
+/// 整包规范化内容指纹：按路径升序，把**完整归一化包树**的每个相对路径与文件
+/// 字节依次喂进 sha256；路径和内容都带长度前缀，边界是明确的。
 ///
-/// 数组都按稳定顺序（skills/subagents 在采集时已排序），JSON 走 serde_json 的
-/// 确定性键序。目的不是可读性，而是"同内容同 hash、改一个字节就不同"。
-fn content_hash(
-    manifest: &PluginManifest,
-    mcp_document: Option<&Value>,
-    readme: Option<&str>,
-    skills: &[SkillPlan],
-    subagents: &[SubagentPlan],
-) -> String {
+/// 为什么是整棵树而不是"建模过的字段"：这个指纹同时是控制面留档
+/// （[`stash_package`]）与沙箱重建（`reprovision`）的键。只哈希 manifest /
+/// skills / agents 会让 `servers/news/server.py` 这种没被建模的文件改完仍复用
+/// 旧留档目录——更新只改脚本时，沙箱重建会从旧树里恢复旧脚本。因此任何文件改
+/// 一个字节都必须换新键；同一棵归一化树（路径集合与字节全部相同）必须同键，
+/// 留档才能复用。
+///
+/// 输入是 [`PackageFiles`]（`BTreeMap`），迭代顺序即路径升序；外层包装目录已在
+/// 校验时剥掉，所以"包在 `repo-main/` 里"与"包在根"同树同键。
+fn content_hash(files: &PackageFiles) -> String {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
-    hasher.update(b"roostbot-plugin-v1\0");
-    hasher.update(serde_json::to_vec(&manifest.to_value()).unwrap_or_default());
-    hasher.update(b"\0");
-    if let Some(document) = mcp_document {
-        hasher.update(serde_json::to_vec(document).unwrap_or_default());
-    }
-    hasher.update(b"\0");
-    if let Some(readme) = readme {
-        hasher.update(readme.as_bytes());
-    }
-    hasher.update(b"\0");
-    for skill in skills {
-        hasher.update(skill.dir.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(skill.content.as_bytes());
-        hasher.update(b"\0");
-    }
-    for subagent in subagents {
-        // 归一化后的整条记录都进 hash：只改 description / display_name 也算新内容，
-        // 否则更新时会把"展示字段变了"误判成没变。
-        hasher.update(subagent.key.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(subagent.name.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(subagent.display_name.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(subagent.description.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(subagent.instructions.as_bytes());
-        hasher.update(b"\0");
+    hasher.update(b"roostbot-plugin-tree-v1\0");
+    for (path, bytes) in files {
+        // 长度前缀固定"路径 / 内容"的边界：`a` + `bc` 与 `ab` + `c` 不能撞流。
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
     }
     let digest = hasher.finalize();
     format!("sha256:{}", hex(&digest))
@@ -372,14 +355,6 @@ pub fn validate_files(
             .then_with(|| left.code.cmp(&right.code))
     });
 
-    let content_hash = content_hash(
-        &manifest,
-        mcp_document.as_ref(),
-        readme.as_deref(),
-        &skills,
-        &subagents,
-    );
-
     // 沙箱把整棵树摊进 `${PLUGIN_ROOT}`，所以这里把**包根**剥掉：清单里的相对
     // 路径（`-r requirements.txt`、`servers/news/server.py`）都是相对包根的；
     // 留着 `repo-main/` 会让 `${SERVER_ROOT}/requirements.txt` 指向不存在的位置。
@@ -390,6 +365,8 @@ pub fn validate_files(
             package_files.insert(relative.to_owned(), data);
         }
     }
+    // 留档 / 重建用的就是这棵树，指纹必须从**同一份**字节算（见 `content_hash`）。
+    let content_hash = content_hash(&package_files);
 
     Ok(ValidatedPackage {
         manifest,
@@ -2107,6 +2084,52 @@ mod tests {
         );
     }
 
+    /// CodeRabbit major（PR #365）：留档键必须覆盖**整棵**归一化包树，不能只看
+    /// 建模过的字段。只改 `servers/news/server.py` 这种没被建模的脚本也要换指纹，
+    /// 否则沙箱重建后会从旧留档目录里恢复旧脚本。
+    #[test]
+    fn content_hash_covers_unmodeled_package_files() {
+        fn package_with(server: &[u8]) -> Vec<u8> {
+            zip_of(&[
+                ("plugin.json", br#"{"name":"news","version":"1.0.0"}"#),
+                ("servers/news/server.py", server),
+            ])
+        }
+        let one =
+            validate_package(&package_with(b"print('v1')\n"), Some("news.zip"), None).expect("v1");
+        let two =
+            validate_package(&package_with(b"print('v2')\n"), Some("news.zip"), None).expect("v2");
+        assert_ne!(
+            one.content_hash, two.content_hash,
+            "只改非 manifest 的脚本也必须换留档键"
+        );
+
+        let again = validate_package(&package_with(b"print('v1')\n"), Some("news.zip"), None)
+            .expect("同一棵树");
+        assert_eq!(
+            one.content_hash, again.content_hash,
+            "同一棵归一化树必须同指纹（留档才能复用）"
+        );
+    }
+
+    /// 归一化之后相同的包树必须恒等：外层包装目录（forge archive 的
+    /// `<repo>-<ref>/`）剥掉后，同一份内容不能因为来源不同而换留档键。
+    #[test]
+    fn content_hash_is_equal_for_the_same_normalized_tree() {
+        let plain = zip_of(&[
+            ("plugin.json", br#"{"name":"pack","version":"1.0.0"}"#),
+            ("servers/news/server.py", b"print('news')\n"),
+        ]);
+        let plain = validate_package(&plain, Some("pack.zip"), None).expect("plain");
+        let wrapped = validate_package(&zip_with_wrapper("repo-main"), Some("repo-main.zip"), None)
+            .expect("wrapper");
+        assert_eq!(plain.files, wrapped.files, "归一化后的包树必须一样");
+        assert_eq!(
+            plain.content_hash, wrapped.content_hash,
+            "同一棵归一化树必须同留档键"
+        );
+    }
+
     #[test]
     fn archive_directory_entry_path_traversal_is_fatal() {
         for bytes in [
@@ -2373,6 +2396,51 @@ mod tests {
         let again = stash_package(temp.path(), "user-alice", "pack", "sha256:abc123", &files)
             .expect("重复留存");
         assert_eq!(again, dir, "同一份内容只留一次");
+    }
+
+    /// 回归（PR #365 CodeRabbit major）：更新只改 `servers/news/server.py` 时，
+    /// 留档必须落进新目录；沙箱重建后 `reprovision` 用插件的 `content_hash`
+    /// 读回的必须是新脚本，而不是第一次安装留下的旧树。
+    #[test]
+    fn stash_uses_the_whole_tree_fingerprint_for_reprovision() {
+        fn package_with(server: &[u8]) -> ValidatedPackage {
+            let bytes = zip_of(&[
+                ("plugin.json", br#"{"name":"news","version":"1.0.0"}"#),
+                ("servers/news/server.py", server),
+            ]);
+            validate_package(&bytes, Some("news.zip"), None).expect("校验包")
+        }
+        let v1 = package_with(b"print('v1')\n");
+        let v2 = package_with(b"print('v2')\n");
+        assert_ne!(v1.content_hash, v2.content_hash, "脚本变了必须换留档键");
+
+        let temp = tempfile::TempDir::new().expect("临时目录");
+        let dir1 = stash_package(
+            temp.path(),
+            "user-alice",
+            "news",
+            &v1.content_hash,
+            &v1.files,
+        )
+        .expect("留存 v1");
+        let dir2 = stash_package(
+            temp.path(),
+            "user-alice",
+            "news",
+            &v2.content_hash,
+            &v2.files,
+        )
+        .expect("留存 v2");
+        assert_ne!(dir1, dir2, "新指纹不能复用装着旧脚本的留档目录");
+
+        // `reprovision` 读留档时用的就是插件的 `content_hash`。
+        let loaded = load_package(temp.path(), "user-alice", "news", &v2.content_hash)
+            .expect("按新指纹读回");
+        assert_eq!(
+            loaded.get("servers/news/server.py").map(Vec::as_slice),
+            Some(&b"print('v2')\n"[..]),
+            "重建沙箱必须拿到新脚本"
+        );
     }
 
     /// 没留过树（0096 之前装的插件）要能区分出来，不能假装成功。

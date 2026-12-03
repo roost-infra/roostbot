@@ -391,8 +391,8 @@ pub async fn replace(
                         &package.content_hash,
                         &package.files,
                         &sandbox_servers,
-                        // 更新到同一份 content_hash 也要重跑：新版本可能只是清单变了
-                        // （端口、env），而内容指纹没变。
+                        // 更新一律重跑：`content_hash` 现在覆盖整棵树（清单、脚本都
+                        // 算进去），但用户的"更新"动作本身就要求重新落地一次。
                         true,
                     )
                     .await;
