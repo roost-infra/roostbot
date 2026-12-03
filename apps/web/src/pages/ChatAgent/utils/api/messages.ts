@@ -204,9 +204,23 @@ export async function sendChatMessageStream(
     ? threadId
     : await createThread(workspaceId, llmModel, signal);
   const authHeaders = await getAuthHeaders();
+  // Skill contexts are a request-level `skills` list, not image context: the
+  // Rust route ignores `type:"skills"` inside additional_context and resolves
+  // only the top-level field. Without this lift every slash/market skill was
+  // silently dropped (chart-annotation, equity-research, market-watch, …).
+  const skills = Array.isArray(additionalContext)
+    ? [...new Set(additionalContext.flatMap((context) => {
+        if (!context || typeof context !== 'object') return [];
+        const item = context as Record<string, unknown>;
+        if (item.type === 'skills' && typeof item.name === 'string') return [item.name];
+        if (item.type === 'skill' && typeof item.skillName === 'string') return [item.skillName];
+        return [];
+      }))].slice(0, 3)
+    : [];
   const body: Record<string, unknown> = {
     message,
     ...(llmModel ? { model: llmModel } : {}),
+    ...(skills.length > 0 ? { skills } : {}),
     // 图片/图表上下文：MarketView 截图后经路由 state 传到这里，
     // 后端只认 `type:"image"`（其余类型忽略）。不传等于把图丢了。
     ...(Array.isArray(additionalContext) && additionalContext.length > 0
