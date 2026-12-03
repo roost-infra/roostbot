@@ -92,6 +92,8 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     "get_market_overview",
     "get_company_overview",
     "get_earnings",
+    "get_options_chain",
+    "screen_stocks",
     "get_sec_filing",
     // 图表标注
     "draw_chart_annotation",
@@ -133,7 +135,7 @@ pub const LEGACY_TOOL_ALIASES: &[(&str, &str)] = &[
 /// 只会让模型拿到语义错误的签名，所以宁可不给。
 ///
 /// `get_company_overview` 在 issue #310 之后是真实工具（同名），不再列在这里。
-pub const LEGACY_UNMAPPED_TOOLS: &[&str] = &["get_market_movers", "screen_stocks"];
+pub const LEGACY_UNMAPPED_TOOLS: &[&str] = &["get_market_movers"];
 
 /// 一次映射的结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -283,7 +285,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 63, "全量工具面是 57 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 65, "全量工具面是 65 个");
     }
 
     #[test]
@@ -328,10 +330,13 @@ mod tests {
 
     #[test]
     fn an_all_unknown_catalog_list_falls_back_to_everything() {
-        let mapped = map_catalog_tools(&strings(&["screen_stocks", "no_such_tool"]));
+        let mapped = map_catalog_tools(&strings(&["get_market_movers", "no_such_tool"]));
         assert!(mapped.tools.is_empty());
         assert!(mapped.fallback_all);
-        assert_eq!(mapped.dropped, strings(&["screen_stocks", "no_such_tool"]));
+        assert_eq!(
+            mapped.dropped,
+            strings(&["get_market_movers", "no_such_tool"])
+        );
     }
 
     #[test]
@@ -364,7 +369,7 @@ mod tests {
 
     #[test]
     fn repair_of_only_unmappable_names_falls_back_to_everything() {
-        let mapped = repair_tools(&strings(&["get_market_movers", "screen_stocks"]));
+        let mapped = repair_tools(&strings(&["get_market_movers", "get_market_movers"]));
         assert!(mapped.tools.is_empty());
         assert!(mapped.fallback_all);
     }
@@ -476,7 +481,7 @@ mod tests {
         let fallback = state
             .stores
             .bots
-            .create_bot(bot_with_tools("user-b", strings(&["screen_stocks"])))
+            .create_bot(bot_with_tools("user-b", strings(&["get_market_movers"])))
             .await
             .expect("建 bot");
 
