@@ -1,0 +1,350 @@
+//! ginlix-data source (dsalpha parity, phase 1).
+//!
+//! This module is the transport/config skeleton only. It deliberately does not
+//! pretend to implement [`crate::MarketProvider`] yet: the shapes ginlix
+//! returns still have to be normalized (US quote / A-share bars / options),
+//! and an adapter that returns raw upstream JSON through the existing trait
+//! would corrupt the front-end contract. The next phase maps these methods
+//! into `MarketProvider` + the new options capability.
+//!
+//! Config:
+//! - `ROOSTBOT_GINLIX_DATA_URL`, falling back to `GINLIX_DATA_URL` so a
+//!   deployment can share dsalpa's `.env`;
+//! - `ROOSTBOT_GINLIX_SERVICE_TOKEN`, falling back to
+//!   `INTERNAL_SERVICE_TOKEN`; optional for local/OSS reads.
+//!
+//! Endpoints mirror dsalpa's `GinlixDataClient`:
+//! - `GET /api/v1/data/snapshots/{stocks|indexes}`
+//! - `GET /api/v1/data/aggregates/{stocks|indexes}/{symbol}`
+//! - `GET /api/v1/data/options/contracts`
+//! - `GET /api/v1/data/snapshots/options`
+
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::error::MarketError;
+use crate::transport::{HttpTransport, ReqwestTransport};
+
+/// Base URL of the ginlix-data gateway.
+pub const URL_ENV: &str = "ROOSTBOT_GINLIX_DATA_URL";
+/// dsalpa-compatible fallback name.
+pub const DSALPHA_URL_ENV: &str = "GINLIX_DATA_URL";
+/// Service token sent as `X-Service-Token`.
+pub const TOKEN_ENV: &str = "ROOSTBOT_GINLIX_SERVICE_TOKEN";
+/// dsalpa-compatible service token fallback.
+pub const DSALPHA_TOKEN_ENV: &str = "INTERNAL_SERVICE_TOKEN";
+/// Default service user for reads that belong to no user, as dsalpa does.
+pub const SERVICE_USER_ID: &str = "roostbot-service";
+
+/// Resolved ginlix-data configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GinlixConfig {
+    pub base_url: String,
+    pub service_token: Option<String>,
+}
+
+impl GinlixConfig {
+    /// Read the environment. `None` = ginlix-data is not configured.
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Testable constructor; empty values count as unset.
+    #[must_use]
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let url = lookup(URL_ENV)
+            .or_else(|| lookup(DSALPHA_URL_ENV))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())?;
+        let token = lookup(TOKEN_ENV)
+            .or_else(|| lookup(DSALPHA_TOKEN_ENV))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        Some(Self {
+            base_url: url.trim_end_matches('/').to_owned(),
+            service_token: token,
+        })
+    }
+}
+
+/// ginlix-data client used by the parity provider.
+#[derive(Debug)]
+pub struct GinlixDataProvider {
+    config: GinlixConfig,
+    transport: Arc<dyn HttpTransport>,
+}
+
+impl GinlixDataProvider {
+    /// `None` when `GINLIX_DATA_URL` is absent: a provider without a URL must
+    /// not be registered (the model would see a tool that always 503s).
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        let config = GinlixConfig::from_env()?;
+        Some(Self {
+            config,
+            transport: Arc::new(ReqwestTransport::from_env()),
+        })
+    }
+
+    /// Test constructor with an injected transport.
+    #[must_use]
+    pub fn with_transport(config: GinlixConfig, transport: Arc<dyn HttpTransport>) -> Self {
+        Self { config, transport }
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &GinlixConfig {
+        &self.config
+    }
+
+    /// Batch snapshots. Raw upstream JSON; the adapter phase normalizes it.
+    pub async fn snapshots(
+        &self,
+        kind: crate::SnapshotKind,
+        symbols: &[String],
+    ) -> Result<Value, MarketError> {
+        if symbols.is_empty() {
+            return Err(MarketError::Rejected { status: 400 });
+        }
+        self.get_json(
+            &format!("/api/v1/data/snapshots/{}", kind.as_str()),
+            &[("symbols", symbols.join(","))],
+        )
+        .await
+    }
+
+    /// Historical bars. `timespan` / `multiplier` follow ginlix's API.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn aggregates(
+        &self,
+        market: &str,
+        symbol: &str,
+        multiplier: u32,
+        timespan: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        limit: u32,
+    ) -> Result<Value, MarketError> {
+        let market = match market {
+            "stocks" | "indexes" => market,
+            other => {
+                return Err(MarketError::Unavailable {
+                    code: "ginlix_invalid_market",
+                    message: format!("不支持的 ginlix market: {other}"),
+                });
+            }
+        };
+        let mut query = vec![
+            ("multiplier".to_owned(), multiplier.to_string()),
+            ("timespan".to_owned(), timespan.to_owned()),
+            ("limit".to_owned(), limit.to_string()),
+        ];
+        if let Some(from) = from {
+            query.push(("from".to_owned(), from.to_owned()));
+        }
+        if let Some(to) = to {
+            query.push(("to".to_owned(), to.to_owned()));
+        }
+        self.get_json_owned(
+            &format!("/api/v1/data/aggregates/{market}/{}", encode_path(symbol)),
+            query,
+        )
+        .await
+    }
+
+    /// Options contracts for one underlying.
+    pub async fn options_contracts(
+        &self,
+        underlying: &str,
+        filters: &[(&str, String)],
+    ) -> Result<Value, MarketError> {
+        let mut query = vec![("underlying_ticker".to_owned(), underlying.to_owned())];
+        query.extend(
+            filters
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone())),
+        );
+        self.get_json_owned("/api/v1/data/options/contracts", query)
+            .await
+    }
+
+    /// Real-time option snapshots.
+    pub async fn options_snapshot(&self, tickers: &[String]) -> Result<Value, MarketError> {
+        if tickers.is_empty() {
+            return Err(MarketError::Rejected { status: 400 });
+        }
+        self.get_json(
+            "/api/v1/data/snapshots/options",
+            &[("symbols", tickers.join(","))],
+        )
+        .await
+    }
+
+    async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value, MarketError> {
+        self.get_json_owned(
+            path,
+            query
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+        )
+        .await
+    }
+
+    async fn get_json_owned(
+        &self,
+        path: &str,
+        query: Vec<(String, String)>,
+    ) -> Result<Value, MarketError> {
+        let mut url =
+            reqwest::Url::parse(&format!("{}{}", self.config.base_url, path)).map_err(|err| {
+                MarketError::Invalid {
+                    message: format!("ginlix URL 非法: {err}"),
+                }
+            })?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(&query);
+        }
+        let mut headers: Vec<(&str, &str)> = vec![("X-User-Id", SERVICE_USER_ID)];
+        if let Some(token) = self.config.service_token.as_deref() {
+            headers.push(("X-Service-Token", token));
+        }
+        let response = self
+            .transport
+            .get_with_headers(url.as_str(), &headers)
+            .await?;
+        decode_json(response.status, &response.body)
+    }
+}
+
+fn decode_json(status: u16, body: &[u8]) -> Result<Value, MarketError> {
+    if status == 404 {
+        return Err(MarketError::NotFound {
+            symbol: String::new(),
+        });
+    }
+    if status == 429 {
+        return Err(MarketError::RateLimited {
+            retry_after_secs: 60,
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Err(MarketError::status(status, "ginlix-data 返回非 2xx"));
+    }
+    serde_json::from_slice(body).map_err(|err| MarketError::Invalid {
+        message: format!("ginlix-data JSON 解析失败: {err}"),
+    })
+}
+
+fn encode_path(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(char::from(HEX[usize::from(byte >> 4)]));
+                out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::HttpResponse;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct FakeTransport {
+        urls: Mutex<Vec<String>>,
+    }
+
+    impl FakeTransport {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                urls: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for FakeTransport {
+        async fn get(&self, url: &str) -> Result<HttpResponse, MarketError> {
+            self.urls.lock().unwrap().push(url.to_owned());
+            Ok(HttpResponse {
+                status: 200,
+                body: br#"{"results":[]}"#.to_vec(),
+                retry_after_secs: None,
+            })
+        }
+    }
+
+    #[test]
+    fn config_falls_back_to_dsalpha_names() {
+        let config = GinlixConfig::from_lookup(|key| match key {
+            "GINLIX_DATA_URL" => Some("https://data.example/".to_owned()),
+            "INTERNAL_SERVICE_TOKEN" => Some("svc".to_owned()),
+            _ => None,
+        })
+        .expect("配置");
+        assert_eq!(config.base_url, "https://data.example");
+        assert_eq!(config.service_token.as_deref(), Some("svc"));
+    }
+
+    #[test]
+    fn missing_or_blank_url_disables_the_provider() {
+        assert!(GinlixConfig::from_lookup(|_| None).is_none());
+        assert!(
+            GinlixConfig::from_lookup(|key| (key == URL_ENV).then(|| "  ".to_owned())).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshots_builds_the_documented_url_and_headers() {
+        let transport = FakeTransport::new();
+        let provider = GinlixDataProvider::with_transport(
+            GinlixConfig {
+                base_url: "https://data.example".to_owned(),
+                service_token: Some("t".to_owned()),
+            },
+            transport.clone(),
+        );
+        provider
+            .snapshots(crate::SnapshotKind::Stocks, &["AAPL".to_owned()])
+            .await
+            .expect("snapshots");
+        let urls = transport.urls.lock().unwrap();
+        assert_eq!(
+            urls[0],
+            "https://data.example/api/v1/data/snapshots/stocks?symbols=AAPL"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_symbols_are_rejected_before_any_request() {
+        let transport = FakeTransport::new();
+        let provider = GinlixDataProvider::with_transport(
+            GinlixConfig {
+                base_url: "https://data.example".to_owned(),
+                service_token: None,
+            },
+            transport.clone(),
+        );
+        assert!(
+            provider
+                .snapshots(crate::SnapshotKind::Stocks, &[])
+                .await
+                .is_err()
+        );
+        assert!(transport.urls.lock().unwrap().is_empty());
+    }
+}

@@ -46,6 +46,8 @@ pub mod clist;
 pub mod combo_risk;
 pub mod eastmoney;
 pub mod error;
+pub mod fmp;
+pub mod ginlix;
 // 技术指标（纯函数、无 IO）：MA/EMA/MACD/KDJ/RSI/BOLL/ATR/OBV + 量比 / 换手率 /
 // 振幅 + 日线→周 / 月线重采样。口径写在模块文档里（ADR 0019 §6）。
 pub mod indicators;
