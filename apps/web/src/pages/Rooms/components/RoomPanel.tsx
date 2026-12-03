@@ -485,7 +485,7 @@ export default function RoomPanel({ roomId, onClose }: { roomId: string; onClose
             {/* A single-member responder set by an older client keeps its value
                 drawn rather than snapping the select to the wrong option, and
                 its option names the bot it keeps. */}
-            {room.responder !== 'everyone' && room.responder !== 'mentions' && (
+            {room.responder && room.responder !== 'everyone' && room.responder !== 'mentions' && (
               <option value={room.responder}>
                 {(() => {
                   const member = members.get(room.responder.slice('member:'.length));
