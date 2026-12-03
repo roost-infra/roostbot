@@ -1,0 +1,78 @@
+{
+  "name": "quant-mcp",
+  "description": "JingxuanC 量化 MCP 伞包：7 个 HTTP 数据/研究服务 + 4 个本地 stdio 服务。HTTP 服务需先按各自仓库启动；stdio 服务需在沙箱镜像里安装对应二进制。",
+  "enabled": true,
+  "requires": [
+    "HTTP: 启动对应 Python 服务并配置 *_MCP_URL",
+    "stdio: 沙箱内安装 chanlun-mcp / wechat-mcp / causal-memory / anchor",
+    "部分服务需要 license / FRED_API_KEY"
+  ],
+  "tool_exposure_mode": "summary",
+  "startup_timeout_secs": 60,
+  "servers": {
+    "astock": {
+      "transport": "http",
+      "url_env": "ROOSTBOT_ASTOCK_MCP_URL",
+      "expose": []
+    },
+    "global": {
+      "transport": "http",
+      "url_env": "ROOSTBOT_GLOBAL_MCP_URL",
+      "expose": []
+    },
+    "news": {
+      "transport": "http",
+      "url_env": "ROOSTBOT_NEWS_MCP_URL",
+      "expose": []
+    },
+    "causal": {
+      "transport": "http",
+      "url_env": "ROOSTBOT_CAUSAL_MCP_URL",
+      "expose": []
+    },
+    "causal-chain": {
+      "transport": "http",
+      "url_env": "ROOSTBOT_CAUSAL_CHAIN_MCP_URL",
+      "expose": []
+    },
+    "factor-miner": {
+      "transport": "http",
+      "url_env": "ROOSTBOT_FACTOR_MINER_MCP_URL",
+      "expose": []
+    },
+    "kronos": {
+      "transport": "http",
+      "url_env": "ROOSTBOT_KRONOS_MCP_URL",
+      "expose": []
+    },
+    "chanlun": {
+      "transport": "stdio",
+      "command": "chanlun-mcp",
+      "args": [
+        "serve"
+      ],
+      "expose": []
+    },
+    "wechat": {
+      "transport": "stdio",
+      "command": "wechat-mcp",
+      "args": [],
+      "expose": []
+    },
+    "causal-memory": {
+      "transport": "stdio",
+      "command": "causal-memory",
+      "args": [],
+      "expose": []
+    },
+    "anchor": {
+      "transport": "stdio",
+      "command": "anchor",
+      "args": [
+        "mcp",
+        "serve"
+      ],
+      "expose": []
+    }
+  }
+}

@@ -242,7 +242,7 @@ impl McpPreset {
     pub fn is_exposed(&self, tool: &str) -> bool {
         self.expose
             .values()
-            .any(|tools| tools.iter().any(|name| name == tool))
+            .any(|tools| tools.iter().any(|name| name == tool || name == "*"))
     }
 
     /// 这个工具属于哪个域（`expose` 表的逆查；只用于诊断与文档）。
@@ -660,6 +660,7 @@ pub const PACK_MANIFEST_SOURCES: &[(&str, &str)] = &[
     ),
     ("sec-filings", pack_manifest!("sec-filings")),
     ("yfinance", pack_manifest!("yfinance")),
+    ("quant-mcp", pack_manifest!("quant-mcp")),
 ];
 
 static PACKS: OnceLock<Result<Vec<McpPackPreset>, String>> = OnceLock::new();
@@ -1165,7 +1166,73 @@ pub async fn attach_configured(
     let discovery = HttpMcpDiscovery::with_timeout(PRESET_DISCOVERY_TIMEOUT);
     let registry =
         attach_presets(registry, &presets, &discovery, requires_approval, telemetry).await;
+    // Pack manifests may carry HTTP servers too (the quant-mcp umbrella). The
+    // stdio sidecar path below handles only stdio; HTTP servers are ordinary
+    // presets once their URL is configured.
+    let registry = attach_http_packs(registry, &discovery, requires_approval, telemetry).await;
     attach_sidecar_packs(registry, requires_approval, sandbox).await
+}
+
+/// Register the HTTP servers from bundled packs as ordinary presets.
+///
+/// A pack is also the install/display unit for a multi-server plugin. Its HTTP
+/// members need no sidecar, so they join the control plane directly; stdio
+/// members remain the sidecar's job. A server without a configured URL is
+/// skipped (the same "no guessing a port" rule as single presets).
+pub async fn attach_http_packs(
+    registry: ToolRegistry,
+    discovery: &dyn McpToolDiscovery,
+    requires_approval: bool,
+    telemetry: &roostbot_telemetry::Telemetry,
+) -> ToolRegistry {
+    let Ok(packs) = bundled_packs() else {
+        return registry;
+    };
+    let mut presets = Vec::new();
+    for pack in packs {
+        for (server_name, spec) in &pack.servers {
+            if spec.transport != "http" && spec.transport != "sse" {
+                continue;
+            }
+            let url = spec
+                .url_env
+                .as_deref()
+                .and_then(|env| std::env::var(env).ok())
+                .or_else(|| spec.default_url.clone());
+            let Some(url) = url else {
+                continue;
+            };
+            let name = if pack.servers.len() == 1 {
+                pack.name.clone()
+            } else {
+                format!("{}__{}", pack.name, server_name)
+            };
+            let mut expose = BTreeMap::new();
+            if spec.expose.is_empty() {
+                expose.insert("all".to_owned(), vec!["*".to_owned()]);
+            } else {
+                expose.insert("all".to_owned(), spec.expose.clone());
+            }
+            presets.push(McpPreset {
+                name,
+                description: pack.description.clone(),
+                enabled: pack.enabled,
+                requires: pack.requires.clone(),
+                reason: pack.reason.clone(),
+                transport: if spec.transport == "sse" {
+                    McpTransport::Sse
+                } else {
+                    McpTransport::Http
+                },
+                url: Some(url),
+                url_env: spec.url_env.clone(),
+                default_url: spec.default_url.clone(),
+                expose,
+                tool_exposure_mode: pack.exposure_mode(),
+            });
+        }
+    }
+    attach_presets(registry, &presets, discovery, requires_approval, telemetry).await
 }
 
 /// 把选中的包清单 stdio server 通过**沙箱内** daemon 接进工具面。
@@ -2228,6 +2295,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wildcard_expose_means_every_discovered_tool() {
+        let preset = McpPreset {
+            name: "quant-mcp__news".to_owned(),
+            description: None,
+            enabled: true,
+            requires: Vec::new(),
+            reason: None,
+            transport: McpTransport::Http,
+            url: Some("http://127.0.0.1:50059/mcp".to_owned()),
+            url_env: None,
+            default_url: None,
+            expose: BTreeMap::from([("all".to_owned(), vec!["*".to_owned()])]),
+            tool_exposure_mode: ToolExposureMode::Summary,
+        };
+        assert!(preset.is_exposed("anything"));
+        assert_eq!(preset.exposed_count(), 1);
+    }
+
     /// 17) `enabled: false` 必须写 `reason`：禁用了不解释 = 配置错。
     #[test]
     fn disabled_preset_without_reason_is_rejected() {
@@ -2253,7 +2339,7 @@ mod tests {
     #[test]
     fn bundled_pack_manifests_are_disabled_and_complete() {
         let packs = bundled_packs().expect("assets/mcp/<pack>.json 必须合法");
-        assert_eq!(packs.len(), 5, "只有 5 个包带 mcp.json");
+        assert_eq!(packs.len(), 6, "只有 6 个包带 mcp.json");
         assert_eq!(
             packs
                 .iter()
@@ -2265,9 +2351,36 @@ mod tests {
                 "langalpha-market-data",
                 "sec-filings",
                 "yfinance",
+                "quant-mcp",
             ]
         );
         for pack in packs {
+            assert!(!pack.requires.is_empty(), "{} 缺 requires", pack.name);
+            assert!(!pack.servers.is_empty(), "{} 缺 servers", pack.name);
+            if pack.name == "quant-mcp" {
+                // The umbrella pack is enabled: its HTTP members register when
+                // their URL is configured, while stdio members still wait for
+                // the sandbox sidecar. It is intentionally mixed, not disabled.
+                assert!(pack.enabled, "quant-mcp 是 HTTP/stdio 混合伞包");
+                let view = pack_view(pack);
+                assert_eq!(view.transport, "mixed");
+                for (server, spec) in &pack.servers {
+                    match spec.transport.as_str() {
+                        "http" | "sse" => assert!(
+                            spec.url_env.is_some() || spec.default_url.is_some(),
+                            "HTTP server {server} 缺地址来源"
+                        ),
+                        "stdio" => assert!(
+                            spec.command
+                                .as_deref()
+                                .is_some_and(|command| !command.is_empty()),
+                            "stdio server {server} 缺 command"
+                        ),
+                        other => panic!("未知 transport {other}"),
+                    }
+                }
+                continue;
+            }
             assert!(!pack.enabled, "{} 默认必须 disabled", pack.name);
             assert!(
                 pack.reason
@@ -2276,8 +2389,6 @@ mod tests {
                 "{} 缺 reason",
                 pack.name
             );
-            assert!(!pack.requires.is_empty(), "{} 缺 requires", pack.name);
-            assert!(!pack.servers.is_empty(), "{} 缺 servers", pack.name);
             for (server, spec) in &pack.servers {
                 assert_eq!(spec.transport, "stdio", "{} 的 {server}", pack.name);
                 assert!(

@@ -59,7 +59,7 @@ mod tests {
             response["source"], "bundled",
             "source 从 static 改为 bundled"
         );
-        assert_eq!(response["entries"].as_array().map(Vec::len), Some(9));
+        assert_eq!(response["entries"].as_array().map(Vec::len), Some(10));
         assert!(
             response.get("plugins").is_none(),
             "前端读 entries；旧 plugins 键已废弃"
