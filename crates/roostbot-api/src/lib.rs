@@ -80,6 +80,7 @@ pub mod investing_profile;
 pub mod knowledge_frontmatter;
 pub mod knowledge_index;
 pub mod market;
+pub mod market_extra_tools;
 pub mod market_tools;
 pub mod market_watch_middleware;
 pub mod mcp_args;

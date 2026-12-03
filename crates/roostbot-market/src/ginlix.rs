@@ -21,7 +21,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::MarketError;
 use crate::transport::{HttpTransport, ReqwestTransport};
@@ -182,6 +182,95 @@ impl GinlixDataProvider {
         .await
     }
 
+    /// Options chain + snapshots, normalized into the tool envelope dsalpa's
+    /// `get_options_chain` produces. Contracts and snapshots stay separate
+    /// upstream calls; a failed snapshot call does not discard the contracts.
+    #[allow(clippy::too_many_arguments, clippy::similar_names)]
+    pub async fn options_chain(
+        &self,
+        underlying: &str,
+        contract_type: Option<&str>,
+        expiration_gte: Option<&str>,
+        expiration_lte: Option<&str>,
+        strike_min: Option<f64>,
+        strike_max: Option<f64>,
+        limit: u32,
+    ) -> Result<Value, MarketError> {
+        let mut filters: Vec<(&str, String)> = vec![("limit", limit.clamp(1, 1000).to_string())];
+        if let Some(value) = contract_type {
+            filters.push(("contract_type", value.to_owned()));
+        }
+        if let Some(value) = expiration_gte {
+            filters.push(("expiration_date.gte", value.to_owned()));
+        }
+        if let Some(value) = expiration_lte {
+            filters.push(("expiration_date.lte", value.to_owned()));
+        }
+        if let Some(value) = strike_min {
+            filters.push(("strike_price.gte", value.to_string()));
+        }
+        if let Some(value) = strike_max {
+            filters.push(("strike_price.lte", value.to_string()));
+        }
+        let contracts_raw = self.options_contracts(underlying, &filters).await?;
+        let contracts = array_field(&contracts_raw, &["results", "data"]).unwrap_or_default();
+        let tickers: Vec<String> = contracts
+            .iter()
+            .filter_map(|row| row.get("ticker").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        let snapshots = if tickers.is_empty() {
+            Value::Null
+        } else {
+            match self.options_snapshot(&tickers).await {
+                Ok(value) => value,
+                Err(err) => {
+                    tracing::warn!(%underlying, error = %err, "ginlix option snapshots failed; serving contracts without pricing");
+                    Value::Null
+                }
+            }
+        };
+        let snapshot_rows = array_field(&snapshots, &["results", "data"]).unwrap_or_default();
+        let snapshot_map: std::collections::HashMap<&str, &Value> = snapshot_rows
+            .iter()
+            .filter_map(|row| {
+                row.get("ticker")
+                    .and_then(Value::as_str)
+                    .map(|ticker| (ticker, row))
+            })
+            .collect();
+        let normalized: Vec<Value> = contracts
+            .iter()
+            .map(|row| {
+                let ticker = row.get("ticker").and_then(Value::as_str).unwrap_or_default();
+                let snap = snapshot_map.get(ticker).copied();
+                let session = snap.and_then(|value| value.get("session"));
+                json!({
+                    "ticker": ticker,
+                    "underlying": row.get("underlying_ticker").and_then(Value::as_str).unwrap_or(underlying),
+                    "contract_type": row.get("contract_type"),
+                    "strike": row.get("strike_price"),
+                    "expiration": row.get("expiration_date"),
+                    "close": session.and_then(|value| value.get("close")),
+                    "change_percent": session.and_then(|value| value.get("change_percent")),
+                    "volume": session.and_then(|value| value.get("volume")),
+                    "market_status": snap.and_then(|value| value.get("market_status")),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "data": {
+                "underlying": underlying,
+                "contracts": normalized,
+                "count": normalized.len(),
+                "truncated": contracts.len() >= usize::try_from(limit).unwrap_or(usize::MAX),
+            },
+            "as_of": chrono::Utc::now().to_rfc3339(),
+            "stale": false,
+            "source": "ginlix-data",
+        }))
+    }
+
     async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value, MarketError> {
         self.get_json_owned(
             path,
@@ -254,6 +343,20 @@ fn encode_path(segment: &str) -> String {
         }
     }
     out
+}
+
+/// Upstream payloads are either an array or an object with one of the legacy
+/// collection keys; normalize both without letting malformed rows panic.
+fn array_field(value: &Value, keys: &[&str]) -> Option<Vec<Value>> {
+    if let Some(array) = value.as_array() {
+        return Some(array.clone());
+    }
+    for key in keys {
+        if let Some(array) = value.get(*key).and_then(Value::as_array) {
+            return Some(array.clone());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

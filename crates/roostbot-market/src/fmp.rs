@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::MarketError;
 use crate::transport::{HttpTransport, ReqwestTransport};
@@ -126,6 +126,44 @@ impl FmpProvider {
                 .collect(),
         )
         .await
+    }
+
+    /// Company screener normalized into the model-facing envelope. Raw FMP
+    /// rows are camelCase; the tool uses stable snake_case fields so a later
+    /// FMP response-shape change stays contained here.
+    pub async fn screen_stocks(&self, filters: &[(&str, String)]) -> Result<Value, MarketError> {
+        let raw = self.company_screener(filters).await?;
+        let rows = raw.as_array().cloned().unwrap_or_default();
+        let results: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "symbol": row.get("symbol"),
+                    "name": row.get("companyName"),
+                    "price": row.get("price"),
+                    "market_cap": row.get("marketCap"),
+                    "volume": row.get("volume"),
+                    "change_percent": row.get("changePercentage").or_else(|| row.get("change")),
+                    "sector": row.get("sector"),
+                    "industry": row.get("industry"),
+                    "exchange": row.get("exchangeShortName"),
+                    "country": row.get("country"),
+                    "beta": row.get("beta"),
+                    "dividend": row.get("lastAnnualDividend"),
+                    "currency": row.get("currency"),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "data": {
+                "results": results,
+                "count": results.len(),
+                "filters": filters.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect::<std::collections::BTreeMap<_, _>>(),
+            },
+            "as_of": chrono::Utc::now().to_rfc3339(),
+            "stale": false,
+            "source": "fmp",
+        }))
     }
 
     async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value, MarketError> {

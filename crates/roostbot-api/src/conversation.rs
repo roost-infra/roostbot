@@ -1480,6 +1480,8 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 行情工具：`market` 能力（`ROOSTBOT_MARKET_BASE_URL`）不可用时不注册任何一条。
         let registry =
             roostbot_finance_tools::with_market_tools(registry, crate::market_tools::deps(&state));
+        // dsalpa 对齐数据源：只有配了 ginlix / FMP 才注册对应工具。
+        let registry = crate::market_extra_tools::attach(registry);
         // SEC filing：抓取层复用 `state.sec_fetcher`（无需 key），与行情能力分开门禁。
         let registry =
             roostbot_finance_tools::with_sec_tools(registry, crate::sec_tools::deps(&state));

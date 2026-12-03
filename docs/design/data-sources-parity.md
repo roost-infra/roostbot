@@ -1,16 +1,15 @@
 # Data sources parity: dsalpa → roostbot
 
-Phase 1 adds the transport/config layer for the two external sources dsalpa
-uses. It does **not** register tools yet: `MarketProvider` still returns
-EastMoney-shaped payloads, and feeding raw ginlix/FMP JSON through it would
-change the front-end contract.
+Phase 1 adds the transport/config layer and the two data-source tools for the
+external sources dsalpa uses. The raw upstream rows are normalized into the
+`{data, as_of, stale, source}` envelope before the model sees them.
 
 ## Providers
 
 | provider | config | status |
 |---|---|---|
-| ginlix-data | `ROOSTBOT_GINLIX_DATA_URL`, fallback `GINLIX_DATA_URL`; token `ROOSTBOT_GINLIX_SERVICE_TOKEN` / `INTERNAL_SERVICE_TOKEN` | skeleton: snapshots / aggregates / options contracts / options snapshots |
-| FMP | `ROOSTBOT_FMP_API_KEY`, fallback `FMP_API_KEY`; base `ROOSTBOT_FMP_BASE_URL` | skeleton: quote / EOD history / company screener |
+| ginlix-data | `ROOSTBOT_GINLIX_DATA_URL`, fallback `GINLIX_DATA_URL`; token `ROOSTBOT_GINLIX_SERVICE_TOKEN` / `INTERNAL_SERVICE_TOKEN` | snapshots / aggregates / options contracts / options snapshots; `get_options_chain` |
+| FMP | `ROOSTBOT_FMP_API_KEY`, fallback `FMP_API_KEY`; base `ROOSTBOT_FMP_BASE_URL` | quote / EOD history / company screener; `screen_stocks` |
 | EastMoney / Tencent / Sina | `ROOSTBOT_MARKET_SOURCES` | existing native chain |
 
 Blank URL/key means the provider is not constructed; callers must not register
@@ -26,9 +25,15 @@ a tool that can only 503/401.
 - `GET /stable/historical-price-eod/full`
 - `GET /stable/company-screener`
 
+## Tools
+
+`get_options_chain` is registered only when `GINLIX_DATA_URL` is configured;
+`screen_stocks` only when an FMP key is configured. Both return the normalized
+envelope and are absent from the model surface otherwise.
+
 ## Next
 
-1. Normalize ginlix/FMP rows into the existing `MarketProvider` envelope.
-2. Add `OptionsProvider` / `ScreenerProvider` capabilities.
-3. Wire `get_options_chain` and `screen_stocks` only when the corresponding
-   provider is configured.
+1. Extend the native `MarketProvider` chain to route US quotes / daily rows
+   through ginlix-data and FMP, instead of only adding the two standalone tools.
+2. Add news and yfinance parity.
+3. Add focused contract tests against recorded ginlix/FMP fixtures.
