@@ -1,17 +1,19 @@
-//! 迁移自 dsalpha 的 9 个插件包：`assets/plugins/<pack>/plugin.json` 是展示层事实。
+//! 迁移自 dsalpha 的 10 个插件包：`assets/plugins/<pack>/plugin.json` 是展示层事实。
 //!
 //! # 为什么 `include_str!` 而不是运行时读目录
 //!
 //! - 目录**编进二进制**：不依赖进程 cwd、也不要求部署时把 `assets/` 带在身边，
 //!   与内置 Bot 市场（`assets/bot-market/catalog.json`）同一策略；
-//! - 9 个包在编译期确定，漏接会让 `catalog_covers_every_directory` 红；
+//! - 10 个包在编译期确定，漏接会让 `catalog_covers_every_directory` 红；
 //! - 同一个 build 的所有部署拿到同一份目录，不会因为"某个机器少拷了一个目录"
 //!   而让 `GET /api/v1/marketplace` 悄悄少几个包。
 //!
 //! # 边界
 //!
-//! 这里**只做展示**：不安装、不启动、不把 Python server 接进工具面。运行需要
-//! 沙箱 sidecar（见 `assets/plugins/README.md` 与 `assets/mcp/servers/README.md`）。
+//! 本模块**只做展示**：读 `plugin.json` 拼目录项，不安装、不启动、不碰沙箱。
+//! 真正的落地在别处——安装与 fan-out 在 `plugin_fanout`，装完之后"把 MCP 装进
+//! 用户沙箱"在 `plugin_sandbox`（ADR 0054）。包清单里的 `mcp.json` 由
+//! [`mcp_document`] 拼出来，只做字段搬运，不解释 `sandbox` 块。
 //! MCP 预设的机器可读要求（`requires`）在 `assets/mcp/<pack>.json`，本模块只把
 //! 它翻译成人话，不复制第二份。
 //!
@@ -45,7 +47,7 @@ macro_rules! manifest {
     };
 }
 
-/// 9 个迁移包，按 dsalpha 的目录名排序。
+/// 10 个迁移包，按 dsalpha 的目录名排序（`quant-mcp` 是最后一个）。
 pub const PACK_SOURCES: &[(&str, &str)] = &[
     ("a-share", manifest!("a-share")),
     ("alternative_data", manifest!("alternative_data")),
@@ -62,7 +64,7 @@ pub const PACK_SOURCES: &[(&str, &str)] = &[
     ("quant-mcp", manifest!("quant-mcp")),
 ];
 
-/// `assets/plugins/<pack>/README.md`（9 个包都有）。
+/// `assets/plugins/<pack>/README.md`（10 个包都有）。
 macro_rules! readme {
     ($pack:literal) => {
         include_str!(concat!(
@@ -99,7 +101,7 @@ pub struct BundledPlugin {
     pub mcp: Option<&'static str>,
 }
 
-/// 9 个内置包。加包 = 拷贝资产 + 在这里加一行；单元测试会逐项对齐
+/// 10 个内置包。加包 = 拷贝资产 + 在这里加一行；单元测试会逐项对齐
 /// `PACK_SOURCES` 与磁盘目录。
 pub const BUNDLED_PLUGINS: &[BundledPlugin] = &[
     BundledPlugin {
@@ -206,7 +208,12 @@ impl BundledPlugin {
         if let Some(raw) = self.mcp {
             let preset: crate::mcp_presets::McpPackPreset = serde_json::from_str(raw)
                 .map_err(|err| format!("assets/mcp/{}.json 不合法: {err}", self.dir))?;
-            let document = mcp_document(&preset);
+            // 再解析一次 `plugin.json`：`BundledPlugin` 只留原文（`&'static str`），
+            // 而 server 的 description / instruction 就写在那份原文里。解析只发生在
+            // 真去组装包的时候，不在目录查询路径上。
+            let manifest: PluginManifest = serde_json::from_str(self.manifest)
+                .map_err(|err| format!("assets/plugins/{}/plugin.json 不合法: {err}", self.dir))?;
+            let document = mcp_document(&preset, &manifest);
             let bytes = serde_json::to_vec_pretty(&document)
                 .map_err(|err| format!("assets/mcp/{}.json 序列化失败: {err}", self.dir))?;
             files.insert("mcp.json".to_owned(), bytes);
@@ -235,7 +242,7 @@ fn install_manifest(raw: &str, dir: &str) -> Result<Vec<u8>, String> {
 }
 
 /// 预设的 `servers` → 安装器的 `mcp.json`。
-fn mcp_document(preset: &crate::mcp_presets::McpPackPreset) -> Value {
+fn mcp_document(preset: &crate::mcp_presets::McpPackPreset, manifest: &PluginManifest) -> Value {
     let mut servers = serde_json::Map::new();
     for (key, server) in &preset.servers {
         let mut entry = serde_json::Map::new();
@@ -251,6 +258,44 @@ fn mcp_document(preset: &crate::mcp_presets::McpPackPreset) -> Value {
         }
         if let Some(url) = server.url.as_ref().or(server.default_url.as_ref()) {
             entry.insert("url".to_owned(), Value::String(url.clone()));
+        }
+        // 放置与沙箱落地块原样透传：安装器（`plugin_fanout`）才是解释它们的地方，
+        // 目录层不许在这里悄悄丢掉——丢掉的后果正是 ADR 0054 背景里那条
+        // "内置包的 7 个 http 服务反而成了控制面 preset"。
+        if let Some(placement) = &server.placement {
+            entry.insert("placement".to_owned(), Value::String(placement.clone()));
+        }
+        if let Some(sandbox) = &server.sandbox {
+            entry.insert("sandbox".to_owned(), sandbox.clone());
+        }
+        // 展示/路由元数据从 `plugin.json` 搬到 `mcp.json`：`mcp_document` 是
+        // 安装器唯一读得到的清单，元数据不在这里出现就等于不存在（见 `ServerMeta`
+        // 的注释）。空值不写，保持"没声明"与"声明为空"不混。
+        if let Some(meta) = manifest.server_meta(key) {
+            if let Some(description) = meta.description.as_deref()
+                && !description.trim().is_empty()
+            {
+                entry.insert(
+                    "description".to_owned(),
+                    Value::String(description.trim().to_owned()),
+                );
+            }
+            if let Some(instruction) = meta.instruction.as_deref()
+                && !instruction.trim().is_empty()
+            {
+                entry.insert(
+                    "instruction".to_owned(),
+                    Value::String(instruction.trim().to_owned()),
+                );
+            }
+            if let Some(mode) = meta.tool_exposure_mode.as_deref()
+                && !mode.trim().is_empty()
+            {
+                entry.insert(
+                    "tool_exposure_mode".to_owned(),
+                    Value::String(mode.trim().to_owned()),
+                );
+            }
         }
         servers.insert(key.clone(), Value::Object(entry));
     }
@@ -374,20 +419,25 @@ struct Extensions {
     ai_langalpha: Option<AiLangAlpha>,
 }
 
-// 字段是 plugin.json 契约的一部分（`deny_unknown_fields` 要求声明），
-// 展示层不消费；保留解析是为了上游改契约时测试能报出来。
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AiLangAlpha {
+    /// `plugin.json` 契约的一部分（`deny_unknown_fields` 要求声明）；展示层用
+    /// 目录项的 `icon_url`，安装期不消费它。
     #[serde(default)]
+    #[allow(dead_code)]
     icon: Option<String>,
     #[serde(default)]
     servers: BTreeMap<String, ServerMeta>,
 }
 
-// 字段是 plugin.json 契约的一部分（`deny_unknown_fields` 要求声明），
-// 展示层不消费；保留解析是为了上游改契约时测试能报出来。
+/// `plugin.json.extensions["ai.langalpha"].servers.<key>`。
+///
+/// ADR 0054 起这三条不再只是"展示层元数据"：`mcp_document` 把它们写进
+/// `mcp.json` 的对应条目，于是安装完它们会落在 `mcp_servers` 行上，再通过
+/// `mcp_surface::workspace_capability_section` 进 system prompt——**这才是
+/// agent 知道自己有这套工具、以及该在什么时候用它的那条路**。丢掉它们，
+/// 模型只会看到一个光秃秃的 server 名和工具数量。
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -427,6 +477,14 @@ impl PluginManifest {
             .and_then(|extensions| extensions.ai_langalpha.as_ref())
             .map(|extensions| extensions.servers.keys().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// `extensions["ai.langalpha"].servers.<key>`；没有就 `None`。
+    fn server_meta(&self, name: &str) -> Option<&ServerMeta> {
+        self.extensions
+            .as_ref()
+            .and_then(|extensions| extensions.ai_langalpha.as_ref())
+            .and_then(|extensions| extensions.servers.get(name))
     }
 
     fn keys(&self) -> Vec<KeyAsk> {
@@ -533,7 +591,7 @@ fn entry(pack: &'static str, raw: &'static str) -> Result<MarketplaceEntry, Stri
 
 /// `GET /api/v1/marketplace` 的完整响应（前端 `MarketplaceResponse` + `source`）。
 ///
-/// `vocabulary` 是空表：9 个包没有声明资产类别 × 地区的覆盖矩阵，前端会给空
+/// `vocabulary` 是空表：这些包没有声明资产类别 × 地区的覆盖矩阵，前端会给空
 /// chip；`source: "bundled"` 标记"这些条目编进了二进制，不是运维放的
 /// `marketplace.json`"。
 ///
@@ -560,7 +618,7 @@ mod tests {
 
     use super::*;
 
-    /// 1) 9 个包全部出现。
+    /// 1) 10 个包全部出现。
     #[test]
     fn catalog_has_ten_entries() {
         let entries = entries().expect("内置目录必须可解析");
@@ -575,7 +633,7 @@ mod tests {
         assert!(names.contains("yfinance"));
     }
 
-    /// 2) 嵌入的 9 个包与磁盘上的目录逐项一致：新增目录忘接线会红。
+    /// 2) 嵌入的 10 个包与磁盘上的目录逐项一致：新增目录忘接线会红。
     #[test]
     fn catalog_covers_every_directory() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/plugins");

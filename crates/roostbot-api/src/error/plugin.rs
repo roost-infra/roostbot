@@ -15,6 +15,7 @@
 //!   `secrets`）/ `mcp_handshake_failed`（带 `component` / `reason`）
 //! - 502 `fetch_failed`（URL 下载失败：带 `reason`，上游状态码另带 `status`）
 //! - 501 `source_url_unsupported`（仅远程 update）/ `upgrade_stream_unsupported`
+//! - 409 `sandbox_unavailable`（ADR 0054：这个部署现在没有可执行面，装不进沙箱）
 //! - 503 `plugin_store_unavailable`
 //! - 500 `marketplace_invalid`（issue #34 起目录编进二进制，不再有"文件读不了"）
 
@@ -57,6 +58,8 @@ pub enum PluginError {
     NotImplemented(Value),
     /// 500：本实例自己的静态文件坏了（市场清单不是合法 JSON / 读不了）。
     Internal(Value),
+    /// 409：这个部署/工作区现在没有可用的沙箱执行面（`POST …/provision`）。
+    SandboxUnavailable { reason: String },
     /// 503：存储不可用。
     Unavailable(String),
     /// 跨模块错误（鉴权 / 数据库）。
@@ -68,9 +71,10 @@ impl PluginError {
     pub const fn status(&self) -> StatusCode {
         match self {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Exists(_) | Self::TooManyPlugins { .. } | Self::NameMismatch { .. } => {
-                StatusCode::CONFLICT
-            }
+            Self::Exists(_)
+            | Self::TooManyPlugins { .. }
+            | Self::NameMismatch { .. }
+            | Self::SandboxUnavailable { .. } => StatusCode::CONFLICT,
             Self::InvalidManifest { .. }
             | Self::InvalidArchive { .. }
             | Self::MultiplePlugins { .. }
@@ -136,6 +140,10 @@ impl PluginError {
             Self::UploadTooLarge { limit } => json!({
                 "code": "upload_too_large",
                 "limit_bytes": limit,
+            }),
+            Self::SandboxUnavailable { reason } => json!({
+                "code": "sandbox_unavailable",
+                "reason": reason,
             }),
             Self::BadRequest(detail) | Self::NotImplemented(detail) | Self::Internal(detail) => {
                 detail.clone()
@@ -234,6 +242,10 @@ impl From<PluginError> for ApiError {
             PluginError::UploadTooLarge { limit } => Self::payload_too_large_with(json!({
                 "code": "upload_too_large",
                 "limit_bytes": limit,
+            })),
+            PluginError::SandboxUnavailable { reason } => Self::conflict_with(json!({
+                "code": "sandbox_unavailable",
+                "reason": reason,
             })),
             PluginError::BadRequest(detail) => Self::bad_request_with(detail),
             PluginError::NotImplemented(detail) => Self::not_implemented_with(detail),

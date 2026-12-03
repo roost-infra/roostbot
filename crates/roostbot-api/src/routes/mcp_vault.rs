@@ -516,6 +516,7 @@ mod tests {
                 source_ref: None,
                 content_hash: String::new(),
                 enabled: true,
+                ..Default::default()
             })
             .await
             .expect("建插件");

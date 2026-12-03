@@ -1434,9 +1434,9 @@ fn component_kinds_cover_skills_mcp_and_subagents() {
 
 // ------------------------------------------------------------ 6. 市场
 
-/// issue #34：目录改为编进二进制的 9 个 dsalpha 包；前端读 `entries`。
+/// issue #34：目录改为编进二进制的 10 个 dsalpha 包；前端读 `entries`。
 #[tokio::test]
-async fn marketplace_lists_the_nine_bundled_packs() {
+async fn marketplace_lists_the_ten_bundled_packs() {
     let h = Harness::new();
     let response = call(
         &h.app,
@@ -1455,7 +1455,7 @@ async fn marketplace_lists_the_nine_bundled_packs() {
         "前端读 entries；旧 plugins 键已废弃: {body}"
     );
     let entries = body["entries"].as_array().expect("entries 必须是数组");
-    assert_eq!(entries.len(), 9, "9 个包必须全部出现: {body}");
+    assert_eq!(entries.len(), 10, "10 个包必须全部出现: {body}");
     for entry in entries {
         assert!(
             entry["name"].as_str().is_some_and(|name| !name.is_empty()),
@@ -1495,7 +1495,7 @@ async fn legacy_marketplace_file_is_ignored() {
     )
     .await;
     assert_eq!(body["source"], "bundled");
-    assert_eq!(body["entries"].as_array().map(Vec::len), Some(9));
+    assert_eq!(body["entries"].as_array().map(Vec::len), Some(10));
     assert!(
         body["entries"]
             .as_array()
@@ -1508,7 +1508,7 @@ async fn legacy_marketplace_file_is_ignored() {
 
 // ------------------------------------------------------------ 6b. 内置包安装
 
-/// issue #311：9 个内置条目都能离线安装——不碰 GitHub、不需要归档字节。
+/// issue #311：10 个内置条目都能离线安装——不碰 GitHub、不需要归档字节。
 #[tokio::test]
 async fn bundled_install_covers_every_catalog_entry_offline() {
     let h = Harness::new();
@@ -1528,7 +1528,7 @@ async fn bundled_install_covers_every_catalog_entry_offline() {
         let expected_location = format!("/api/v1/plugins/{}", entry.name);
         assert_eq!(location.as_deref(), Some(expected_location.as_str()));
     }
-    assert_eq!(h.stored_plugins().await.len(), 9, "9 个内置包都落库");
+    assert_eq!(h.stored_plugins().await.len(), 10, "10 个内置包都落库");
 }
 
 /// 市场数据包：4 个 MCP server 照常 fan-out；未配 FMP/GINLIX key 时组件报

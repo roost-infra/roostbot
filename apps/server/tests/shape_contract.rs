@@ -1028,6 +1028,7 @@ async fn plugins_response_matches_fixture() {
             source_ref: None,
             content_hash: String::new(),
             enabled: true,
+            ..Default::default()
         })
         .await
         .expect("种一个已安装插件");
@@ -1044,7 +1045,7 @@ async fn plugins_response_matches_fixture() {
     assert_fixture("plugins", &body);
 }
 
-/// `GET /marketplace`：issue #34 改为编进二进制的 9 个插件包。
+/// `GET /marketplace`：issue #34 改为编进二进制的 10 个插件包。
 ///
 /// 前端读 `entries`（旧 `plugins` 键已废弃）；`source` 从 static 改为 bundled。
 #[tokio::test]
@@ -1060,8 +1061,8 @@ async fn marketplace_response_matches_fixture() {
     );
     assert_eq!(
         body["entries"].as_array().map(Vec::len),
-        Some(9),
-        "9 个包必须全部出现: {body}"
+        Some(10),
+        "10 个包必须全部出现: {body}"
     );
     let names: Vec<&str> = body["entries"]
         .as_array()
@@ -1079,6 +1080,7 @@ async fn marketplace_response_matches_fixture() {
         "sec-filings",
         "trading-desk",
         "yfinance",
+        "quant-mcp",
     ] {
         assert!(names.contains(&expected), "缺 {expected}: {names:?}");
     }

@@ -75,6 +75,11 @@ pub const ROUTES: &[Route] = &[
     route(Method::POST, "/api/v1/plugins/{name}/update/upload", || {
         post(update_plugin_upload)
     }),
+    // ADR 0054：显式重跑"把 MCP 装进这个用户的沙箱"。安装时已经自动跑过一次，
+    // 这条路由存在的理由是**失败可重试**：补了 vault 凭据、修了包、或沙箱刚起来。
+    route(Method::POST, "/api/v1/plugins/{name}/provision", || {
+        post(provision_plugin)
+    }),
     route(Method::POST, "/api/v1/plugins/{name}/sse-upgrades", || {
         post(upgrade_stream_unsupported)
     }),
@@ -108,6 +113,9 @@ pub struct PluginView {
     pub components: Vec<ComponentStatus>,
     /// 整包内容指纹（issue #255）。旧行（0062 之前）是空串。
     pub content_hash: String,
+    /// 最近一次"装进用户沙箱"的报告（ADR 0054）；`null` = 从没做过
+    /// （没装过 / 装的时候还没有这套机制 / 这个插件没有沙箱条目）。
+    pub provisioning: Option<Value>,
     pub installed_at: String,
     pub updated_at: String,
 }
@@ -128,6 +136,7 @@ impl PluginView {
                 .map(|readme| readme.chars().take(MAX_README_EXCERPT_CHARS).collect()),
             components,
             content_hash: plugin.content_hash.clone(),
+            provisioning: plugin.provisioning.clone(),
             installed_at: plugin.installed_at.clone(),
             updated_at: plugin.updated_at.clone(),
         }
@@ -408,6 +417,37 @@ pub async fn get_plugin(
 ) -> Result<Json<PluginView>, PluginError> {
     let plugin = owned_plugin(&state, &principal.user_id, &name).await?;
     Ok(Json(view_of(&state, &principal, &plugin).await?))
+}
+
+/// `POST /api/v1/plugins/{name}/provision` 的请求体。
+#[derive(Debug, Default, Deserialize)]
+pub struct ProvisionBody {
+    /// `true` = 忽略 `.provisioned` 指纹重跑（换了包、要重装依赖时用）。
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// `POST /api/v1/plugins/{name}/provision`：把这个插件的 MCP 重装进用户沙箱。
+///
+/// 200 + `{plugin, provisioning}`；404 `plugin_not_found`；
+/// 409 `sandbox_unavailable`（ADR 0054 §4）。
+///
+/// 请求体可省（`{}` 或空）。**同步执行**：它可能跑几分钟的 `install` argv，
+/// 与安装请求同一预算（1800 s）。
+pub async fn provision_plugin(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+    body: Option<Json<ProvisionBody>>,
+) -> Result<Json<Value>, PluginError> {
+    require_name(&name)?;
+    let force = body.map(|Json(body)| body.force).unwrap_or(false);
+    let report = plugin_fanout::reprovision(&state, &principal, &name, force).await?;
+    let plugin = owned_plugin(&state, &principal.user_id, &name).await?;
+    Ok(Json(json!({
+        "plugin": view_of(&state, &principal, &plugin).await?,
+        "provisioning": serde_json::to_value(&report).unwrap_or(Value::Null),
+    })))
 }
 
 // ---------------------------------------------------------------- 安装 / 更新

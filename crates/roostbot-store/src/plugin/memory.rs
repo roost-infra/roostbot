@@ -65,6 +65,8 @@ fn from_new(id: Uuid, new: NewPlugin, timestamp: &str) -> Plugin {
         components: new.components,
         source_ref: new.source_ref,
         content_hash: new.content_hash,
+        package_manifest: new.package_manifest,
+        provisioning: new.provisioning,
         enabled: new.enabled,
         installed_at: timestamp.to_owned(),
         updated_at: timestamp.to_owned(),
@@ -72,6 +74,10 @@ fn from_new(id: Uuid, new: NewPlugin, timestamp: &str) -> Plugin {
 }
 
 /// 换安装事实：名字不可改，`enabled` / `installed_at` / components 保留。
+///
+/// `provisioning` 也保留：报告里自带 `content_hash`，旧报告能自己说明"它属于
+/// 哪一版"；清空它反而会让 `GET` 在重装失败后永远声称"从没落地过"。包树清单
+/// 则跟着新包走——它描述的就是"当前这一版包含哪些文件"。
 fn apply_facts(plugin: &mut Plugin, new: NewPlugin) {
     plugin.version.clone_from(&new.manifest.version);
     plugin.description.clone_from(&new.manifest.description);
@@ -80,6 +86,7 @@ fn apply_facts(plugin: &mut Plugin, new: NewPlugin) {
     plugin.readme = new.readme;
     plugin.source_ref = new.source_ref;
     plugin.content_hash = new.content_hash;
+    plugin.package_manifest = new.package_manifest;
     plugin.updated_at = now();
 }
 
@@ -184,6 +191,23 @@ impl PluginStore for MemoryPluginStore {
             .ok_or_else(|| PluginStoreError::NotFound(name.to_owned()))?;
         stored.enabled = enabled;
         stored.updated_at = now();
+        Ok(stored.clone())
+    }
+
+    async fn set_plugin_provisioning(
+        &self,
+        user_id: &str,
+        name: &str,
+        report: Value,
+    ) -> Result<Plugin, PluginStoreError> {
+        let mut data = self.lock();
+        let stored = data
+            .plugins
+            .get_mut(user_id)
+            .and_then(|plugins| plugins.get_mut(name))
+            .ok_or_else(|| PluginStoreError::NotFound(name.to_owned()))?;
+        // 与 PG 对齐：只换报告，不动安装事实，也不推进 `updated_at`。
+        stored.provisioning = Some(report);
         Ok(stored.clone())
     }
 
@@ -369,7 +393,7 @@ impl PluginStore for MemoryPluginStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin::{ComponentKind, PluginManifest};
+    use crate::plugin::{ComponentKind, PluginManifest, PluginPackageFile};
 
     fn manifest(name: &str, version: &str) -> PluginManifest {
         PluginManifest::parse(&json!({
@@ -390,8 +414,55 @@ mod tests {
             components: Vec::new(),
             source_ref: Some(format!("{name}.zip")),
             content_hash: format!("sha256:test-{version}"),
+            package_manifest: Vec::new(),
+            provisioning: None,
             enabled: true,
         }
+    }
+
+    /// 0096 的两列：装的时候写入；更新时**清单**跟着新包走，**报告**保留。
+    #[tokio::test]
+    async fn package_manifest_and_provisioning_round_trip() {
+        let store = MemoryPluginStore::new();
+        let files = vec![PluginPackageFile {
+            path: "servers/news/server.py".to_owned(),
+            size: 12,
+            sha256: "0".repeat(64),
+        }];
+        let mut first = new_plugin("news", "1.0.0");
+        first.package_manifest = files.clone();
+        let created = store.create_plugin(first).await.expect("安装");
+        assert_eq!(created.package_manifest, files);
+        assert!(created.provisioning.is_none(), "新装时还没有落地报告");
+
+        let report = json!({"status": "ok", "content_hash": "sha256:test-1.0.0"});
+        let with_report = store
+            .set_plugin_provisioning("user-alice", "news", report.clone())
+            .await
+            .expect("写报告");
+        assert_eq!(with_report.provisioning, Some(report.clone()));
+        assert_eq!(
+            with_report.updated_at, created.updated_at,
+            "写报告不是安装事实，不该推 updated_at"
+        );
+
+        let mut second = new_plugin("news", "2.0.0");
+        second.package_manifest = Vec::new();
+        let updated = store
+            .update_plugin("user-alice", "news", second)
+            .await
+            .expect("更新");
+        assert!(updated.package_manifest.is_empty(), "清单跟着新包走");
+        assert_eq!(
+            updated.provisioning,
+            Some(report),
+            "旧报告自带 content_hash，比清空更诚实"
+        );
+
+        let missing = store
+            .set_plugin_provisioning("user-alice", "absent", json!({}))
+            .await;
+        assert!(matches!(missing, Err(PluginStoreError::NotFound(_))));
     }
 
     #[tokio::test]

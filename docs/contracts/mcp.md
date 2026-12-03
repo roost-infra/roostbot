@@ -24,6 +24,53 @@
 **为什么必须是沙箱里**：MCP server 会拿到工作区文件、会执行命令、带着用户的凭据。
 放控制面等于把"每个用户的外部进程"塞进同一个进程空间——隔离、配额、崩溃爆炸半径全失控。
 
+### 1.1 装插件 = 在沙箱里落地（ADR 0054）
+
+上面那张图里"按配置 spawn"的那一步，在插件路径上被前置到了**安装时刻**。装一个带
+MCP 服务的插件时，安装器在把行写进 `mcp_servers` 之后，**在同一次请求里**把带
+`sandbox` 块的 server 逐台落到这个工作区的沙箱里：
+
+```text
+POST /api/v1/plugins/bundled/{pack}/install   （或 /plugins/upload 安装）
+  1. 校验、解包、写插件行与文件                    控制面
+  2. 对每个 server 写 mcp_servers 行               控制面（含 placement / command / url）
+  3. 对带 sandbox 块的 server：                    ← 从这里开始全在沙箱里
+       sync_source  → install[] → start[] → wait_health → discover（tools/list）
+  4. 把发现到的工具快照写回 mcp_tool_snapshots     控制面（只写结果）
+```
+
+要点（与上面"控制面只存配置"的口径一致，不矛盾）：
+
+- 控制面**不 spawn**；step 3 的每条命令都通过 `ExecServer`（ADR 0011）打到沙箱，
+  pidfile / 日志 / 数据目录全在沙箱里（`.roostbot/plugins/<plugin>/{root,data}`）。
+- `placement` 决定这行归谁执行：`host` = 控制面 probe（remote http/sse），
+  `sandbox` = 沙箱里连。**stdio 永远是 `sandbox`**，没有别的可能。
+- `sandbox` 块是**声明**，写在包清单 `assets/mcp/<pack>.json` 里（schema 见
+  `assets/mcp/README.md` §9）。没有 `sandbox` 块的 server 是"声明式"的：安装器
+  只写行、不装不放（`a-share` / `yfinance` 这类靠 sidecar 或 uvx/npx 现取的包）。
+- **控制面不再为这些条目注册宿主预设**。包清单的 server 只有 `url`（沙箱内回环），
+  没有 `url_env` / `default_url`，控制面那条"拨号 host preset"的路根本拿不到地址；
+  stdio 那条 sidecar 路也会跳过带 `sandbox` 块的条目（`attach_sidecar_packs_with`）
+  ——否则同一个 server 会有两份进程抢同一份状态。
+- 安装期**不做 HTTP 探活**：`placement: "sandbox"` 或带 `sandbox` 块的条目在
+  `report.probes` 里一律 `skipped`（沙箱里的回环，控制面探等于去问宿主上同端口
+  的别的服务），`mcp_handshake_failed` 因此不会发生在这些条目上。
+- **幂等**：`.provisioned` 记 `content_hash`；指纹没变且不带 `force` ⇒ 一步不跑，
+  原样回放上次那份报告。
+- **网络与工具链**：沙箱镜像里只有 python3/uv/node/git/jq/curl/build-essential。
+  要 cargo / go 的包必须自己在 `install` 里装（`sh -c` 是唯一办法）。
+- **端口不仲裁**：v1 由包作者写死。多台装在同一个沙箱里共用网络命名空间，作者
+  必须自己保证不撞车。这是 v1 的已知缺口，见 §8。
+
+对外的两个口子：`POST /api/v1/plugins/{name}/provision`（`{force?: bool}`）显式重跑落地，
+`GET /api/v1/plugins` 与 `GET /api/v1/plugins/{name}` 的 `provisioning` 字段读结果
+（列表也带，刷新页面不必再点一次才知道装没装上）。
+
+**两个开关，不是一个**：`ROOSTBOT_PLUGIN_SANDBOX_INSTALL=off` 只管本机制；**执行面
+本身还得可用**，否则永远是 `sandbox_unavailable`——`local` provider 默认**禁用**
+（宿主进程没有隔离），自托管 / 开发机要 `ROOSTBOT_ALLOW_LOCAL_EXEC=1`；docker /
+daytona 走各自 provider（`ROOSTBOT_SANDBOX_PROVIDER`，daytona 还要机器起来）。
+
 ---
 
 ## 2. 数据模型
@@ -428,8 +475,11 @@ MCP 工具是**外部能力**，比平台工具更不可控。规则：
 | **5b（已完成）** | 用户级 CRUD / import / binding / new-workspaces、内置目录、OAuth 6 条（含回调 / token / 刷新） | 无 |
 | **5c（已完成发现/直连侧）** | `discover` 真连（P3：缓存 + 失败分类 + 沙箱 stdio）、MCP 工具注入 ToolSurface、runner 的 `/mcp/call` | ADR 0011 阶段 1 |
 | **P3（#256）** | placement、发现缓存、exposure/readOnly、沙箱内 stdio 发现 | T5 的 egress relay / #286 connector |
+| **ADR 0054（已做）** | 装插件时把带 `sandbox` 块的 server 落到沙箱：`sync_source` / `install` / `start` / `health` / 发现，`.provisioned` 幂等，`POST /plugins/{name}/provision` 重跑 | 沙箱执行面（ADR 0011） |
 
 沙箱未就绪时 `discover` / `probe` / 内置 `tools` 一律 503，**不要伪造工具清单**。
+插件安装同理：取不到执行面时 `provisioning.status = "sandbox_unavailable"`，行照写、
+工具清单留空，不是 5xx，也不是"装好了"。
 
 ---
 
@@ -443,3 +493,17 @@ MCP 工具是**外部能力**，比平台工具更不可控。规则：
 4. MCP 工具调用的体积上限（结果太大要截断，走工具的通用截断策略即可）。
 5. ~~用户级 vault：现在没有~~ → 0030 起是用户级（`user_vault_secrets`），
    `workspace_id` 只为旧契约保留；reveal 与沙箱通用 `vault` 模块仍然永不做。
+6. **端口分配/仲裁（ADR 0054 v1 明确不做）**：`sandbox.start` 里的端口由包作者
+   写死，装进同一个沙箱的包共用网络命名空间，撞车了只能作者自己改。`quant-mcp`
+   就是被这条逼着把 `causal-chain` 从 50058 挪到 50060、`kronos` 从 50059 挪到
+   50061（前者的 50058 被 `global` 占着，后者的 50059 被 `news` 占着）。
+   要真解需要运行期端口池 + 把真实端口回写给 `url` / `health`，那是下一版。
+7. **每 server 的安装预算**：现在只有"单条 600 s + 整包 1800 s"。一个包里塞 11 台
+   （含两次 torch）必然把后面的台挤成 `timeout`。缺的是 per-server 预算，或者
+   `optional` / `ignore_failure` 这类"装不上也不该整包失败"的声明。
+8. **`sandbox.env` 不能引用 `${SERVER_ROOT}` / `${PLUGIN_DATA}`**：只有 `install` /
+   `start` 的 argv 会展开这三个变量，`env` 的值只做 `${vault:NAME}` 替换。想把
+   DB/缓存路径显式钉进数据目录，现在唯一的路是靠上游仓库的"目录取 `__file__` 旁边"
+   默认值（`news` / `causal-chain` / `astock` 都是这么写的），或者写进 `start` 的
+   argv。
+

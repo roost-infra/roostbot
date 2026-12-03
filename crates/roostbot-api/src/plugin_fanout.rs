@@ -25,17 +25,25 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Duration;
 
+use std::sync::Arc;
+
 use roostbot_core::WorkspaceId;
+use roostbot_exec::{ExecServer, SandboxProviderKind};
 use roostbot_store::{
-    ComponentKind, MAX_PLUGINS_PER_USER, MAX_SKILL_BYTES, MAX_SKILL_NAME_CHARS, McpServer,
-    McpServerDraft, McpStoreError, McpTransport, NewPlugin, NewPluginSubagent, NewSkill, Plugin,
-    PluginComponent, SkillRecord, SkillStoreError,
+    ComponentKind, DiscoveryErrorKind, DiscoveryRecord, MAX_PLUGINS_PER_USER, MAX_SKILL_BYTES,
+    MAX_SKILL_NAME_CHARS, McpServer, McpServerDraft, McpServerKey, McpStoreError, McpTransport,
+    NewPlugin, NewPluginSubagent, NewSkill, Plugin, PluginComponent, SkillRecord, SkillStoreError,
+    SnapshotToolDraft,
 };
 use serde_json::{Map, Value, json};
 
 use crate::auth::Principal;
 use crate::error::plugin::PluginError;
-use crate::plugins_package::{Diagnostic, McpEntryPlan, ValidatedPackage};
+use crate::plugin_sandbox::{
+    ProvisionReport, ProvisionRequest, ProvisionStatus, ProvisionTarget, SandboxPaths,
+    ServerSandboxSpec,
+};
+use crate::plugins_package::{Diagnostic, McpEntryPlan, PackageFiles, ValidatedPackage};
 use crate::routes::workspaces::ensure_home_workspace;
 use crate::state::AppState;
 
@@ -75,6 +83,8 @@ pub struct InstallReport {
     pub dropped_files: Vec<String>,
     /// 每个 MCP 条目的安装期探测状态（`passed` / `skipped` 及原因）。
     pub probes: Vec<ProbeReport>,
+    /// 沙箱内落地结果（ADR 0054）；`None` = 这次没有任何条目需要在沙箱里装东西。
+    pub provisioning: Option<ProvisionReport>,
 }
 
 impl InstallReport {
@@ -84,6 +94,7 @@ impl InstallReport {
         probes: Vec<ProbeReport>,
         secrets_created: Vec<String>,
         package: &ValidatedPackage,
+        provisioning: Option<ProvisionReport>,
     ) -> Self {
         // `needs_secrets` 的组件行也是这次安装创建的（只是凭据待补），
         // 计入 created 才不会让内置包报告"一个 server 都没装"。
@@ -106,6 +117,7 @@ impl InstallReport {
             secrets_required: Vec::new(),
             dropped_files: package.dropped_files.clone(),
             probes,
+            provisioning,
         }
     }
 }
@@ -203,6 +215,8 @@ async fn install_with(
             source_ref,
             content_hash: package.content_hash.clone(),
             enabled: true,
+            package_manifest: package.package_manifest(),
+            ..Default::default()
         })
         .await
     {
@@ -213,6 +227,7 @@ async fn install_with(
         }
     };
 
+    let paths = plugin_paths(state, home.id, package.name()).await;
     match fan_out(
         state,
         &user_id,
@@ -220,10 +235,15 @@ async fn install_with(
         package,
         &needs_secrets,
         report_needs_secrets,
+        Some(&paths),
     )
     .await
     {
-        Ok((components, mut diagnostics)) => {
+        Ok(FanOut {
+            components,
+            mut diagnostics,
+            sandbox_servers,
+        }) => {
             diagnostics.append(&mut preflight_diagnostics);
             match state
                 .stores
@@ -231,16 +251,34 @@ async fn install_with(
                 .set_components(&user_id, &plugin.name, components.clone())
                 .await
             {
-                Ok(plugin) => Ok(Installed {
-                    plugin,
-                    report: InstallReport::new(
-                        components,
-                        diagnostics,
-                        probes,
-                        secrets_created,
-                        package,
-                    ),
-                }),
+                Ok(plugin) => {
+                    // 组件行已经落库，现在才装进沙箱：安装器要靠从这些行生成的
+                    // `mcp_client_config.json` 认出 server，先装后写行会做一次空发现。
+                    let provisioning = provision_mcp(
+                        state,
+                        &user_id,
+                        home.id,
+                        &plugin.name,
+                        &package.content_hash,
+                        &package.files,
+                        &sandbox_servers,
+                        false,
+                    )
+                    .await;
+                    push_provision_diagnostics(provisioning.as_ref(), &mut diagnostics);
+                    let plugin = persist_provisioning(state, &user_id, plugin, &provisioning).await;
+                    Ok(Installed {
+                        plugin,
+                        report: InstallReport::new(
+                            components,
+                            diagnostics,
+                            probes,
+                            secrets_created,
+                            package,
+                            provisioning,
+                        ),
+                    })
+                }
                 Err(err) => {
                     rollback(state, &user_id, home.id, &plugin.name).await;
                     restore_provided_secrets(state, principal, &vault_backup).await;
@@ -316,8 +354,23 @@ pub async fn replace(
         return Err(err);
     }
 
-    match fan_out(state, &user_id, home.id, package, &needs_secrets, false).await {
-        Ok((components, mut diagnostics)) => {
+    let paths = plugin_paths(state, home.id, package.name()).await;
+    match fan_out(
+        state,
+        &user_id,
+        home.id,
+        package,
+        &needs_secrets,
+        false,
+        Some(&paths),
+    )
+    .await
+    {
+        Ok(FanOut {
+            components,
+            mut diagnostics,
+            sandbox_servers,
+        }) => {
             diagnostics.append(&mut preflight_diagnostics);
             match apply_update(
                 state,
@@ -329,16 +382,34 @@ pub async fn replace(
             )
             .await
             {
-                Ok(plugin) => Ok(Installed {
-                    plugin,
-                    report: InstallReport::new(
-                        components,
-                        diagnostics,
-                        probes,
-                        secrets_created,
-                        package,
-                    ),
-                }),
+                Ok(plugin) => {
+                    let provisioning = provision_mcp(
+                        state,
+                        &user_id,
+                        home.id,
+                        &plugin.name,
+                        &package.content_hash,
+                        &package.files,
+                        &sandbox_servers,
+                        // 更新到同一份 content_hash 也要重跑：新版本可能只是清单变了
+                        // （端口、env），而内容指纹没变。
+                        true,
+                    )
+                    .await;
+                    push_provision_diagnostics(provisioning.as_ref(), &mut diagnostics);
+                    let plugin = persist_provisioning(state, &user_id, plugin, &provisioning).await;
+                    Ok(Installed {
+                        plugin,
+                        report: InstallReport::new(
+                            components,
+                            diagnostics,
+                            probes,
+                            secrets_created,
+                            package,
+                            provisioning,
+                        ),
+                    })
+                }
                 Err(err) => {
                     restore_fan_out(state, &user_id, home.id, name, &old_fan_out).await;
                     restore_plugin_facts(state, &user_id, &existing).await;
@@ -384,6 +455,8 @@ async fn apply_update(
                 source_ref,
                 content_hash: package.content_hash.clone(),
                 enabled: existing.enabled,
+                package_manifest: package.package_manifest(),
+                ..Default::default()
             },
         )
         .await?;
@@ -417,6 +490,9 @@ pub async fn uninstall(
         return Err(PluginError::NotFound(name.to_owned()));
     }
     let home = ensure_home_workspace(state, principal).await?;
+    // 先拆沙箱再删行：拆的时候要用这些行判"哪几台是我起的"（pidfile 在
+    // `${PLUGIN_DATA}/run` 下，按插件名整个删，不逐台猜）。
+    teardown_sandbox(state, home.id, name).await;
     delete_fan_out(state, &user_id, home.id, name).await?;
     let removed = state.stores.plugins.delete_plugin(&user_id, name).await?;
     if removed {
@@ -714,6 +790,18 @@ async fn probe_entry(
     plan: &McpPlan,
 ) -> Result<ProbeReport, PluginError> {
     let transport = plan.transport.to_string();
+    // 装进用户沙箱的条目：它说的"回环"是**沙箱里的**回环，不是控制面的。安装期
+    // 在控制面探 `127.0.0.1:<port>` 等于去问宿主上同端口的某个陌生服务——既探不出
+    // 真假，还可能把用户的凭据发给别人（ADR 0054 §5）。真正的握手在沙箱里、
+    // `install` / `start` 之后由安装器做（`health` + 发现）。
+    if plan.sandbox.is_some() || plan.placement == Some(roostbot_store::McpPlacement::Sandbox) {
+        return Ok(ProbeReport {
+            component: component.to_owned(),
+            transport,
+            status: "skipped",
+            reason: "条目装进用户沙箱：控制面不探沙箱内的回环地址，握手在沙箱里做".to_owned(),
+        });
+    }
     match plan.transport {
         McpTransport::Stdio => Ok(ProbeReport {
             component: component.to_owned(),
@@ -824,10 +912,13 @@ async fn fan_out(
     package: &ValidatedPackage,
     needs_secrets: &BTreeMap<String, Vec<String>>,
     report_needs_secrets: bool,
-) -> Result<(Vec<PluginComponent>, Vec<Diagnostic>), PluginError> {
+    paths: Option<&crate::plugin_sandbox::SandboxPaths>,
+) -> Result<FanOut, PluginError> {
     let plugin_name = package.name();
     let mut components = Vec::new();
     let mut diagnostics = package.diagnostics.clone();
+    // 需要在沙箱里落地的 server（只有真创建出来的行才收：`exists` 的归别的安装管）。
+    let mut sandbox_servers: Vec<(String, crate::plugin_sandbox::ServerSandboxSpec)> = Vec::new();
 
     for plan in &package.skills {
         let kind = ComponentKind::Skill;
@@ -973,30 +1064,65 @@ async fn fan_out(
             Err(err) => return Err(mcp_error(err)),
         }
 
+        // 放置：清单显式声明优先，其次「有 sandbox 块 = 沙箱」，最后按 transport
+        // 的契约默认（stdio 只能沙箱，http/sse 默认控制面）。
+        let placement = match plan.placement {
+            Some(placement) => placement,
+            None if plan.sandbox.is_some() => roostbot_store::McpPlacement::Sandbox,
+            None => crate::mcp_surface::default_placement(plan.transport, false),
+        };
+        // 沙箱侧的绝对路径：`${PLUGIN_ROOT}` / `${PLUGIN_DATA}` / `${SERVER_ROOT}`
+        // 必须在这里展开成人能看懂的真路径，因为 mcp_client.py 拿到的配置就是
+        // 这份 command / args / url——它不认识这些变量。
+        //
+        // 取不到执行面时保留字面量：那些行本来也起不来，报错里带 `${SERVER_ROOT}`
+        // 反而更容易看出是哪一步没做（诚实降级，不编一个大概对的路径）。
+        let server_root = plan
+            .sandbox
+            .as_ref()
+            .and_then(|spec| paths.map(|paths| paths.server_root(&plan.name, spec)));
+        let expand = |value: &str| -> String {
+            match (paths, server_root.as_deref()) {
+                (Some(paths), Some(root)) => {
+                    let single = [value.to_owned()];
+                    paths.expand(&single, root).remove(0)
+                }
+                (Some(paths), None) => {
+                    let single = [value.to_owned()];
+                    paths.expand(&single, &paths.root).remove(0)
+                }
+                (None, _) => value.to_owned(),
+            }
+        };
+        let command = plan.command.as_deref().map(&expand);
+        let args: Vec<String> = plan.args.iter().map(|arg| expand(arg)).collect();
+        let url = plan.url.as_deref().map(&expand);
+
         let draft = McpServerDraft {
             name: plan.name.clone(),
             transport: plan.transport,
-            command: plan.command,
-            args: plan.args,
+            command,
+            args,
             env_refs: plan.env_refs,
-            url: plan.url,
+            url,
             header_refs: plan.header_refs,
             enabled: true,
-            description: String::new(),
-            instruction: String::new(),
-            tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
-            // 插件 fan-out 的 server 默认按 transport 放置（stdio 只能沙箱）：
-            // app connector 的默认 sandbox 由 #286 显式写 placement。
-            placement: if plan.transport == roostbot_store::McpTransport::Stdio {
-                roostbot_store::McpPlacement::Sandbox
-            } else {
-                roostbot_store::McpPlacement::Host
-            },
+            // 从清单搬过来（见 `McpPlan::description` 的注释）。
+            description: plan.description.clone(),
+            instruction: plan.instruction.clone(),
+            tool_exposure_mode: plan
+                .exposure
+                .unwrap_or(roostbot_store::McpToolExposureMode::Summary),
+            placement,
             discovery_uses_secrets: false,
             source_plugin: Some(plugin_name.to_owned()),
         };
+        let sandbox_spec = plan.sandbox.clone();
         match state.stores.mcp.create_server(workspace_id, draft).await {
             Ok(server) => {
+                if let Some(spec) = sandbox_spec {
+                    sandbox_servers.push((server.name.clone(), spec));
+                }
                 component.name = server.name;
                 // 内置包的凭据是可后补的：行已经落库，但报告要如实说还缺钥匙，
                 // 不能把"装上了"误报成"能用了"。
@@ -1028,7 +1154,503 @@ async fn fan_out(
             .cmp(right.kind.as_str())
             .then_with(|| left.key.cmp(&right.key))
     });
-    Ok((components, diagnostics))
+    Ok(FanOut {
+        components,
+        diagnostics,
+        sandbox_servers,
+    })
+}
+
+/// 一次 fan-out 的产物。
+struct FanOut {
+    components: Vec<PluginComponent>,
+    diagnostics: Vec<Diagnostic>,
+    /// 需要在沙箱里落地的 server（`key` → 规格）。
+    sandbox_servers: Vec<(String, crate::plugin_sandbox::ServerSandboxSpec)>,
+}
+
+// ------------------------------------------------- 沙箱内落地（ADR 0054）
+
+/// 沙箱内插件安装的总开关。
+///
+/// 默认**开**：契约（`docs/contracts/mcp.md` §1）本来就要求 server 跑在用户
+/// 沙箱里，"装上但没人装"才是缺陷。给一个显式关闸是因为它会在用户机器上执行
+/// 插件作者写的命令——运维需要一条不需要改代码就能停下来的路。
+fn sandbox_install_enabled() -> bool {
+    match std::env::var("ROOSTBOT_PLUGIN_SANDBOX_INSTALL") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no" | "disable" | "disabled"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// 该工作区在沙箱里的插件路径。
+///
+/// 纯函数（只看 provider 的 kind）：**不要求机器已经起来**，因为
+/// `mcp_servers.command/args/url` 落库时就要写上真路径，那是安装期的事。
+async fn plugin_paths(state: &AppState, workspace_id: WorkspaceId, plugin: &str) -> SandboxPaths {
+    let host_root = state.workspace_root_for_id(workspace_id).await;
+    // `state.exec`（测试注入 / 单机）与 local provider 都是宿主路径，
+    // 与 `mcp_overlay::target_for` 的判定同口径。
+    let kind = match (&state.exec, &state.sandbox) {
+        (Some(_), _) => SandboxProviderKind::Local,
+        (None, Some(provider)) => provider.kind(),
+        (None, None) => SandboxProviderKind::Local,
+    };
+    SandboxPaths::new(&crate::sandbox::default_cwd(kind, &host_root), plugin)
+}
+
+/// 一次落地用的执行面。
+struct Surface {
+    exec: Arc<dyn ExecServer>,
+    cwd: String,
+}
+
+/// 取执行面；`None` = 这个部署/工作区现在没有可执行的地方。
+///
+/// 与 `routes::mcp::discovery_sandbox` 同口径：只拿执行器、不在这里 `create`
+/// 机器（那是工作区 start 的事）。e2b/ssh 未实现，不假装装好了。
+async fn provision_surface(state: &AppState, workspace_id: WorkspaceId) -> Option<Surface> {
+    let host_root = state.workspace_root_for_id(workspace_id).await;
+    if let Some(exec) = state.exec.clone() {
+        crate::routes::workspaces::ensure_dir(&host_root).ok()?;
+        return Some(Surface {
+            exec,
+            cwd: host_root.to_string_lossy().into_owned(),
+        });
+    }
+    let provider = state.sandbox.clone()?;
+    let kind = provider.kind();
+    if matches!(kind, SandboxProviderKind::E2b | SandboxProviderKind::Ssh) {
+        return None;
+    }
+    if kind == SandboxProviderKind::Local {
+        crate::routes::workspaces::ensure_dir(&host_root).ok()?;
+    }
+    let handle = provider.handle_for(&workspace_id.to_string());
+    // 供应商 CLI 可能无限阻塞（docker 守护进程卡死），给一个上限。
+    let exec = tokio::time::timeout(Duration::from_secs(30), provider.exec_server(&handle))
+        .await
+        .ok()?
+        .ok()?;
+    Some(Surface {
+        exec,
+        cwd: crate::sandbox::default_cwd(kind, &host_root),
+    })
+}
+
+/// 装完之后把 MCP server 真的落进用户沙箱，并在沙箱里跑一次 `tools/list`。
+///
+/// **永不失败**：这是"让工具真的能调"的准备动作，不是安装事务的一部分。任何
+/// 问题都变成报告里的行 + 诊断，用户能在 UI 上看到"装上了但没跑起来"，并且
+/// 能点重跑（`POST /api/v1/plugins/{name}/provision`）。
+async fn provision_mcp(
+    state: &AppState,
+    user_id: &str,
+    workspace_id: WorkspaceId,
+    plugin: &str,
+    content_hash: &str,
+    files: &PackageFiles,
+    servers: &[(String, ServerSandboxSpec)],
+    force: bool,
+) -> Option<ProvisionReport> {
+    if servers.is_empty() {
+        return None;
+    }
+    let paths = plugin_paths(state, workspace_id, plugin).await;
+    if !sandbox_install_enabled() {
+        return Some(ProvisionReport::unavailable(
+            content_hash,
+            &paths.root,
+            "本部署关闭了沙箱内插件安装（ROOSTBOT_PLUGIN_SANDBOX_INSTALL=off）",
+        ));
+    }
+    // 控制面留一份包树：沙箱被重建（docker recreate / 镜像换代）、或这次压根没有
+    // 执行面（工作区还没启动）时，靠它重新 stage，不必让用户重装。所以留档在
+    // **执行面检查之前**——否则"装的时候没有沙箱"就变成"以后也补不上了"。
+    // 失败只记日志：落不了盘不该拦住这次安装。
+    match crate::plugins_package::stash_package(
+        &state.settings.data_dir,
+        user_id,
+        plugin,
+        content_hash,
+        files,
+    ) {
+        Ok(dir) => tracing::debug!(plugin = %plugin, dir = %dir.display(), "插件包树已留档"),
+        Err(err) => tracing::warn!(plugin = %plugin, error = %err, "插件包树留档失败"),
+    }
+    let Some(surface) = provision_surface(state, workspace_id).await else {
+        return Some(ProvisionReport::unavailable(
+            content_hash,
+            &paths.root,
+            "这个部署现在没有可用的沙箱执行面；启动工作区后点重跑",
+        ));
+    };
+    // 缺钥匙不在这里拦：交给 `plugin_sandbox` 逐台报 `blocked_secrets`，
+    // 这样有 3 台缺凭据、1 台齐全时，齐全的那台照样装上。
+    let secret_names = crate::plugin_sandbox::vault_refs(servers);
+    let secrets = match crate::vault::resolve_secret_values(state, user_id, &secret_names).await {
+        Ok(secrets) => secrets,
+        Err(err) => {
+            tracing::warn!(plugin = %plugin, error = %err, "沙箱插件安装：解封凭据失败");
+            BTreeMap::new()
+        }
+    };
+    // overlay 先刷一次：`mcp_client_config.json` 里得先有这些行，沙箱里的
+    // `mcp_client` 才认得出要发现的 server。
+    crate::mcp_overlay::refresh_best_effort(state, workspace_id).await;
+    let target = ProvisionTarget {
+        exec: surface.exec.as_ref(),
+        cwd: surface.cwd.clone(),
+    };
+    let report = match crate::plugin_sandbox::provision(
+        &target,
+        ProvisionRequest {
+            plugin,
+            content_hash,
+            files,
+            servers: servers.to_vec(),
+            force,
+            secrets: &secrets,
+        },
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(err) => {
+            tracing::warn!(plugin = %plugin, error = %err, "沙箱插件安装失败");
+            ProvisionReport::unavailable(content_hash, &paths.root, &err)
+        }
+    };
+    // 装上的逐个发现。失败也落一条 error 快照（与 `routes/mcp` 同一语义：
+    // 宁可不暴露工具，也不暴露上一轮的半套缓存）。
+    for (name, entry) in &report.servers {
+        if entry.status != crate::plugin_sandbox::ServerStatus::Installed {
+            continue;
+        }
+        discover_into_snapshot(state, workspace_id, name, &target).await;
+    }
+    // 快照变了 → wrapper 里才会有函数可 import。
+    crate::mcp_overlay::refresh_best_effort(state, workspace_id).await;
+    Some(report)
+}
+
+/// 沙箱内 `tools/list` → 工具快照。
+async fn discover_into_snapshot(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    name: &str,
+    target: &ProvisionTarget<'_>,
+) {
+    let server = match state.stores.mcp.get_server(workspace_id, name).await {
+        Ok(server) => server,
+        Err(err) => {
+            tracing::warn!(server = %name, error = %err, "落地后发现前读 server 行失败");
+            return;
+        }
+    };
+    let key = McpServerKey::workspace(workspace_id, name.to_owned());
+    let fingerprint = crate::mcp_surface::workspace_fingerprint(&server);
+    let record = match crate::plugin_sandbox::discover(target, name).await {
+        Ok(discovery) => {
+            let drafts: Vec<SnapshotToolDraft> = discovery
+                .tools
+                .iter()
+                .map(|tool| {
+                    SnapshotToolDraft::new(
+                        tool.name.clone(),
+                        tool.description.clone().unwrap_or_default(),
+                        tool.input_schema.clone(),
+                    )
+                })
+                .collect();
+            let (tools, skipped) = crate::mcp_surface::sanitize_discovered_tools(drafts);
+            if !skipped.is_empty() {
+                tracing::warn!(
+                    server = %name,
+                    skipped = skipped.len(),
+                    "沙箱内发现结果里有形状不合法的工具；已丢弃"
+                );
+            }
+            DiscoveryRecord::Ok {
+                fingerprint,
+                server_name: discovery
+                    .server
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| name.to_owned()),
+                server_version: discovery.server.version.clone().unwrap_or_default(),
+                tools,
+            }
+        }
+        Err(failure) => {
+            tracing::warn!(
+                server = %name,
+                kind = %failure.kind,
+                error = %failure.message,
+                "插件 server 的沙箱内 tools/list 失败"
+            );
+            DiscoveryRecord::Error {
+                fingerprint,
+                kind: DiscoveryErrorKind::parse(&failure.kind).unwrap_or(DiscoveryErrorKind::Other),
+                message: failure.message,
+            }
+        }
+    };
+    if let Err(err) = state
+        .stores
+        .mcp_snapshots
+        .record_discovery(&key, record)
+        .await
+    {
+        tracing::warn!(server = %name, error = %err, "写入 MCP 工具快照失败");
+    }
+}
+
+/// 落地结果 → 诊断（失败要让用户在安装响应里就看见，不必去翻日志）。
+fn push_provision_diagnostics(report: Option<&ProvisionReport>, diagnostics: &mut Vec<Diagnostic>) {
+    let Some(report) = report else { return };
+    if let Some(reason) = &report.reason {
+        diagnostics.push(Diagnostic {
+            level: "warning",
+            scope: "plugin",
+            target: String::new(),
+            code: "sandbox_unavailable".to_owned(),
+            message: reason.clone(),
+        });
+        return;
+    }
+    for (name, entry) in &report.servers {
+        if matches!(
+            entry.status,
+            crate::plugin_sandbox::ServerStatus::Installed
+                | crate::plugin_sandbox::ServerStatus::Skipped
+        ) {
+            continue;
+        }
+        diagnostics.push(Diagnostic {
+            level: "warning",
+            scope: "entry",
+            target: name.clone(),
+            code: format!("sandbox_{}", status_code(entry.status)),
+            message: entry.reason.clone().unwrap_or_default(),
+        });
+    }
+    if report.status == ProvisionStatus::Failed {
+        diagnostics.push(Diagnostic {
+            level: "error",
+            scope: "plugin",
+            target: String::new(),
+            code: "sandbox_provision_failed".to_owned(),
+            message: format!(
+                "插件已安装，但所有 server 都没能在沙箱里跑起来（见逐条 diagnostics）；\
+                 修好后可重跑 POST /api/v1/plugins/{}/provision",
+                report.root
+            ),
+        });
+    }
+}
+
+fn status_code(status: crate::plugin_sandbox::ServerStatus) -> &'static str {
+    match status {
+        crate::plugin_sandbox::ServerStatus::Installed => "installed",
+        crate::plugin_sandbox::ServerStatus::Skipped => "skipped",
+        crate::plugin_sandbox::ServerStatus::Failed => "failed",
+        crate::plugin_sandbox::ServerStatus::BlockedSecrets => "blocked_secrets",
+        crate::plugin_sandbox::ServerStatus::Timeout => "timeout",
+    }
+}
+
+/// `POST /api/v1/plugins/{name}/provision`：显式重跑沙箱落地（ADR 0054）。
+///
+/// 安装时已经自动跑过一次；这条路径存在的理由是**失败可重试**：用户补了 vault
+/// 凭据、包作者修了 `install` argv、或沙箱刚被重建起来。
+///
+/// # Errors
+///
+/// - `NotFound`：插件不存在（含"不是你的"）。
+/// - `SandboxUnavailable`：这个部署现在没有可用的执行面（409）。
+/// - `BadRequest`：控制面没有这份包树的留档 → 需要重装（说不出"已装好"就不要说）。
+pub async fn reprovision(
+    state: &AppState,
+    principal: &Principal,
+    name: &str,
+    force: bool,
+) -> Result<ProvisionReport, PluginError> {
+    let user_id = principal.user_id.clone();
+    let plugin = state
+        .stores
+        .plugins
+        .get_plugin(&user_id, name)
+        .await?
+        .ok_or_else(|| PluginError::NotFound(name.to_owned()))?;
+    let home = ensure_home_workspace(state, principal).await?;
+
+    // 沙箱规格从**已落库的** `mcp_document` 取：那才是"这个插件现在装了什么"的
+    // 唯一事实，从包重新解析会给出"包里写了什么"，两者在更新失败时会分叉。
+    let servers = sandbox_specs_of(&plugin);
+    if servers.is_empty() {
+        return Err(PluginError::BadRequest(json!({
+            "code": "plugin_has_no_sandbox_servers",
+            "name": name,
+            "message": "这个插件的 MCP 条目都没有 sandbox 块，没有需要在沙箱里落地的东西",
+        })));
+    }
+
+    // 包树留档：沙箱重建 / 换机器都靠它重新 stage。缺席就是"本机制上线前装的"，
+    // 只能重装——用空树去 stage 会把原来装好的东西冲掉。
+    let files = match crate::plugins_package::load_package(
+        &state.settings.data_dir,
+        &user_id,
+        &plugin.name,
+        &plugin.content_hash,
+    ) {
+        Ok(files) => files,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PluginError::BadRequest(json!({
+                "code": "plugin_package_unavailable",
+                "name": name,
+                "message": "控制面没有这份插件包树的留档（本机制上线前安装的插件）；请重装插件",
+            })));
+        }
+        Err(err) => {
+            return Err(PluginError::Unavailable(format!(
+                "读插件包树留档失败: {err}"
+            )));
+        }
+    };
+
+    let report = provision_mcp(
+        state,
+        &user_id,
+        home.id,
+        &plugin.name,
+        &plugin.content_hash,
+        &files,
+        &servers,
+        force,
+    )
+    .await
+    .ok_or_else(|| PluginError::SandboxUnavailable {
+        reason: "这个部署现在没有可用的沙箱执行面；启动工作区后重试".to_owned(),
+    })?;
+    // 安装时"没有执行面"只是降级（不能把一次装成功的插件回滚掉），但用户显式点
+    // 重跑时，那就是**这次请求**的失败原因——他要的是"现在给我装上"，不是一份
+    // 写着"装不了"的报告。
+    if report.status == ProvisionStatus::SandboxUnavailable {
+        return Err(PluginError::SandboxUnavailable {
+            reason: report
+                .reason
+                .clone()
+                .unwrap_or_else(|| "这个部署现在没有可用的沙箱执行面".to_owned()),
+        });
+    }
+    let value = serde_json::to_value(&report).map_err(|err| {
+        PluginError::Internal(json!({
+            "code": "provision_report_unserializable",
+            "message": err.to_string(),
+        }))
+    })?;
+    if let Err(err) = state
+        .stores
+        .plugins
+        .set_plugin_provisioning(&user_id, &plugin.name, value)
+        .await
+    {
+        // 报告写不进去不能把一次成功的落地说成失败。
+        tracing::warn!(plugin = %plugin.name, error = %err, "写入插件落地报告失败");
+    }
+    Ok(report)
+}
+
+/// 从已落库的 `mcp_document` 里取回 `(server 名, sandbox 块)`。
+///
+/// 只取有 `sandbox` 块的条目：没有它的条目一行都不碰（向后兼容，ADR 0054 §1）。
+fn sandbox_specs_of(plugin: &Plugin) -> Vec<(String, ServerSandboxSpec)> {
+    let Some(document) = plugin.mcp_document.as_ref() else {
+        return Vec::new();
+    };
+    let Some(servers) = document.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut specs = Vec::new();
+    for (key, entry) in servers {
+        match ServerSandboxSpec::parse(entry.get("sandbox")) {
+            Ok(Some(spec)) => specs.push((key.clone(), spec)),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(plugin = %plugin.name, server = %key, error = %err, "沙箱块不合法，跳过");
+            }
+        }
+    }
+    specs.sort_by(|left, right| left.0.cmp(&right.0));
+    specs
+}
+
+/// 卸载时拆掉沙箱里的插件目录与进程（尽力而为）。
+///
+/// 与 `provision_mcp` 同理**不返回错误**：拆不掉（机器已经没了、执行面不可用）
+/// 不该拦住用户卸载——否则一个挂掉的沙箱就会把插件永久钉在列表里。
+async fn teardown_sandbox(state: &AppState, workspace_id: WorkspaceId, plugin: &str) {
+    if let Some(surface) = provision_surface(state, workspace_id).await {
+        let target = ProvisionTarget {
+            exec: surface.exec.as_ref(),
+            cwd: surface.cwd.clone(),
+        };
+        if let Err(err) = crate::plugin_sandbox::teardown(&target, plugin).await {
+            tracing::warn!(plugin = %plugin, error = %err, "拆除沙箱内的插件失败");
+        }
+    }
+    // 控制面留的那份包树也删掉：卸载之后它只是磁盘垃圾（而且里面有插件的代码）。
+    for user_dir in plugin_package_users(state, plugin) {
+        let _ = std::fs::remove_dir_all(&user_dir);
+    }
+}
+
+/// `<data_dir>/plugin-packages/<user>/<plugin>` 这一层目录（删包树用）。
+fn plugin_package_users(state: &AppState, plugin: &str) -> Vec<std::path::PathBuf> {
+    let root = state.settings.data_dir.join("plugin-packages");
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join(plugin))
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+/// 把落地报告写回 `plugins.provisioning`。
+///
+/// 写失败只是"详情页看不到报告"，不能让一次成功的安装变成 500——所以吞掉错误、
+/// 记日志，返回原 plugin 行。
+async fn persist_provisioning(
+    state: &AppState,
+    user_id: &str,
+    plugin: Plugin,
+    report: &Option<ProvisionReport>,
+) -> Plugin {
+    let Some(report) = report else {
+        return plugin;
+    };
+    let Ok(value) = serde_json::to_value(report) else {
+        tracing::warn!(plugin = %plugin.name, "落地报告序列化失败");
+        return plugin;
+    };
+    match state
+        .stores
+        .plugins
+        .set_plugin_provisioning(user_id, &plugin.name, value)
+        .await
+    {
+        Ok(updated) => updated,
+        Err(err) => {
+            tracing::warn!(plugin = %plugin.name, error = %err, "写入插件落地报告失败");
+            plugin
+        }
+    }
 }
 
 async fn delete_fan_out(
@@ -1218,6 +1840,8 @@ async fn restore_plugin_facts(state: &AppState, user_id: &str, existing: &Plugin
         source_ref: existing.source_ref.clone(),
         content_hash: existing.content_hash.clone(),
         enabled: existing.enabled,
+        package_manifest: existing.package_manifest.clone(),
+        ..Default::default()
     };
     if let Err(err) = state
         .stores
@@ -1406,6 +2030,18 @@ struct McpPlan {
     env_refs: Vec<String>,
     url: Option<String>,
     header_refs: Vec<String>,
+    /// 清单里显式声明的放置；缺省按 transport 推导。
+    placement: Option<roostbot_store::McpPlacement>,
+    /// 沙箱内落地规格（ADR 0054）；`None` = 这条 server 不需要在沙箱里装东西。
+    sandbox: Option<crate::plugin_sandbox::ServerSandboxSpec>,
+    /// 进 prompt 的说明 / 指令（`mcp_surface::workspace_capability_section`）。
+    ///
+    /// 这两条是**模型唯一能看到"这个 server 是干什么的"的入口**：不写，agent 只会
+    /// 看到 server 名和工具数量，然后凭名字猜什么时候该用——这是曾经的真实状态。
+    description: String,
+    instruction: String,
+    /// `summary` / `detailed`；`None` = 用默认（summary）。
+    exposure: Option<roostbot_store::McpToolExposureMode>,
     warnings: Vec<String>,
 }
 
@@ -1458,6 +2094,31 @@ fn parse_mcp_entry(entry: &McpEntryPlan) -> Result<McpPlan, String> {
         warnings.push("env / headers 的值不是字符串，已忽略".to_owned());
     }
 
+    // `placement`：ADR 0042 的两个值。这里不校验 stdio+host 的组合——
+    // 那是 `mcp_surface::validate_placement` 的职责，草案构造时统一走一次。
+    let placement = match string_field(object, "placement")? {
+        Some(raw) => Some(
+            roostbot_store::McpPlacement::parse(&raw)
+                .ok_or_else(|| format!("placement 只能是 host/sandbox，收到 {raw:?}"))?,
+        ),
+        None => None,
+    };
+    let description = string_field(object, "description")?.unwrap_or_default();
+    let instruction = string_field(object, "instruction")?.unwrap_or_default();
+    let exposure =
+        match string_field(object, "tool_exposure_mode")? {
+            Some(raw) => Some(roostbot_store::McpToolExposureMode::parse(&raw).ok_or_else(
+                || format!("tool_exposure_mode 只能是 summary/detailed，收到 {raw:?}"),
+            )?),
+            None => None,
+        };
+    let sandbox = crate::plugin_sandbox::ServerSandboxSpec::parse(object.get("sandbox"))?;
+    if sandbox.is_some() && placement.is_none() {
+        // 有沙箱落地块却没说放哪儿：只能是 sandbox——把 http 也搬进沙箱是
+        // `sandbox` 块的**唯一**语义，别让作者两处都写才算数。
+        warnings.push("条目带 sandbox 块，placement 按 sandbox 处理".to_owned());
+    }
+
     Ok(McpPlan {
         name: entry.key.clone(),
         transport,
@@ -1466,6 +2127,11 @@ fn parse_mcp_entry(entry: &McpEntryPlan) -> Result<McpPlan, String> {
         env_refs: env.0,
         url,
         header_refs: headers.0,
+        placement,
+        sandbox,
+        description,
+        instruction,
+        exposure,
         warnings,
     })
 }

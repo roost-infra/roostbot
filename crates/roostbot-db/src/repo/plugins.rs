@@ -1,4 +1,4 @@
-//! 插件 / 页面插件 / 内容台仓储（批次 12b，12c 扩安装事实）。
+//! 插件 / 页面插件 / 内容台仓储（批次 12b，12c 扩安装事实，0096 扩落地观测）。
 //!
 //! 并发原语（ADR 0003）：
 //! - 插件名唯一性：`unique (user_id, name)` 是权威，`create` 用
@@ -20,7 +20,7 @@ const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 fn plugin_columns() -> String {
     format!(
         "id, user_id, workspace_id, name, version, description, manifest, mcp_document, readme, \
-         components, source_ref, content_hash, enabled, \
+         components, source_ref, content_hash, package_manifest, provisioning, enabled, \
          to_char(installed_at at time zone 'UTC', {RFC3339_SQL}) as installed_at, \
          to_char(updated_at at time zone 'UTC', {RFC3339_SQL}) as updated_at"
     )
@@ -63,6 +63,12 @@ pub struct PluginRow {
     pub source_ref: Option<String>,
     /// 整包规范化内容指纹（issue #255）。
     pub content_hash: String,
+    /// 整棵包树的清单 `[{path,size,sha256}]`（迁移 0096，ADR 0054 §3）。
+    /// 形状由 `roostbot-store` 的 `PluginPackageFile` 定义；这里不做类型约束，
+    /// 免得"手改过一行 jsonb"就把整个插件列表读崩（解码兜底在 store 层）。
+    pub package_manifest: Value,
+    /// 最近一次沙箱落地报告（NULL = 从没落地过；ADR 0054 §4）。
+    pub provisioning: Option<Value>,
     pub enabled: bool,
     pub installed_at: String,
     pub updated_at: String,
@@ -83,6 +89,10 @@ pub struct NewPluginRow {
     pub components: Value,
     pub source_ref: Option<String>,
     pub content_hash: String,
+    /// 整棵包树的清单（迁移 0096）。
+    pub package_manifest: Value,
+    /// 落地报告（迁移 0096）；新装一般是 `None`。
+    pub provisioning: Option<Value>,
     pub enabled: bool,
 }
 
@@ -99,6 +109,12 @@ pub struct PluginUpdateRow {
     pub readme: Option<String>,
     pub source_ref: Option<String>,
     pub content_hash: String,
+    /// 包树清单跟着新包走（"当前这一版包含哪些文件"）。
+    ///
+    /// `provisioning` **不在这里**：它是落地观测，只由
+    /// [`PluginRepo::set_provisioning`] 写。跟着 update 一起换会让"新包还没落地"
+    /// 的窗口里 `GET` 谎称"从没落地过"，也会把上一版那份好报告扔掉。
+    pub package_manifest: Value,
 }
 
 /// `page_plugins` 行。
@@ -128,8 +144,9 @@ impl PluginRepo {
         let inserted = sqlx::query(
             "insert into plugins \
              (id, user_id, workspace_id, name, version, description, manifest, mcp_document, \
-              readme, components, source_ref, content_hash, enabled) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+              readme, components, source_ref, content_hash, package_manifest, provisioning, \
+              enabled) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
              on conflict (user_id, name) do nothing",
         )
         .bind(row.id)
@@ -144,6 +161,8 @@ impl PluginRepo {
         .bind(&row.components)
         .bind(&row.source_ref)
         .bind(&row.content_hash)
+        .bind(&row.package_manifest)
+        .bind(&row.provisioning)
         .bind(row.enabled)
         .execute(pool)
         .await?
@@ -198,7 +217,7 @@ impl PluginRepo {
         sqlx::query_as::<_, PluginRow>(&format!(
             "update plugins set version = $3, description = $4, manifest = $5, \
              mcp_document = $6, readme = $7, source_ref = $8, content_hash = $9, \
-             updated_at = now() \
+             package_manifest = $10, updated_at = now() \
              where user_id = $1 and name = $2 returning {}",
             plugin_columns()
         ))
@@ -211,6 +230,29 @@ impl PluginRepo {
         .bind(&row.readme)
         .bind(&row.source_ref)
         .bind(&row.content_hash)
+        .bind(&row.package_manifest)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 写沙箱落地报告（ADR 0054 §4）。不存在返回 `None`（API 翻成 404）。
+    ///
+    /// **不推 `updated_at`**：报告是落地观测，不是安装事实；推进它会让插件列表 /
+    /// 详情上的"上次更新"在用户只是点了一次重跑时跳动。
+    pub async fn set_provisioning(
+        pool: &PgPool,
+        user_id: &str,
+        name: &str,
+        provisioning: &Value,
+    ) -> Result<Option<PluginRow>, sqlx::Error> {
+        sqlx::query_as::<_, PluginRow>(&format!(
+            "update plugins set provisioning = $3 \
+             where user_id = $1 and name = $2 returning {}",
+            plugin_columns()
+        ))
+        .bind(user_id)
+        .bind(name)
+        .bind(provisioning)
         .fetch_optional(pool)
         .await
     }

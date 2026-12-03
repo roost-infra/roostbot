@@ -636,6 +636,16 @@ pub struct PackServer {
     /// 只把这些工具注册进工具面；空 = 服务端 `tools/list` 全量（迁移包兼容）。
     #[serde(default)]
     pub expose: Vec<String>,
+    /// `host` / `sandbox`（ADR 0042）。缺省按 transport 推导。
+    ///
+    /// 这一层**不解释**它：包清单只负责把 `assets/mcp/*.json` 里的清单面搬给
+    /// 安装器（`plugin_catalog::mcp_document`），真正的语义归 `plugin_fanout`
+    /// 与 `plugin_sandbox`。在这里多一套校验等于两处各说各话。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
+    /// 沙箱内落地块（ADR 0054）。同样原样透传。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<serde_json::Value>,
 }
 
 macro_rules! pack_manifest {
@@ -771,10 +781,17 @@ fn validate_pack(raw: McpPackPreset) -> Result<McpPackPreset, PresetError> {
         match spec.transport.as_str() {
             // 控制面不 spawn stdio：这里只校验"启动它需要 command"。
             "stdio" if spec.command.is_none() => return Err(invalid("stdio 需要 command")),
+            // 带 `sandbox` 块的 http 条目由安装器在用户沙箱里起进程，地址由包
+            // 自己给（或启动后才知道）；这里要地址只是给"控制面直连"的老路径用。
             "http" | "sse"
-                if spec.url.is_none() && spec.url_env.is_none() && spec.default_url.is_none() =>
+                if spec.url.is_none()
+                    && spec.url_env.is_none()
+                    && spec.default_url.is_none()
+                    && spec.sandbox.is_none() =>
             {
-                return Err(invalid("http/sse 需要 url / url_env / default_url"));
+                return Err(invalid(
+                    "http/sse 需要 url / url_env / default_url（或在 sandbox 块里由安装器起进程）",
+                ));
             }
             "stdio" | "http" | "sse" => {}
             other => return Err(invalid(&format!("未知 transport: {other}"))),
@@ -1166,73 +1183,14 @@ pub async fn attach_configured(
     let discovery = HttpMcpDiscovery::with_timeout(PRESET_DISCOVERY_TIMEOUT);
     let registry =
         attach_presets(registry, &presets, &discovery, requires_approval, telemetry).await;
-    // Pack manifests may carry HTTP servers too (the quant-mcp umbrella). The
-    // stdio sidecar path below handles only stdio; HTTP servers are ordinary
-    // presets once their URL is configured.
-    let registry = attach_http_packs(registry, &discovery, requires_approval, telemetry).await;
+    // 注意：**不再**把包清单里的 http server 注册成控制面 preset。
+    //
+    // 契约（`docs/contracts/mcp.md` §1）写明 MCP server 跑在用户沙箱里；包清单
+    // 里的 http 条目现在带 `sandbox` 块，由 `plugin_fanout` 装进用户自己的沙箱
+    // 后、经沙箱内 `mcp_client` 发现（ADR 0054）。此前的 `attach_http_packs`
+    // 要求控制面设 `ROOSTBOT_*_MCP_URL` 指向外部服务，既与契约相反，也让
+    // "装上就能用"退化成"先自己起一遍服务"。
     attach_sidecar_packs(registry, requires_approval, sandbox).await
-}
-
-/// Register the HTTP servers from bundled packs as ordinary presets.
-///
-/// A pack is also the install/display unit for a multi-server plugin. Its HTTP
-/// members need no sidecar, so they join the control plane directly; stdio
-/// members remain the sidecar's job. A server without a configured URL is
-/// skipped (the same "no guessing a port" rule as single presets).
-pub async fn attach_http_packs(
-    registry: ToolRegistry,
-    discovery: &dyn McpToolDiscovery,
-    requires_approval: bool,
-    telemetry: &roostbot_telemetry::Telemetry,
-) -> ToolRegistry {
-    let Ok(packs) = bundled_packs() else {
-        return registry;
-    };
-    let mut presets = Vec::new();
-    for pack in packs {
-        for (server_name, spec) in &pack.servers {
-            if spec.transport != "http" && spec.transport != "sse" {
-                continue;
-            }
-            let url = spec
-                .url_env
-                .as_deref()
-                .and_then(|env| std::env::var(env).ok())
-                .or_else(|| spec.default_url.clone());
-            let Some(url) = url else {
-                continue;
-            };
-            let name = if pack.servers.len() == 1 {
-                pack.name.clone()
-            } else {
-                format!("{}__{}", pack.name, server_name)
-            };
-            let mut expose = BTreeMap::new();
-            if spec.expose.is_empty() {
-                expose.insert("all".to_owned(), vec!["*".to_owned()]);
-            } else {
-                expose.insert("all".to_owned(), spec.expose.clone());
-            }
-            presets.push(McpPreset {
-                name,
-                description: pack.description.clone(),
-                enabled: pack.enabled,
-                requires: pack.requires.clone(),
-                reason: pack.reason.clone(),
-                transport: if spec.transport == "sse" {
-                    McpTransport::Sse
-                } else {
-                    McpTransport::Http
-                },
-                url: Some(url),
-                url_env: spec.url_env.clone(),
-                default_url: spec.default_url.clone(),
-                expose,
-                tool_exposure_mode: pack.exposure_mode(),
-            });
-        }
-    }
-    attach_presets(registry, &presets, discovery, requires_approval, telemetry).await
 }
 
 /// 把选中的包清单 stdio server 通过**沙箱内** daemon 接进工具面。
@@ -1296,6 +1254,18 @@ pub async fn attach_sidecar_packs_with(
         let mut processes: BTreeMap<String, Result<SidecarProcessBridge, String>> = BTreeMap::new();
         for (server_name, spec) in &pack.servers {
             if spec.transport != "stdio" {
+                continue;
+            }
+            // ADR 0054：条目自带 `sandbox` 块 = 它归插件安装器管（装进用户沙箱时
+            // 按块拉源码、装依赖、起进程）。sidecar 再起一份就是两个进程抢同一个
+            // 端口，且谁都不知道对方存在——让位给安装器。`command_override` 是
+            // E2E 假 server，不受这条影响。
+            if command_override.is_none() && spec.sandbox.is_some() {
+                tracing::debug!(
+                    pack = %pack.name,
+                    server = %server_name,
+                    "条目自带 sandbox 块，交给插件安装器，sidecar 跳过"
+                );
                 continue;
             }
             let (command, args) = match command_override {
@@ -2358,17 +2328,21 @@ mod tests {
             assert!(!pack.requires.is_empty(), "{} 缺 requires", pack.name);
             assert!(!pack.servers.is_empty(), "{} 缺 servers", pack.name);
             if pack.name == "quant-mcp" {
-                // The umbrella pack is enabled: its HTTP members register when
-                // their URL is configured, while stdio members still wait for
-                // the sandbox sidecar. It is intentionally mixed, not disabled.
+                // 伞包是混合的，而且现在**全部**在用户沙箱里装（ADR 0054）：http
+                // 条目带 `sandbox` 块由安装器起进程，stdio 条目等 sidecar。地址
+                // 来源不再是必备项——带 `sandbox` 块就够，这正是"控制面不设
+                // `ROOSTBOT_*_MCP_URL` 也能用"的前提。
                 assert!(pack.enabled, "quant-mcp 是 HTTP/stdio 混合伞包");
                 let view = pack_view(pack);
                 assert_eq!(view.transport, "mixed");
                 for (server, spec) in &pack.servers {
                     match spec.transport.as_str() {
                         "http" | "sse" => assert!(
-                            spec.url_env.is_some() || spec.default_url.is_some(),
-                            "HTTP server {server} 缺地址来源"
+                            spec.url_env.is_some()
+                                || spec.default_url.is_some()
+                                || spec.sandbox.is_some()
+                                || spec.url.is_some(),
+                            "HTTP server {server} 缺地址来源（也没有 sandbox 块）"
                         ),
                         "stdio" => assert!(
                             spec.command
@@ -2462,6 +2436,8 @@ mod tests {
             default_url: None,
             process: process.map(str::to_owned),
             expose: Vec::new(),
+            placement: None,
+            sandbox: None,
         }
     }
 
