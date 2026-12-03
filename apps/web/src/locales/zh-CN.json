@@ -836,7 +836,6 @@
         "notConfigured": "未配置行情上游",
         "notConfiguredHint": "服务器没有配置行情数据源。"
       },
-
       "ashareBreadth": {
         "title": "涨跌分布",
         "description": "涨跌家数、涨停跌停与 13 档分布。",
@@ -5028,7 +5027,10 @@
       "defaultPlaceholder": "你想了解什么？",
       "returnToChat": "返回对话",
       "openInChat": "在对话中打开",
-      "askStockPlaceholder": "询问这只股票…"
+      "askStockPlaceholder": "询问这只股票…",
+      "analyze": "一键分析",
+      "analyzeTitle": "运行文件优先的股票分析工作流",
+      "analyzePrompt": "用 stock-analysis 工作流分析 {{symbol}}：建任务目录，写 report.md（每个数字带来源和 as-of），更新 agent.md，并发布 artifact。"
     },
     "chart": {
       "clearAnnotations": "清除",
