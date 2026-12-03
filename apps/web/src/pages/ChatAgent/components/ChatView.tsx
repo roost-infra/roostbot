@@ -286,6 +286,10 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   // Set when the agent writes the user's profile (onboarding saves it there,
   // `user.json` included), and read at turn end.
   const profileWrittenRef = useRef(false);
+  // A research note the agent just wrote opens beside the chat instead of
+  // waiting for the reader to find it in the file tree. Filled once the right
+  // panel controller exists (the artifact event can arrive before that).
+  const openReportRef = useRef<(path: string) => void>(() => {});
 
   // When the agent writes to a memory- or memo-tier path, invalidate the
   // matching queries so the Memory / Memo tab reflects the new content
@@ -315,6 +319,13 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     // The Subagents pane is a page away, so this only marks its list stale
     // for the way back.
     if (isSubagentFilePath(filePath, chatRootDir)) invalidateSubagents(queryClient);
+    // A report is a Markdown file the reader should see, not a path buried in
+    // the tree: open it in the right panel as soon as it lands. Memory and
+    // agent-index files stay out — they are written often and are not reports.
+    const isReport = /\.(md|markdown)$/i.test(filePath)
+      && !filePath.split('/').includes('.agents')
+      && !filePath.endsWith('/agent.md');
+    if (isReport) openReportRef.current(filePath);
   }, [refreshOwnFiles, queryClient, workspaceId, chatRootDir]);
 
   // Stable ref-based callback for opening preview URLs from SSE events.
@@ -985,6 +996,41 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     shared: sharedWorkspace,
     browserOn,
   });
+
+  // The report handler needs the controller above; keep it in a ref so the
+  // earlier file-artifact callback can reach it without a dependency cycle.
+  useEffect(() => {
+    openReportRef.current = (path: string) => {
+      handleOpenFileFromChat(path, workspaceId);
+    };
+  }, [handleOpenFileFromChat, workspaceId]);
+
+  // `write_file` does not carry the file artifact event, so watch a live turn's
+  // tool calls for the report it just wrote. Only while the turn is running:
+  // opening every old report while scrolling history would fight the reader.
+  const lastAutoOpenedReportRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isLoading) return;
+    const isReport = (path: string) =>
+      /\.(md|markdown)$/i.test(path)
+      && !path.split('/').includes('.agents')
+      && !path.endsWith('/agent.md');
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const message = messages[i];
+      if (message.role !== 'assistant') continue;
+      for (const process of Object.values(message.toolCallProcesses ?? {})) {
+        if (!process.isComplete) continue;
+        const name = process.toolName || process.toolCall?.name;
+        if (name !== 'write_file' && name !== 'publish_artifact') continue;
+        const rawPath = process.toolCall?.args?.path;
+        if (typeof rawPath !== 'string' || !isReport(rawPath)) continue;
+        if (lastAutoOpenedReportRef.current === rawPath) return;
+        lastAutoOpenedReportRef.current = rawPath;
+        openReportRef.current(rawPath);
+        return;
+      }
+    }
+  }, [isLoading, messages]);
 
   // Whether the file panel covers the chat, and the composer that moves to the
   // file's foot while it does (chatView/useChatCover).
