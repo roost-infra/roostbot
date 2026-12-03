@@ -1486,7 +1486,14 @@ fn native_market_provider(disabled: bool) -> Option<Arc<dyn roostbot_market::Mar
     static PROVIDER: OnceLock<Arc<dyn roostbot_market::MarketProvider>> = OnceLock::new();
     Some(
         PROVIDER
-            .get_or_init(|| Arc::new(roostbot_market::SourceChain::from_env()))
+            .get_or_init(|| {
+                // 东财链是兜底；US quote/daily 优先走 ginlix / FMP（有 key 时）。
+                let native: Arc<dyn roostbot_market::MarketProvider> =
+                    Arc::new(roostbot_market::SourceChain::from_env());
+                Arc::new(roostbot_market::routing::RoutedMarketProvider::from_env(
+                    native,
+                ))
+            })
             .clone(),
     )
 }

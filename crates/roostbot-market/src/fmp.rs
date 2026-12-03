@@ -116,6 +116,53 @@ impl FmpProvider {
             .await
     }
 
+    /// Snapshots normalized to the `MarketProvider` envelope.
+    pub async fn snapshots_envelope(&self, symbols: &[String]) -> Result<Value, MarketError> {
+        let raw = self.quote(symbols).await?;
+        let rows = raw.as_array().cloned().unwrap_or_default();
+        let normalized: Vec<Value> = rows.iter().map(snapshot_row).collect();
+        let as_of = chrono::Utc::now().to_rfc3339();
+        Ok(json!({
+            "as_of": as_of,
+            "stale": false,
+            "source": "fmp",
+            "snapshots": normalized,
+            "count": normalized.len(),
+        }))
+    }
+
+    /// Daily bars normalized to `{symbol, data, count, …}`.
+    pub async fn daily_envelope(
+        &self,
+        symbol: &str,
+        days: u32,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Value, MarketError> {
+        let raw = self.historical_eod(symbol, from, to).await?;
+        let rows = raw.as_array().cloned().unwrap_or_default();
+        let mut bars: Vec<Value> = rows.iter().filter_map(bar_row).collect();
+        bars.sort_by_key(|row| row.get("time").and_then(Value::as_i64).unwrap_or(0));
+        let keep = usize::try_from(days).unwrap_or(usize::MAX);
+        let bars = bars.split_off(bars.len().saturating_sub(keep));
+        let as_of = bars
+            .last()
+            .and_then(|row| row.get("time").and_then(Value::as_i64))
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .map_or_else(|| chrono::Utc::now().to_rfc3339(), |time| time.to_rfc3339());
+        Ok(json!({
+            "symbol": symbol,
+            "currency": "USD",
+            "timezone": "America/New_York",
+            "price_treatment": "raw",
+            "count": bars.len(),
+            "data": bars,
+            "as_of": as_of,
+            "stale": false,
+            "source": "fmp",
+        }))
+    }
+
     /// FMP company screener. `filters` are already camelCase FMP parameters.
     pub async fn company_screener(&self, filters: &[(&str, String)]) -> Result<Value, MarketError> {
         self.get_json_owned(
@@ -213,6 +260,60 @@ fn decode_json(status: u16, body: &[u8]) -> Result<Value, MarketError> {
     serde_json::from_slice(body).map_err(|err| MarketError::Invalid {
         message: format!("FMP JSON 解析失败: {err}"),
     })
+}
+
+fn snapshot_row(row: &Value) -> Value {
+    let number = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| row.get(*key).and_then(Value::as_f64))
+    };
+    let price = number(&["price", "last", "close"]);
+    let previous_close = number(&["previousClose", "previous_close", "prevClose"]);
+    let change = number(&["change"]).or(match (price, previous_close) {
+        (Some(price), Some(previous)) => Some(price - previous),
+        _ => None,
+    });
+    let change_percent =
+        number(&["changesPercentage", "change_percent", "changePercent"]).or_else(|| {
+            match (change, previous_close) {
+                (Some(change), Some(previous)) if previous != 0.0 => {
+                    Some(change / previous * 100.0)
+                }
+                _ => None,
+            }
+        });
+    json!({
+        "symbol": row.get("symbol").and_then(Value::as_str).unwrap_or_default(),
+        "name": row.get("name"),
+        "currency": row.get("currency").and_then(Value::as_str).unwrap_or("USD"),
+        "price": price,
+        "change": change,
+        "change_percent": change_percent,
+        "previous_close": previous_close,
+        "open": number(&["open"]),
+        "high": number(&["dayHigh", "high"]),
+        "low": number(&["dayLow", "low"]),
+        "volume": number(&["volume"]),
+        "market_cap": number(&["marketCap"]),
+        "as_of": chrono::Utc::now().timestamp_millis(),
+    })
+}
+
+fn bar_row(row: &Value) -> Option<Value> {
+    let time = row
+        .get("date")
+        .and_then(Value::as_str)
+        .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|datetime| datetime.and_utc().timestamp_millis())?;
+    Some(json!({
+        "time": time,
+        "open": row.get("open").and_then(Value::as_f64),
+        "high": row.get("high").and_then(Value::as_f64),
+        "low": row.get("low").and_then(Value::as_f64),
+        "close": row.get("close").and_then(Value::as_f64),
+        "volume": row.get("volume").and_then(Value::as_f64),
+    }))
 }
 
 #[cfg(test)]

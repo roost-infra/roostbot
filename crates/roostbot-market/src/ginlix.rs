@@ -154,6 +154,63 @@ impl GinlixDataProvider {
         .await
     }
 
+    /// Snapshots normalized to the `MarketProvider` envelope consumed by the
+    /// quote / market-overview tools: `{as_of, stale, source, snapshots, count}`.
+    pub async fn snapshots_envelope(
+        &self,
+        kind: crate::SnapshotKind,
+        symbols: &[String],
+    ) -> Result<Value, MarketError> {
+        let raw = self.snapshots(kind, symbols).await?;
+        let rows = array_field(&raw, &["results", "data", "snapshots"]).unwrap_or_default();
+        let normalized: Vec<Value> = rows.iter().map(snapshot_row).collect();
+        let as_of = normalized
+            .iter()
+            .filter_map(|row| row.get("as_of").and_then(Value::as_i64))
+            .max()
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .map_or_else(|| chrono::Utc::now().to_rfc3339(), |time| time.to_rfc3339());
+        Ok(json!({
+            "as_of": as_of,
+            "stale": false,
+            "source": "ginlix-data",
+            "snapshots": normalized,
+            "count": normalized.len(),
+        }))
+    }
+
+    /// Daily bars normalized to `{symbol, currency, timezone, price_treatment,
+    /// count, data, as_of, stale, source}`.
+    pub async fn daily_envelope(
+        &self,
+        symbol: &str,
+        days: u32,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Value, MarketError> {
+        let raw = self
+            .aggregates("stocks", symbol, 1, "day", from, to, days.clamp(1, 5000))
+            .await?;
+        let rows = array_field(&raw, &["results", "data", "bars"]).unwrap_or_default();
+        let bars: Vec<Value> = rows.iter().filter_map(bar_row).collect();
+        let as_of = bars
+            .last()
+            .and_then(|row| row.get("time").and_then(Value::as_i64))
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .map_or_else(|| chrono::Utc::now().to_rfc3339(), |time| time.to_rfc3339());
+        Ok(json!({
+            "symbol": symbol,
+            "currency": "USD",
+            "timezone": "America/New_York",
+            "price_treatment": "raw",
+            "count": bars.len(),
+            "data": bars,
+            "as_of": as_of,
+            "stale": false,
+            "source": "ginlix-data",
+        }))
+    }
+
     /// Options contracts for one underlying.
     pub async fn options_contracts(
         &self,
@@ -347,6 +404,77 @@ fn encode_path(segment: &str) -> String {
 
 /// Upstream payloads are either an array or an object with one of the legacy
 /// collection keys; normalize both without letting malformed rows panic.
+fn snapshot_row(row: &Value) -> Value {
+    let symbol = row
+        .get("ticker")
+        .or_else(|| row.get("symbol"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let number = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| row.get(*key).and_then(Value::as_f64))
+    };
+    let price = number(&["last", "price", "close"]);
+    let previous_close = number(&["previous_close", "prev_close", "previousClose"]);
+    let change = number(&["change"]).or(match (price, previous_close) {
+        (Some(price), Some(previous)) => Some(price - previous),
+        _ => None,
+    });
+    let change_percent =
+        number(&["change_percent", "changePercent", "changesPercentage"]).or_else(|| {
+            match (change, previous_close) {
+                (Some(change), Some(previous)) if previous != 0.0 => {
+                    Some(change / previous * 100.0)
+                }
+                _ => None,
+            }
+        });
+    let as_of = row
+        .get("as_of")
+        .or_else(|| row.get("timestamp"))
+        .or_else(|| row.get("updated"))
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|raw| raw.parse::<i64>().ok()))
+        })
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    json!({
+        "symbol": symbol,
+        "name": row.get("name"),
+        "currency": row.get("currency").and_then(Value::as_str).unwrap_or("USD"),
+        "asset_class": row.get("asset_class"),
+        "price": price,
+        "change": change,
+        "change_percent": change_percent,
+        "previous_close": previous_close,
+        "open": number(&["open"]),
+        "high": number(&["high", "day_high", "dayHigh"]),
+        "low": number(&["low", "day_low", "dayLow"]),
+        "volume": number(&["volume", "day_volume", "dayVolume"]),
+        "market_cap": number(&["market_cap", "marketCap"]),
+        "as_of": as_of,
+    })
+}
+
+fn bar_row(row: &Value) -> Option<Value> {
+    let time = row.get("time").and_then(Value::as_i64).or_else(|| {
+        row.get("date")
+            .and_then(Value::as_str)
+            .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+            .map(|datetime| datetime.and_utc().timestamp_millis())
+    })?;
+    Some(json!({
+        "time": time,
+        "open": row.get("open").and_then(Value::as_f64),
+        "high": row.get("high").and_then(Value::as_f64),
+        "low": row.get("low").and_then(Value::as_f64),
+        "close": row.get("close").and_then(Value::as_f64),
+        "volume": row.get("volume").and_then(Value::as_f64),
+    }))
+}
+
 fn array_field(value: &Value, keys: &[&str]) -> Option<Vec<Value>> {
     if let Some(array) = value.as_array() {
         return Some(array.clone());

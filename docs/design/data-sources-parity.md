@@ -31,9 +31,18 @@ a tool that can only 503/401.
 `screen_stocks` only when an FMP key is configured. Both return the normalized
 envelope and are absent from the model surface otherwise.
 
+## Routing
+
+`RoutedMarketProvider` wraps the existing `SourceChain`:
+
+- US snapshots: ginlix-data → FMP → native (EastMoney/Tencent/Sina);
+- US daily / daily_range: ginlix-data → FMP → native;
+- A-share / HK / everything else: native unchanged.
+
+Ginlix/FMP rows are normalized to the `{as_of, stale, source, snapshots|data}`
+envelope before entering the tools.
+
 ## Next
 
-1. Extend the native `MarketProvider` chain to route US quotes / daily rows
-   through ginlix-data and FMP, instead of only adding the two standalone tools.
-2. Add news and yfinance parity.
-3. Add focused contract tests against recorded ginlix/FMP fixtures.
+1. Add news and yfinance parity.
+2. Add focused contract tests against recorded ginlix/FMP fixtures.
