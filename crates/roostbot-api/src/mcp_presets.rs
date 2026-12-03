@@ -781,16 +781,16 @@ fn validate_pack(raw: McpPackPreset) -> Result<McpPackPreset, PresetError> {
         match spec.transport.as_str() {
             // 控制面不 spawn stdio：这里只校验"启动它需要 command"。
             "stdio" if spec.command.is_none() => return Err(invalid("stdio 需要 command")),
-            // 带 `sandbox` 块的 http 条目由安装器在用户沙箱里起进程，地址由包
-            // 自己给（或启动后才知道）；这里要地址只是给"控制面直连"的老路径用。
+            // **`sandbox` 块不算地址来源。** 沙箱里装的 http 服务也得在清单里写死
+            // `url`：安装器 `plugin_fanout::parse_mcp_entry` 对 http/sse 一律要求
+            // `url`（那是沙箱内的回环地址），而 `sandbox` 块只描述"怎么起进程"。
+            // 这里如果放行"只有 sandbox"的条目，校验会过、安装期却把条目判成
+            // invalid —— 装上插件但什么都不落地，是排查起来最贵的一类静默失败。
             "http" | "sse"
-                if spec.url.is_none()
-                    && spec.url_env.is_none()
-                    && spec.default_url.is_none()
-                    && spec.sandbox.is_none() =>
+                if spec.url.is_none() && spec.url_env.is_none() && spec.default_url.is_none() =>
             {
                 return Err(invalid(
-                    "http/sse 需要 url / url_env / default_url（或在 sandbox 块里由安装器起进程）",
+                    "http/sse 需要 url / url_env / default_url（沙箱内也不例外：sandbox 块只描述怎么起进程，不给地址）",
                 ));
             }
             "stdio" | "http" | "sse" => {}
@@ -2330,19 +2330,18 @@ mod tests {
             if pack.name == "quant-mcp" {
                 // 伞包是混合的，而且现在**全部**在用户沙箱里装（ADR 0054）：http
                 // 条目带 `sandbox` 块由安装器起进程，stdio 条目等 sidecar。地址
-                // 来源不再是必备项——带 `sandbox` 块就够，这正是"控制面不设
-                // `ROOSTBOT_*_MCP_URL` 也能用"的前提。
+                // 不是"可选"的——沙箱里的 http 服务同样要在清单里写死 `url`，
+                // 否则安装器会把它判成 invalid 而静默不落地（见 `validate_pack`）。
                 assert!(pack.enabled, "quant-mcp 是 HTTP/stdio 混合伞包");
                 let view = pack_view(pack);
                 assert_eq!(view.transport, "mixed");
                 for (server, spec) in &pack.servers {
                     match spec.transport.as_str() {
                         "http" | "sse" => assert!(
-                            spec.url_env.is_some()
-                                || spec.default_url.is_some()
-                                || spec.sandbox.is_some()
-                                || spec.url.is_some(),
-                            "HTTP server {server} 缺地址来源（也没有 sandbox 块）"
+                            spec.url.is_some()
+                                || spec.url_env.is_some()
+                                || spec.default_url.is_some(),
+                            "HTTP server {server} 缺地址来源（沙箱内也要写 url）"
                         ),
                         "stdio" => assert!(
                             spec.command

@@ -94,11 +94,26 @@ impl ExecServer for FakeSandbox {
                 break;
             }
         }
+        // 启动脚本：真脚本是 `setsid nohup "$@" ... &; echo $! >"$pid"`。假的只
+        // 做它可观察的后果——把 pidfile 写出来。安装器在 start 之后会等一小会儿
+        // 再确认子进程还在，没有这个 pidfile 就会判成"起来就退出"。
+        // 参数顺序：sh <script> <cwd> <log> <pid> <argv..>。
+        if joined.contains(".start.sh")
+            && let Some(pidfile) = request.command.get(4)
+        {
+            state.files.insert(pidfile.clone(), "4242".to_owned());
+        }
         // 幂等探活：真脚本先 `cat "$1"`（pidfile）再 `kill -0`。假文件系统里
         // 有这个 pidfile 就当进程活着——否则默认 0 会把第一次启动短路掉。
         if joined.contains("kill -0") {
             let pidfile = request.command.last().cloned().unwrap_or_default();
             exit = i32::from(!state.files.contains_key(&pidfile));
+        }
+        // 停旧进程：真脚本 `rm -f "$1"`，假的跟着删。
+        if joined.contains("kill -TERM")
+            && let Some(pidfile) = request.command.last().cloned()
+        {
+            state.files.remove(&pidfile);
         }
         // 沙箱内发现：真脚本 import mcp_client 后把工具打成一行记号。
         let stdout = if joined.contains(".discover.py") {

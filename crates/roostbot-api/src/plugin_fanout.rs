@@ -21,7 +21,7 @@
 //! 组件报告；fan-out 中途失败时回滚已写行并删插件行。更新是"先删旧 fan-out
 //! 再装新的"，因此旧组件不会残留成孤儿。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::time::Duration;
 
@@ -383,6 +383,12 @@ pub async fn replace(
             .await
             {
                 Ok(plugin) => {
+                    // 新版本可能把沙箱服务**全删了**：`provision_mcp` 在清单为空时
+                    // 直接返回 `None`，旧进程就会一直留着占端口，而库里的行已经
+                    // 不指向它。这时整目录拆掉（含 `data/`）——新版已经不认它了。
+                    if sandbox_servers.is_empty() && !sandbox_specs_of(&existing).is_empty() {
+                        teardown_sandbox(state, home.id, &plugin.name).await;
+                    }
                     let provisioning = provision_mcp(
                         state,
                         &user_id,
@@ -490,17 +496,22 @@ pub async fn uninstall(
         return Err(PluginError::NotFound(name.to_owned()));
     }
     let home = ensure_home_workspace(state, principal).await?;
-    // 先拆沙箱再删行：拆的时候要用这些行判"哪几台是我起的"（pidfile 在
-    // `${PLUGIN_DATA}/run` 下，按插件名整个删，不逐台猜）。
-    teardown_sandbox(state, home.id, name).await;
+    // **先提交状态，再动不可逆的东西。** 沙箱目录拆了就装不回来（`stage` 会重建
+    // 包树，但用户装在 `data/` 里的 venv 与模型缓存在里面）。如果先拆、`delete_fan_out`
+    // 又因为存储抖动失败，接口返回错误、插件仍在列表里，而它的数据已经没了——
+    // 用户看到的是"还在装着的插件，点重跑要重装"。
+    //
+    // 拆目录不依赖这些行：pidfile 在 `${PLUGIN_DATA}/run` 下，按插件名整个删，
+    // 不逐台猜。所以顺序换过来是安全的。
     delete_fan_out(state, &user_id, home.id, name).await?;
     let removed = state.stores.plugins.delete_plugin(&user_id, name).await?;
-    if removed {
-        Ok(())
-    } else {
-        // 先查后删之间被并发卸载：按 404 处理（幂等语义）。
-        Err(PluginError::NotFound(name.to_owned()))
+    if !removed {
+        // 先查后删之间被并发卸载：按 404 处理（幂等语义）。此时目录还没动。
+        return Err(PluginError::NotFound(name.to_owned()));
     }
+    // 走到这里插件行已经没了，清理失败只能记日志（再报错会让人以为卸载没成功）。
+    teardown_sandbox(state, home.id, name).await;
+    Ok(())
 }
 
 /// 插件级启停：不删行，只翻两处 `enabled`。
@@ -1260,16 +1271,11 @@ async fn provision_mcp(
         return None;
     }
     let paths = plugin_paths(state, workspace_id, plugin).await;
-    if !sandbox_install_enabled() {
-        return Some(ProvisionReport::unavailable(
-            content_hash,
-            &paths.root,
-            "本部署关闭了沙箱内插件安装（ROOSTBOT_PLUGIN_SANDBOX_INSTALL=off）",
-        ));
-    }
     // 控制面留一份包树：沙箱被重建（docker recreate / 镜像换代）、或这次压根没有
-    // 执行面（工作区还没启动）时，靠它重新 stage，不必让用户重装。所以留档在
-    // **执行面检查之前**——否则"装的时候没有沙箱"就变成"以后也补不上了"。
+    // 执行面（工作区还没启动）时，靠它重新 stage，不必让用户重装。所以留档排在
+    // **所有闸门之前**——包括 kill switch：开关关掉时"装不上"不能变成"以后也补
+    // 不上"，否则运维把 `ROOSTBOT_PLUGIN_SANDBOX_INSTALL` 打开之后，用户点重跑
+    // 只会拿到 `plugin_package_unavailable`，只能重装插件。
     // 失败只记日志：落不了盘不该拦住这次安装。
     match crate::plugins_package::stash_package(
         &state.settings.data_dir,
@@ -1280,6 +1286,13 @@ async fn provision_mcp(
     ) {
         Ok(dir) => tracing::debug!(plugin = %plugin, dir = %dir.display(), "插件包树已留档"),
         Err(err) => tracing::warn!(plugin = %plugin, error = %err, "插件包树留档失败"),
+    }
+    if !sandbox_install_enabled() {
+        return Some(ProvisionReport::unavailable(
+            content_hash,
+            &paths.root,
+            "本部署关闭了沙箱内插件安装（ROOSTBOT_PLUGIN_SANDBOX_INSTALL=off）",
+        ));
     }
     let Some(surface) = provision_surface(state, workspace_id).await else {
         return Some(ProvisionReport::unavailable(
@@ -1490,7 +1503,33 @@ pub async fn reprovision(
 
     // 沙箱规格从**已落库的** `mcp_document` 取：那才是"这个插件现在装了什么"的
     // 唯一事实，从包重新解析会给出"包里写了什么"，两者在更新失败时会分叉。
-    let servers = sandbox_specs_of(&plugin);
+    //
+    // 再和**这个工作区里真属于本插件的行**取交集：安装时如果某个同名 server 早就
+    // 存在（`exists`），草案不会建行、也不归本插件所有，但 `mcp_document` 里仍然
+    // 留着那条清单。只按文档落地的话，重跑会去装一份不属于这个插件的服务，还把
+    // 工具快照写到别人那行上。
+    let owned: BTreeSet<String> = match state.stores.mcp.list_servers(home.id).await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|row| row.source_plugin.as_deref() == Some(plugin.name.as_str()))
+            .map(|row| row.name)
+            .collect(),
+        Err(err) => {
+            return Err(PluginError::Unavailable(format!(
+                "读工作区 MCP 行失败: {err}"
+            )));
+        }
+    };
+    let servers: Vec<(String, ServerSandboxSpec)> = sandbox_specs_of(&plugin)
+        .into_iter()
+        .filter(|(key, _)| {
+            let mine = owned.contains(key);
+            if !mine {
+                tracing::debug!(plugin = %plugin.name, server = %key, "同名 server 不归本插件，重跑时跳过落地");
+            }
+            mine
+        })
+        .collect();
     if servers.is_empty() {
         return Err(PluginError::BadRequest(json!({
             "code": "plugin_has_no_sandbox_servers",
@@ -2113,10 +2152,24 @@ fn parse_mcp_entry(entry: &McpEntryPlan) -> Result<McpPlan, String> {
             None => None,
         };
     let sandbox = crate::plugin_sandbox::ServerSandboxSpec::parse(object.get("sandbox"))?;
-    if sandbox.is_some() && placement.is_none() {
+    match (sandbox.is_some(), placement) {
         // 有沙箱落地块却没说放哪儿：只能是 sandbox——把 http 也搬进沙箱是
         // `sandbox` 块的**唯一**语义，别让作者两处都写才算数。
-        warnings.push("条目带 sandbox 块，placement 按 sandbox 处理".to_owned());
+        (true, None) => {
+            warnings.push("条目带 sandbox 块，placement 按 sandbox 处理".to_owned());
+        }
+        // **`host` + `sandbox` 块是自相矛盾的清单，直接拒。** host 放置意味着
+        // 控制面自己拨这个 server，而 `sandbox` 块起的进程在用户沙箱里——控制面
+        // 拨不到它。以前这里只是个 warn、草案保留 host，结果是"进程起了、工具
+        // 面里没有，还占着端口"。宁可在安装期报 invalid，也不留这种半截状态。
+        (true, Some(roostbot_store::McpPlacement::Host)) => {
+            return Err(
+                "placement 是 host，却又写了 sandbox 块：host 由控制面直连，派不上\
+                 沙箱里的进程。要么去掉沙箱块，要么把 placement 写成 sandbox"
+                    .to_owned(),
+            );
+        }
+        (true, Some(roostbot_store::McpPlacement::Sandbox)) | (false, _) => {}
     }
 
     Ok(McpPlan {

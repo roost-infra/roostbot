@@ -229,7 +229,7 @@ python3 -c "import sys; sys.path.insert(0,'/tmp/ws/.agents'); from tools.demo im
 | `sandbox.source.git` | string | 上游仓库；有它时 `${SERVER_ROOT}` = `${PLUGIN_DATA}/servers/<key>` |
 | `sandbox.source.rev` | string? | 分支 / tag / commit SHA；缺省 HEAD |
 | `sandbox.install` | argv[][] | 顺序执行，非 0 退出即该 server 失败；单条 600 s，整包 1800 s |
-| `sandbox.start` | argv[][] | `setsid` 后台启动，pidfile 在 `${PLUGIN_DATA}/run/<key>.pid`，日志 `${PLUGIN_DATA}/logs/<key>.log` |
+| `sandbox.start` | argv[][] | 每条命令一个 `setsid` 后台进程：pidfile `${PLUGIN_DATA}/run/<key>.<n>.pid`，日志 `${PLUGIN_DATA}/logs/<key>.<n>.log`。起完会等 1.5 s 确认子进程没退出，否则这台报 `failed`（不是 `installed`）。`force` 重跑会先按进程组停掉旧进程再起 |
 | `sandbox.health.tcp` / `.http` | 二选一 | 轮询探活；`timeout_s` 缺省 120（上限 900）、`interval_s` 缺省 2（上限 30） |
 | `sandbox.env` | string→string | 进 install/start 的环境变量；名字像密钥（含 TOKEN/KEY/SECRET/PASSWORD/PASSWD/CREDENTIAL）的值**必须**写 `${vault:NAME}`，写字面值会被直接拒绝 |
 

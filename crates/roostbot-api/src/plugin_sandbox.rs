@@ -284,16 +284,21 @@ impl SandboxPaths {
         }
     }
 
-    /// pidfile 路径（`start` 的幂等键）。
+    /// 第 `index` 条 `start` 命令的 pidfile（`start` 的幂等键）。
+    ///
+    /// **一个 server 可以有多个常驻进程**（`start` 是 argv 的列表），所以 pid 与
+    /// 日志都要按序号分开。共用一个的话第二条命令会读到第一条的 pidfile、判成
+    /// "已经活着"直接返回成功——那台机器其实只起了一个进程，而且卸载时也只杀得掉
+    /// 一个。
     #[must_use]
-    pub fn pidfile(&self, key: &str) -> String {
-        format!("{}/run/{key}.pid", self.data)
+    pub fn pidfile(&self, key: &str, index: usize) -> String {
+        format!("{}/run/{key}.{index}.pid", self.data)
     }
 
-    /// 进程日志路径。
+    /// 第 `index` 条 `start` 命令的日志路径。
     #[must_use]
-    pub fn logfile(&self, key: &str) -> String {
-        format!("{}/logs/{key}.log", self.data)
+    pub fn logfile(&self, key: &str, index: usize) -> String {
+        format!("{}/logs/{key}.{index}.log", self.data)
     }
 
     /// 幂等指纹文件。
@@ -519,17 +524,24 @@ pub async fn provision(
     }
 
     // 4) 逐台落地。按 key 排序：报告与执行顺序都要可复现。
-    let started = std::time::Instant::now();
-    let mut servers = BTreeMap::new();
+    //
+    // 预算用**绝对截止时间**而不是"还剩多少毫秒"：每条命令前重算余量，整包就不会
+    // 因为每台各拿一份新的小预算而超支（上一台花 1750 s、这台两条各 40 s 的
+    // install 会各自合规、合起来 1830 s 还报 installed）。
     let mut specs = request.servers;
     specs.sort_by(|left, right| left.0.cmp(&right.0));
+    // 清单里已经不存在的 server：把它上次起的进程停掉。不停会一直占着端口，而新
+    // 清单已经不指向它了——用户下次装别的东西撞端口时根本查不到是谁占的。
+    reap_removed(&ctx, &specs).await;
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(PROVISION_BUDGET_MS);
+    let mut servers = BTreeMap::new();
     for (key, spec) in specs {
         if spec.is_empty() {
             servers.insert(key, ServerProvision::skipped());
             continue;
         }
-        let spent = started.elapsed().as_millis() as u64;
-        if spent >= PROVISION_BUDGET_MS {
+        if std::time::Instant::now() >= deadline {
             servers.insert(
                 key,
                 ServerProvision {
@@ -538,7 +550,7 @@ pub async fn provision(
                         "整包安装预算 {}s 已用完，这台留到下次重跑",
                         PROVISION_BUDGET_MS / 1000
                     )),
-                    source: spec.source.as_ref().map(|source| source.url.clone()),
+                    source: spec.source.as_ref().map(|source| redact_url(&source.url)),
                     install_exit: None,
                     health: None,
                     log_tail: None,
@@ -547,10 +559,9 @@ pub async fn provision(
             );
             continue;
         }
-        let budget = PROVISION_BUDGET_MS - spent;
         servers.insert(
             key.clone(),
-            provision_server(&ctx, &key, &spec, budget, request.secrets).await,
+            provision_server(&ctx, &key, &spec, deadline, request.force, request.secrets).await,
         );
     }
 
@@ -971,7 +982,8 @@ async fn provision_server(
     ctx: &Ctx<'_>,
     key: &str,
     spec: &ServerSandboxSpec,
-    budget_ms: u64,
+    deadline: std::time::Instant,
+    force: bool,
     request_secrets: &BTreeMap<String, String>,
 ) -> ServerProvision {
     let started = std::time::Instant::now();
@@ -979,7 +991,10 @@ async fn provision_server(
     let mut entry = ServerProvision {
         status: ServerStatus::Installed,
         reason: None,
-        source: spec.source.as_ref().map(|source| source.url.clone()),
+        // **报告里不留带凭据的 URL。** `https://user:token@host/repo` 这种私有源
+        // 很常见，而报告会进 `plugins.provisioning`（落库、进 API 响应），等于把
+        // 凭据写到另一个地方。userinfo 一律抹成 `***`。
+        source: spec.source.as_ref().map(|source| redact_url(&source.url)),
         install_exit: None,
         health: None,
         log_tail: None,
@@ -999,9 +1014,17 @@ async fn provision_server(
     // 脱敏用的秘密值：声明里引用到的（不论解出来没有）都要抹。
     let secrets = secret_values(&env, spec);
 
+    // 每一步之前都重新算余量：传一个"总预算"快照进去的话，前面几台各花掉
+    // 大半预算、最后一台又各自拿到一份新的 50 s，"整包不超过 1800 s"就不成立。
+    let remaining = || {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u64
+    };
+
     // git 源
     if let Some(source) = &spec.source
-        && let Err(reason) = sync_source(ctx, &server_root, source, budget_ms).await
+        && let Err(reason) = sync_source(ctx, &server_root, source, remaining()).await
     {
         entry.status = ServerStatus::Failed;
         entry.reason = Some(reason);
@@ -1011,8 +1034,18 @@ async fn provision_server(
 
     // install：顺序执行，第一条非 0 就停（后面的命令基本都依赖前一条的产物）。
     for argv in &spec.install {
+        let left = remaining();
+        if left == 0 {
+            entry.status = ServerStatus::Timeout;
+            entry.reason = Some(format!(
+                "整包安装预算 {}s 已用完，这台留到下次重跑",
+                PROVISION_BUDGET_MS / 1000
+            ));
+            entry.duration_ms = started.elapsed().as_millis() as u64;
+            return entry;
+        }
         let argv = ctx.paths.expand(argv, &server_root);
-        let timeout = budget_ms.min(INSTALL_TIMEOUT_MS);
+        let timeout = left.min(INSTALL_TIMEOUT_MS);
         match ctx.run(argv, &server_root, &env, timeout).await {
             Ok(result) if result.exit_code == 0 => {
                 entry.install_exit = Some(0);
@@ -1043,10 +1076,14 @@ async fn provision_server(
         }
     }
 
-    // start：幂等（pidfile 活着就不重启）。
-    for argv in &spec.start {
+    // start：每条命令一个 pidfile / 日志（`start` 是列表，一个 server 可以有多个
+    // 常驻进程）。`force`（更新、显式重跑）会先停旧的再起新的：旧进程跑的是上一版
+    // 的参数与目录，留着它等于"报告新版本、实际旧进程"。
+    for (index, argv) in spec.start.iter().enumerate() {
         let argv = ctx.paths.expand(argv, &server_root);
-        if let Err(reason) = start_detached(ctx, key, &argv, &server_root, &env).await {
+        if let Err(reason) =
+            start_detached(ctx, key, index, &argv, &server_root, &env, force, &secrets).await
+        {
             entry.status = ServerStatus::Failed;
             entry.reason = Some(reason);
             entry.duration_ms = started.elapsed().as_millis() as u64;
@@ -1137,31 +1174,22 @@ git -C "$repo" rev-parse HEAD
 async fn start_detached(
     ctx: &Ctx<'_>,
     key: &str,
+    index: usize,
     argv: &[String],
     cwd: &str,
     env: &BTreeMap<String, String>,
+    restart: bool,
+    secrets: &[String],
 ) -> Result<(), String> {
-    let pidfile = ctx.paths.pidfile(key);
-    let logfile = ctx.paths.logfile(key);
+    let pidfile = ctx.paths.pidfile(key, index);
+    let logfile = ctx.paths.logfile(key, index);
     // 幂等：pidfile 指向的进程还活着 ⇒ 不重启（重装插件不该打断正在跑的服务）。
-    let alive = ctx
-        .run(
-            vec![
-                "sh".to_owned(),
-                "-c".to_owned(),
-                "p=$(cat \"$1\" 2>/dev/null) || exit 1; [ -n \"$p\" ] || exit 1; kill -0 \"$p\" 2>/dev/null"
-                    .to_owned(),
-                "sh".to_owned(),
-                pidfile.clone(),
-            ],
-            &ctx.cwd,
-            &BTreeMap::new(),
-            15_000,
-        )
-        .await
-        .map(|result| result.exit_code == 0)
-        .unwrap_or(false);
-    if alive {
+    // `restart` 时反过来：先按进程组停掉旧的再起。**更新版本必须重启**——旧进程
+    // 还跑在上一版的参数上，`stage` 甚至已经把它的 ${PLUGIN_ROOT} 换掉了；不重启
+    // 会出现"报告写了新指纹 installed，跑的却是旧进程"，健康检查也照样过。
+    if restart {
+        stop_pidfile(ctx, &pidfile).await;
+    } else if is_alive(ctx, &pidfile).await {
         return Ok(());
     }
     let script = format!("{}/{}", ctx.paths.data, START_SCRIPT_REL);
@@ -1169,7 +1197,13 @@ async fn start_detached(
         .write_file(&script, START_SCRIPT, &SandboxPolicy::DangerFullAccess)
         .await
         .map_err(|err| format!("写启动脚本失败: {err}"))?;
-    let mut command = vec!["sh".to_owned(), script, cwd.to_owned(), logfile, pidfile];
+    let mut command = vec![
+        "sh".to_owned(),
+        script,
+        cwd.to_owned(),
+        logfile.clone(),
+        pidfile.clone(),
+    ];
     command.extend(argv.iter().cloned());
     let result = ctx
         .run(command, &ctx.cwd, env, 60_000)
@@ -1179,10 +1213,105 @@ async fn start_detached(
         return Err(format!(
             "启动失败（exit {}）: {}",
             result.exit_code,
-            tail_text(&result.stderr, &[])
+            tail_text(&result.stderr, secrets)
         ));
     }
-    Ok(())
+    // 启动脚本只负责 fork + 写 pid，`$!` 在子进程已经死了之后照样能写进去。
+    // 等一小会儿再问一次：入口不存在 / 缺参数时进程会立刻退出，这时必须报
+    // `failed`，不能报 `installed`（否则用户看到的是"装好了"、工具面里是空的）。
+    for _ in 0..START_SETTLE_CHECKS {
+        tokio::time::sleep(START_SETTLE_INTERVAL).await;
+        if is_alive(ctx, &pidfile).await {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "启动后进程立刻退出了（{}），看日志：{logfile}{}",
+        argv.first().cloned().unwrap_or_default(),
+        match read_log_tail(ctx, key, secrets).await {
+            Some(tail) if !tail.is_empty() => format!("\n{tail}"),
+            _ => String::new(),
+        }
+    ))
+}
+
+/// 停掉清单里已经没有的 server 的常驻进程。
+///
+/// 只在"换了版本、某台被删掉"时有活干；全新安装时 `data/run` 是空的，一次
+/// `sh` 就返回。名字从 pidfile 的 `<key>.<n>.pid` 里切出来，和本次要装的 key
+/// 集合比对——保留的那些一根手指都不碰（重装不该打断正在跑的服务）。
+async fn reap_removed(ctx: &Ctx<'_>, specs: &[(String, ServerSandboxSpec)]) {
+    let keep = specs
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let run_dir = format!("{}/run", ctx.paths.data);
+    let _ = ctx
+        .run(
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "keep=\"$2\"; for f in \"$1\"/*.pid; do [ -f \"$f\" ] || continue; \
+                 base=$(basename \"$f\" .pid); name=${base%.*}; \
+                 case \"\n$keep\n\" in *\"\n$name\n\"*) continue;; esac; \
+                 p=$(cat \"$f\" 2>/dev/null); \
+                 [ -n \"$p\" ] && { kill -TERM -- \"-$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null || true; }; \
+                 rm -f \"$f\"; done; true"
+                    .to_owned(),
+                "sh".to_owned(),
+                run_dir,
+                keep,
+            ],
+            &ctx.cwd,
+            &BTreeMap::new(),
+            60_000,
+        )
+        .await;
+}
+
+/// pidfile 指向的进程是否还活着。
+async fn is_alive(ctx: &Ctx<'_>, pidfile: &str) -> bool {
+    ctx.run(
+        vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "p=$(cat \"$1\" 2>/dev/null) || exit 1; [ -n \"$p\" ] || exit 1; kill -0 \"$p\" 2>/dev/null"
+                .to_owned(),
+            "sh".to_owned(),
+            pidfile.to_owned(),
+        ],
+        &ctx.cwd,
+        &BTreeMap::new(),
+        15_000,
+    )
+    .await
+    .map(|result| result.exit_code == 0)
+    .unwrap_or(false)
+}
+
+/// 按**进程组**停掉 pidfile 记的那个进程。
+///
+/// `start` 用 `setsid` 起，所以 pid 就是 pgid；只 `kill` leader 会把子进程留在
+/// 原地继续占端口。`sh` 里 `kill -TERM -- -$p` 失败（不是组长）时退回单 pid。
+async fn stop_pidfile(ctx: &Ctx<'_>, pidfile: &str) {
+    let _ = ctx
+        .run(
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "p=$(cat \"$1\" 2>/dev/null) || exit 0; [ -n \"$p\" ] || exit 0; \
+                 kill -TERM -- \"-$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null || true; \
+                 rm -f \"$1\""
+                    .to_owned(),
+                "sh".to_owned(),
+                pidfile.to_owned(),
+            ],
+            &ctx.cwd,
+            &BTreeMap::new(),
+            30_000,
+        )
+        .await;
 }
 
 async fn wait_health(ctx: &Ctx<'_>, health: &HealthProbe) -> Result<String, String> {
@@ -1272,13 +1401,32 @@ async fn write_marker(ctx: &Ctx<'_>, report: &ProvisionReport) -> Result<(), Str
         .map_err(|err| format!("写 .provisioned 失败: {err}"))
 }
 
+/// 读某台 server 的日志尾巴。
+///
+/// 一个 server 可能有多个常驻进程（`logs/<key>.<n>.log`），所以这里把同前缀的
+/// 全部拼起来——出问题时真正有信息量的往往不是第 0 个进程的日志。
 async fn read_log_tail(ctx: &Ctx<'_>, key: &str, secrets: &[String]) -> Option<String> {
-    let path = ctx.paths.logfile(key);
-    let text = ctx
-        .exec
-        .read_file(&path, &SandboxPolicy::DangerFullAccess)
+    let logs_dir = format!("{}/logs", ctx.paths.data);
+    let prefix = format!("{key}.");
+    let result = ctx
+        .run(
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "for f in \"$1\"/\"$2\"*.log; do [ -f \"$f\" ] && { echo \"== $f\"; \
+                 tail -c 2048 \"$f\"; echo; }; done"
+                    .to_owned(),
+                "sh".to_owned(),
+                logs_dir,
+                prefix,
+            ],
+            &ctx.cwd,
+            &BTreeMap::new(),
+            30_000,
+        )
         .await
         .ok()?;
+    let text = result.stdout;
     let tail = tail_text(&text, secrets);
     (!tail.is_empty()).then_some(tail)
 }
@@ -1357,10 +1505,13 @@ fn validate_git_url(url: &str) -> Result<(), String> {
 ///
 /// 判据是**变量名像密钥且值有实质长度**：把 `PYTHONUNBUFFERED=1` 这类普通变量
 /// 也当秘密去 replace，会把日志里的数字全打成 `[secret]`。
+/// 够长、够像凭据的阈值。低于这个长度的值不参与脱敏替换。
+const MIN_SECRET_CHARS: usize = 6;
+
 fn secret_values(env: &BTreeMap<String, String>, spec: &ServerSandboxSpec) -> Vec<String> {
     let mut values: Vec<String> = env
         .iter()
-        .filter(|(key, value)| is_secret_key(key) && value.len() >= 6)
+        .filter(|(key, value)| is_secret_key(key) && value.chars().count() >= MIN_SECRET_CHARS)
         .map(|(_, value)| value.clone())
         .collect();
     // 声明里还是 `${vault:...}` 占位的（没解出来）不用抹，解出来的已经在上面的
@@ -1380,21 +1531,42 @@ fn is_secret_key(key: &str) -> bool {
 
 /// 日志尾巴：截到 [`LOG_TAIL_BYTES`]，并抹掉已知秘密值。
 fn tail_text(text: &str, secrets: &[String]) -> String {
-    let mut text = text.replace('\r', "\n");
-    let mut bytes: Vec<char> = text.chars().collect();
-    if bytes.len() > LOG_TAIL_BYTES {
-        text = bytes
-            .split_off(bytes.len() - LOG_TAIL_BYTES)
-            .into_iter()
-            .collect();
-    }
-    let mut text = text.trim().to_owned();
+    // **先脱敏，再截断。** 反过来的话，一个密钥如果正好被切在日志尾巴的边界上，
+    // 留下的是它的前半截——那仍然是一条可用的线索，而脱敏已经"做过了"。
+    let mut redacted = text.replace('\r', "\n");
     for secret in secrets {
-        if !secret.is_empty() {
-            text = text.replace(secret.as_str(), "[secret]");
+        // 太短的值（`1`、`on`、`true`）当密钥替换会把日志打得面目全非，而且
+        // 它们也不可能是真凭据。门槛与 `secret_values` 保持一致。
+        if secret.chars().count() >= MIN_SECRET_CHARS {
+            redacted = redacted.replace(secret.as_str(), "[secret]");
         }
     }
-    text
+    let chars: Vec<char> = redacted.chars().collect();
+    let kept: String = if chars.len() > LOG_TAIL_BYTES {
+        chars[chars.len() - LOG_TAIL_BYTES..].iter().collect()
+    } else {
+        redacted
+    };
+    kept.trim().to_owned()
+}
+
+/// 抹掉 URL 里的 userinfo（`https://user:token@host/repo` → `https://***@host/repo`）。
+///
+/// 私有源把凭据直接写在 URL 里很常见，而这些字符串会进落库的落地报告与日志。
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let Some((userinfo, host)) = rest.split_once('@') else {
+        return url.to_owned();
+    };
+    // 只有 userinfo 里带 `:` 或整段像凭据时才抹（`git@github.com:` 这类 SSH 写法
+    // 是用户名而不是密码，抹了反而看不出是哪个账号拉的）。
+    if userinfo.contains(':') || userinfo.len() > 32 {
+        format!("{scheme}://***@{host}")
+    } else {
+        url.to_owned()
+    }
 }
 
 /// 沙箱里没有结果时，从 stderr 猜一个 `error_kind`（对齐 store 的枚举取值）。
@@ -1443,6 +1615,14 @@ echo $! >"$pid"
 /// 发现脚本在 stdout 最后一行打的记号。公开是给契约测试用的：假执行面要能
 /// 造出"真脚本"的输出，而不是让测试自己猜一个字符串。
 pub const DISCOVER_MARKER: &str = "__ROOSTBOT_TOOLS__";
+
+/// `start` 之后隔多久确认一次子进程还在（以及确认几次）。
+///
+/// 启动脚本是"fork 完就返回"，父 shell 不会等子进程——入口不存在时 `$!` 照样
+/// 写得进去，进程却已经死了。等一小会儿再看一眼，能把"起来就退出"变成
+/// `failed` 而不是假的 `installed`。三次 × 500 ms 足够覆盖解释器启动崩溃。
+const START_SETTLE_CHECKS: usize = 3;
+const START_SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// 沙箱内的 `tools/list` 驱动脚本。
 ///
@@ -1536,6 +1716,15 @@ mod tests {
             self.state.lock().unwrap().commands.clone()
         }
 
+        /// 只看这一段之后发出的命令（force 重跑要区分"这次发了什么"）。
+        fn reset_commands(&self) {
+            self.state.lock().unwrap().commands.clear();
+        }
+
+        fn files(&self) -> BTreeMap<String, String> {
+            self.state.lock().unwrap().files.clone()
+        }
+
         fn file(&self, path: &str) -> Option<String> {
             self.state.lock().unwrap().files.get(path).cloned()
         }
@@ -1565,12 +1754,27 @@ mod tests {
                     break;
                 }
             }
+            // 启动脚本：真脚本是 `setsid nohup "$@" ... &; echo $! >"$pid"`。假的
+            // 这里只做它**可观察的后果**——把 pidfile 写出来，否则后面的
+            // "起来之后确认还活着"必然判死，测试也就测不到真实路径。
+            // 参数顺序见 `START_SCRIPT` 的调用点：sh <script> <cwd> <log> <pid> ..。
+            if joined.contains(START_SCRIPT_REL)
+                && let Some(pidfile) = request.command.get(4)
+            {
+                state.files.insert(pidfile.clone(), "4242".to_owned());
+            }
             // 幂等探活：真脚本先 `cat "$1"`（pidfile）再 `kill -0`。假文件系统
             // 里有这个 pidfile 就当进程活着——不然默认 exit 0 会让第一次启动
             // 就被"已经活着"短路掉，测的就不是要测的东西了。
             if joined.contains("kill -0") {
                 let pidfile = request.command.last().cloned().unwrap_or_default();
                 exit = i32::from(!state.files.contains_key(&pidfile));
+            }
+            // 停旧进程：真脚本会 `rm -f "$1"`，假的跟着删，免得"停过了还活着"。
+            if joined.contains("kill -TERM")
+                && let Some(pidfile) = request.command.last().cloned()
+            {
+                state.files.remove(&pidfile);
             }
             // 探活：`exec 3<>/dev/tcp/...` 命中；前 N 次失败模拟启动中。
             if (joined.contains("/dev/tcp/") || joined.contains("curl -fsS"))
@@ -1695,8 +1899,8 @@ mod tests {
         assert_eq!(paths.root, "/ws/.roostbot/plugins/quant-mcp/root");
         assert_eq!(paths.data, "/ws/.roostbot/plugins/quant-mcp/data");
         assert_eq!(
-            paths.pidfile("news"),
-            "/ws/.roostbot/plugins/quant-mcp/data/run/news.pid"
+            paths.pidfile("news", 0),
+            "/ws/.roostbot/plugins/quant-mcp/data/run/news.0.pid"
         );
         let git = ServerSandboxSpec {
             source: Some(GitSource {
@@ -1895,10 +2099,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_is_idempotent_and_uses_positional_argv() {
+    async fn start_uses_positional_argv_and_reruns_without_force_are_free() {
         let no_secrets = BTreeMap::new();
         let sandbox = FakeSandbox::new();
-        // 第一次：pidfile 不存在 → 启动脚本；第二次（force）：pidfile 活着 → 跳过。
         let package = files(&[]);
         let run = |force: bool| ProvisionRequest {
             plugin: "demo",
@@ -1912,25 +2115,88 @@ mod tests {
             secrets: &no_secrets,
         };
         provision(&target(&sandbox), run(false)).await.unwrap();
-        let starts = sandbox
+        let starts = |sandbox: &FakeSandbox| {
+            sandbox
+                .commands()
+                .iter()
+                .filter(|argv| {
+                    argv.first().map(String::as_str) == Some("sh")
+                        && argv
+                            .get(1)
+                            .is_some_and(|script| script.ends_with(".start.sh"))
+                })
+                .count()
+        };
+        assert_eq!(starts(&sandbox), 1, "第一次要真的拉起");
+        // 位置参数：`sh <script> <cwd> <log> <pid> <argv..>`。这是"不把作者写的
+        // 参数拼进 shell"的唯一保证，改坏了就是命令注入。
+        let launched = sandbox
             .commands()
-            .iter()
-            .filter(|argv| {
-                argv.first().map(String::as_str) == Some("sh") && argv[1].ends_with(".start.sh")
+            .into_iter()
+            .find(|argv| {
+                argv.first().map(String::as_str) == Some("sh")
+                    && argv
+                        .get(1)
+                        .is_some_and(|script| script.ends_with(".start.sh"))
             })
-            .count();
-        assert_eq!(starts, 1, "第一次要真的拉起");
-        // pidfile 被脚本写过之后第二次不该重启。
-        sandbox.write("/ws/.roostbot/plugins/demo/data/run/news.pid", "1234\n");
-        provision(&target(&sandbox), run(true)).await.unwrap();
-        let starts = sandbox
-            .commands()
+            .expect("有启动命令");
+        assert_eq!(
+            launched[2], "/ws/.roostbot/plugins/demo/root",
+            "cwd 走位置参数（无 git 源时 SERVER_ROOT 就是包根）"
+        );
+        assert!(launched[3].ends_with("logs/news.0.log"), "{launched:?}");
+        assert!(launched[4].ends_with("run/news.0.pid"), "{launched:?}");
+        assert_eq!(&launched[5..], ["python3", "-m", "news_mcp"]);
+
+        // 不带 force 且指纹没变：`.provisioned` 直接短路，连命令都不发。
+        sandbox.reset_commands();
+        provision(&target(&sandbox), run(false)).await.unwrap();
+        assert_eq!(starts(&sandbox), 0, "同一份内容不该重跑");
+    }
+
+    #[tokio::test]
+    async fn force_restarts_the_managed_process() {
+        let no_secrets = BTreeMap::new();
+        let sandbox = FakeSandbox::new();
+        let package = files(&[]);
+        let servers = vec![(
+            "news".to_owned(),
+            spec(vec![], vec![vec!["python3", "-m", "news_mcp"]]),
+        )];
+        let run = || ProvisionRequest {
+            plugin: "demo",
+            content_hash: "sha256:abc",
+            files: &package,
+            servers: servers.clone(),
+            force: false,
+            secrets: &no_secrets,
+        };
+        provision(&target(&sandbox), run()).await.unwrap();
+        assert!(
+            sandbox
+                .files()
+                .contains_key("/ws/.roostbot/plugins/demo/data/run/news.0.pid"),
+            "启动脚本要留下 pidfile"
+        );
+        // force：旧进程跑的是上一版的参数与目录，必须先停再起——不然报告写的是
+        // 新指纹、跑的还是旧进程。
+        sandbox.reset_commands();
+        let mut forced = run();
+        forced.force = true;
+        provision(&target(&sandbox), forced).await.unwrap();
+        let commands = sandbox.commands();
+        let stop = commands
             .iter()
-            .filter(|argv| {
-                argv.first().map(String::as_str) == Some("sh") && argv[1].ends_with(".start.sh")
-            })
-            .count();
-        assert_eq!(starts, 1, "pidfile 指向的进程活着就不重启");
+            .position(|argv| argv.join(" ").contains("kill -TERM"));
+        let start = commands.iter().position(|argv| {
+            argv.first().map(String::as_str) == Some("sh")
+                && argv
+                    .get(1)
+                    .is_some_and(|script| script.ends_with(".start.sh"))
+        });
+        assert!(stop.is_some(), "force 要按进程组停旧的: {commands:?}");
+        assert!(start.is_some(), "force 要重新拉起: {commands:?}");
+        assert!(stop < start, "先停再起: {commands:?}");
     }
 
     #[test]

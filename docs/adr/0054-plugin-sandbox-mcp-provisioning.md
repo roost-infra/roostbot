@@ -83,8 +83,8 @@ local / docker / daytona 走同一条代码路径：
 |---|---|---|
 | stage | 把插件包树写进 `${PLUGIN_ROOT}`（远端走 `write_file`，本地直写） | `content_hash` |
 | source | `git clone --depth 1 [--branch rev]` / 已存在则 `fetch` + `reset --hard` | HEAD sha |
-| install | 顺序执行 `install` argv，单条 600 s、整包 1800 s 预算 | `.provisioned` 里的 `content_hash` |
-| start | `setsid` 后台启动，pidfile 落 `${PLUGIN_DATA}/run/<key>.pid`，日志 `${PLUGIN_DATA}/logs/<key>.log` | pidfile 存活 |
+| install | 顺序执行 `install` argv，单条 600 s、整包 1800 s **绝对截止时间**（每条命令前重算余量） | `.provisioned` 里的 `content_hash` |
+| start | 每条 `start` 命令一个 `setsid` 进程：pidfile `${PLUGIN_DATA}/run/<key>.<n>.pid`，日志 `${PLUGIN_DATA}/logs/<key>.<n>.log`；起完等 1.5 s 再确认子进程没退出 | pidfile 存活；`force` 时先按进程组停旧的再起 |
 | health | 轮询 tcp / http，直到 `timeout_s` | — |
 | discover | 沙箱内 `python3` 载入 `.agents/tools/mcp_client.py`，对该 server 跑一次 `tools/list` | 发现缓存指纹（ADR 0042） |
 
@@ -94,6 +94,20 @@ local / docker / daytona 走同一条代码路径：
 `.provisioned` 是 `${PLUGIN_ROOT}/.provisioned`（JSON，记 `content_hash` 与每个
 server 的终态）。指纹没变且没有 `force` ⇒ 整个流程短路，安装/重跑接近零成本
 （与 `mcp_overlay` 的 generation 指纹同一套心智模型）。
+
+三条与"进程"有关的硬规则，都是踩过才写下的：
+
+1. **`force`（更新、显式重跑）= 重启**。旧进程跑的是上一版的参数与目录，而
+   `stage` 已经把 `${PLUGIN_ROOT}` 换成新内容；不复用 pidfile 存活判据，会出现
+   "报告写新指纹、实际跑旧进程，健康检查还照样过"。
+2. **启动要复核**。启动脚本是 fork 完就返回，`$!` 在子进程已经死了之后照样写得进
+   pidfile——入口不存在时若不复核就会报 `installed`，而工具面里什么都没有。
+3. **清单里没有的 server 要被回收**。更新删掉一台时，`stage` 不会碰
+   `${PLUGIN_DATA}`（要保住用户的 venv），旧进程会一直占着端口而库里已不指向它。
+   落地前按 `run/*.pid` 与本次 key 集合比对，多的按进程组停掉。
+
+卸载方向相反：**先提交状态，再动不可逆的东西**。`delete_fan_out` + `delete_plugin`
+成功之后才拆沙箱目录——不然一次存储抖动会留下"插件还在列表里、数据已经没了"。
 
 ### 3. 数据面
 
@@ -143,8 +157,11 @@ server 的终态）。指纹没变且没有 `force` ⇒ 整个流程短路，安
 - 权限：安装/重跑要求 principal 是该插件 owner（`plugins.user_id`），与既有路由一致。
 - 秘密：`install` / `start` 的 `env` 里写的是 `env_refs` 名单（值走 vault），
   控制面只把**解析后的值**注入沙箱进程环境，不落库、不进报告、不进日志。
-- 日志尾部（每 server 末尾 4 KiB）落进 `provisioning`，供 UI 排错；写入前按
-  `[secret:…]` 规则脱敏。
+- 日志尾部（每 server 末尾 4 KiB）落进 `provisioning`，供 UI 排错。脱敏用**实际
+  解析出来的 secret 值**（≥6 字符）替换成 `[secret]`，而且**先脱敏再截断**：反过来
+  的话，被切在边界上的半截密钥会原样留下。
+- 报告里的 `source` 是**抹掉 userinfo 的** git URL（`https://***@host/repo`）：
+  私有源常把 token 写在 URL 里，而报告会落库、会进 API 响应。
 - `placement: "sandbox"` 的 HTTP 条目**不在安装期做控制面探活**：它声明的回环是
   沙箱里的回环，控制面去探 `127.0.0.1:<port>` 等于问宿主机上同端口的陌生服务
   （还可能把用户凭据发给它）。这类条目在 `report.probes` 里记 `skipped`，握手在
