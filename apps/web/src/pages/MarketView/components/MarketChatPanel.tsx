@@ -494,6 +494,10 @@ function ChatBody(props: ChatBodyProps): React.ReactElement {
           name: 'chart-annotation',
           instruction: sym ? marketViewAnnotationContext(sym, tf) : undefined,
         },
+        // A market-side question is equity research, not a quote lookup:
+        // inject the same workflow dsalpa's equity-research skill describes
+        // (portfolio/prior coverage → news → prices → valuation → note).
+        ...(sym ? [{ type: 'skills', name: 'equity-research' }] : []),
       ];
 
       // Skill contexts from typed slash commands (mirrors ChatView). Skip a

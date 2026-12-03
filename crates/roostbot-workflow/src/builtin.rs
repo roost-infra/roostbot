@@ -24,6 +24,10 @@ pub const BUILTIN_WORKFLOWS: &[BuiltinWorkflow] = &[
         name: "filing-risk-sweep",
         json: include_str!("../../../assets/workflows/filing-risk-sweep.json"),
     },
+    BuiltinWorkflow {
+        name: "stock-analysis",
+        json: include_str!("../../../assets/workflows/stock-analysis.json"),
+    },
 ];
 
 /// 内置名字（按声明顺序）。
