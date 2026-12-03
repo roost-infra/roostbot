@@ -633,7 +633,9 @@ impl Tool for CreateRoom {
     fn spec(&self) -> ToolSpec {
         ToolSpec::from_schema::<CreateRoomArgs>(
             CREATE_ROOM_TOOL,
-            "创建一个 bot 群聊房间（至少一个成员）。members 用逗号分隔 bot name 或 id；先用 list_bots 找成员。",
+            "创建一个 bot 群聊房间（至少一个成员）。members 用逗号分隔 bot name 或 id；先用 list_bots 找成员。\
+             返回 room_id 和房间的 thread_id；read_room / post_to_room 只能在该房间线程里调用，\
+             不要在当前父线程调用。",
         )
     }
 
@@ -683,7 +685,16 @@ impl Tool for CreateRoom {
             .map_err(|e| ToolError::Failed(e.to_string()))?;
         let body: Value =
             serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({"status": status.as_u16()}));
-        Ok(out(body, "已创建房间"))
+        let preview = match (
+            body.get("room_id").and_then(Value::as_str),
+            body.get("thread_id").and_then(Value::as_str),
+        ) {
+            (Some(room_id), Some(thread_id)) => format!(
+                "已创建房间 room_id={room_id} thread_id={thread_id}；后续房间操作需进入该房间线程"
+            ),
+            _ => "已创建房间；后续房间操作需进入该房间线程".to_owned(),
+        };
+        Ok(out(body, preview))
     }
 }
 
