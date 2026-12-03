@@ -42,7 +42,31 @@ envelope and are absent from the model surface otherwise.
 Ginlix/FMP rows are normalized to the `{as_of, stale, source, snapshots|data}`
 envelope before entering the tools.
 
+## News chain
+
+`news_chain.rs` implements dsalpa's order:
+
+```text
+astock (ROOSTBOT_ASTOCK_NEWS_URL, optional)
+  → ginlix-data
+  → FMP
+  → yfinance
+```
+
+Each source is normalized to `NewsFeed`; a failing source falls through, and
+the first non-empty feed wins. `yfinance` needs no key, so the news tool is
+available even without the paid sources.
+
+## Yfinance provider
+
+`YfinanceProvider` uses Yahoo's public chart/search endpoints:
+
+- `/v8/finance/chart/{symbol}` for snapshots and daily bars;
+- `/v1/finance/search` for news.
+
+It is the last US quote/daily fallback before the native chain.
+
 ## Next
 
-1. Add news and yfinance parity.
-2. Add focused contract tests against recorded ginlix/FMP fixtures.
+1. Add focused contract tests against recorded ginlix/FMP/yfinance fixtures.
+2. Route A-share news through ginlix/tushare when `GINLIX_DATA_URL` is present.

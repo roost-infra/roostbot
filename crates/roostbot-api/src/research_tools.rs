@@ -96,8 +96,11 @@ pub(crate) fn attach(
         }
     }
 
-    // 新闻只有外部代理一条数据面（原生行情 provider 不提供新闻），未配置就不注册。
-    if state.settings.market_base_url.is_some() {
+    // 新闻优先走 dsalpa 对齐链（astock → ginlix → fmp → yfinance）；
+    // 没有外部源时才回退到旧的市场代理 /api/v1/news。
+    if let Some(chain) = crate::news_chain::ChainNews::from_env() {
+        deps = deps.with_news(Arc::new(chain));
+    } else if state.settings.market_base_url.is_some() {
         deps = deps.with_news(Arc::new(ProxyNews {
             state: state.clone(),
         }));

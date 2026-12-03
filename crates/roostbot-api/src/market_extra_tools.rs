@@ -19,14 +19,14 @@ use serde_json::Value;
 pub const GET_OPTIONS_CHAIN_TOOL: &str = "get_options_chain";
 pub const SCREEN_STOCKS_TOOL: &str = "screen_stocks";
 
-fn ginlix() -> Option<Arc<GinlixDataProvider>> {
+pub(crate) fn ginlix_provider() -> Option<Arc<GinlixDataProvider>> {
     static PROVIDER: OnceLock<Option<Arc<GinlixDataProvider>>> = OnceLock::new();
     PROVIDER
         .get_or_init(|| GinlixDataProvider::from_env().map(Arc::new))
         .clone()
 }
 
-fn fmp() -> Option<Arc<FmpProvider>> {
+pub(crate) fn fmp_provider() -> Option<Arc<FmpProvider>> {
     static PROVIDER: OnceLock<Option<Arc<FmpProvider>>> = OnceLock::new();
     PROVIDER
         .get_or_init(|| FmpProvider::from_env().map(Arc::new))
@@ -36,13 +36,20 @@ fn fmp() -> Option<Arc<FmpProvider>> {
 /// Register only the tools whose source is configured. Call after the market
 /// tools so a deployment without ginlix/FMP keeps exactly its old surface.
 pub(crate) fn attach(registry: ToolRegistry) -> ToolRegistry {
-    if let Some(provider) = ginlix() {
+    if let Some(provider) = ginlix_provider() {
         registry.register(Arc::new(GetOptionsChain { provider }));
     }
-    if let Some(provider) = fmp() {
+    if let Some(provider) = fmp_provider() {
         registry.register(Arc::new(ScreenStocks { provider }));
     }
     registry
+}
+
+pub(crate) fn yfinance_provider() -> Arc<roostbot_market::yfinance::YfinanceProvider> {
+    static PROVIDER: OnceLock<Arc<roostbot_market::yfinance::YfinanceProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| Arc::new(roostbot_market::yfinance::YfinanceProvider::from_env()))
+        .clone()
 }
 
 fn output(value: Value, preview: impl Into<String>) -> ToolOutput {

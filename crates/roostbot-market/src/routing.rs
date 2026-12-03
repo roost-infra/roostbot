@@ -24,6 +24,7 @@ pub struct RoutedMarketProvider {
     native: Arc<dyn MarketProvider>,
     ginlix: Option<GinlixDataProvider>,
     fmp: Option<FmpProvider>,
+    yfinance: Option<crate::yfinance::YfinanceProvider>,
 }
 
 impl fmt::Debug for RoutedMarketProvider {
@@ -31,6 +32,7 @@ impl fmt::Debug for RoutedMarketProvider {
         f.debug_struct("RoutedMarketProvider")
             .field("ginlix", &self.ginlix.is_some())
             .field("fmp", &self.fmp.is_some())
+            .field("yfinance", &self.yfinance.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -41,11 +43,13 @@ impl RoutedMarketProvider {
         native: Arc<dyn MarketProvider>,
         ginlix: Option<GinlixDataProvider>,
         fmp: Option<FmpProvider>,
+        yfinance: Option<crate::yfinance::YfinanceProvider>,
     ) -> Self {
         Self {
             native,
             ginlix,
             fmp,
+            yfinance,
         }
     }
 
@@ -56,12 +60,13 @@ impl RoutedMarketProvider {
             native,
             GinlixDataProvider::from_env(),
             FmpProvider::from_env(),
+            Some(crate::yfinance::YfinanceProvider::from_env()),
         )
     }
 
     #[must_use]
     pub fn has_parity_sources(&self) -> bool {
-        self.ginlix.is_some() || self.fmp.is_some()
+        self.ginlix.is_some() || self.fmp.is_some() || self.yfinance.is_some()
     }
 
     #[allow(clippy::case_sensitive_file_extension_comparisons)]
@@ -358,7 +363,7 @@ mod tests {
             },
             fake,
         );
-        let routed = RoutedMarketProvider::new(Arc::new(Native), Some(ginlix), None);
+        let routed = RoutedMarketProvider::new(Arc::new(Native), Some(ginlix), None, None);
         let value = routed
             .snapshots(SnapshotKind::Stocks, &["AAPL".to_owned()])
             .await
@@ -369,7 +374,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_share_snapshots_stay_on_native() {
-        let routed = RoutedMarketProvider::new(Arc::new(Native), None, None);
+        let routed = RoutedMarketProvider::new(Arc::new(Native), None, None, None);
         let value = routed
             .snapshots(SnapshotKind::Stocks, &["600519.SH".to_owned()])
             .await
