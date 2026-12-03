@@ -711,6 +711,25 @@ describe('MarketChatPanel', () => {
     expect(api.offloadThread).toHaveBeenCalledWith('thread-xyz');
   });
 
+  it('sends the file-first stock-analysis contract from the Analyze button', () => {
+    h.handleSendMessage.mockClear();
+    renderPanel();
+
+    fireEvent.click(screen.getByRole('button', { name: /Analyze|一键分析/i }));
+
+    expect(h.handleSendMessage).toHaveBeenCalledTimes(1);
+    const [message, contexts] = h.handleSendMessage.mock.calls[0] as [
+      string,
+      Array<Record<string, unknown>>,
+    ];
+    expect(message).toContain('stock-analysis');
+    expect(message).toContain('AAPL');
+    expect(message).toContain('report.md');
+    expect(contexts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'skills', name: 'equity-research' }),
+    ]));
+  });
+
   it('forwards typed slash commands as skill + subagent contexts on send', () => {
     renderPanel();
     const onSend = ci.props!.onSend as OnSend;

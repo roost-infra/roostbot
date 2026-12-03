@@ -788,7 +788,6 @@
         "notConfigured": "No market upstream",
         "notConfiguredHint": "This server has no market data provider configured."
       },
-
       "ashareBreadth": {
         "title": "Market Breadth",
         "description": "Advance / decline, limit-up and limit-down, and the 13-bucket distribution.",
@@ -5042,7 +5041,10 @@
       "defaultPlaceholder": "What would you like to know?",
       "returnToChat": "Return to Chat",
       "openInChat": "Open in Chat",
-      "askStockPlaceholder": "Ask about this stock..."
+      "askStockPlaceholder": "Ask about this stock...",
+      "analyze": "Analyze",
+      "analyzeTitle": "Run the file-first stock analysis workflow",
+      "analyzePrompt": "Use the stock-analysis workflow to analyze {{symbol}}. Create a task directory, write report.md with every number sourced and stamped as-of, update agent.md, and publish the report as an artifact."
     },
     "chart": {
       "clearAnnotations": "Clear",

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useNavigate, useSearchParams } from 'react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, RefreshCw, MessageSquare } from 'lucide-react';
+import { ArrowLeft, RefreshCw, MessageSquare, Sparkles } from 'lucide-react';
 import { queryKeys } from '@/lib/queryKeys';
 import { ErrorBanner } from '@/components/ui/error-banner';
 import { Loader } from '@/components/ui/loader';
@@ -748,6 +748,22 @@ function ChatBody(props: ChatBodyProps): React.ReactElement {
     });
   }, [navigate, threadId, activeWorkspaceId]);
 
+  // One-click analysis: the reader should not have to type a prompt contract
+  // to get the file-first workflow. The send still carries the same
+  // equity-research skill; the text points the model at stock-analysis and the
+  // report/agent.md contract.
+  const handleAnalyze = useCallback(() => {
+    if (!symbol || isLoading) return;
+    handleSend({
+      message: t('marketView.chatPanel.analyzePrompt', { symbol }),
+      text: t('marketView.chatPanel.analyzePrompt', { symbol }),
+      mentions: [],
+      files: [],
+      commands: [],
+      modelOptions: { model: null, reasoningEffort: null, fastMode: null },
+    });
+  }, [symbol, isLoading, handleSend, t]);
+
   // Shared styling for the header's right-hand action chip.
   const headerBtnStyle: React.CSSProperties = {
     display: 'flex',
@@ -811,6 +827,23 @@ function ChatBody(props: ChatBodyProps): React.ReactElement {
           onSelectThread={onSelectThread}
           onStartNewChat={onStartNewChat}
         />
+        <button
+          type="button"
+          onClick={handleAnalyze}
+          disabled={!symbol || isLoading || !activeWorkspaceId}
+          title={t('marketView.chatPanel.analyzeTitle')}
+          style={{
+            ...headerBtnStyle,
+            opacity: !symbol || isLoading || !activeWorkspaceId ? 0.5 : 1,
+            color: 'var(--color-accent)',
+            borderColor: 'var(--color-border-elevated)',
+          }}
+          onMouseEnter={headerBtnHover}
+          onMouseLeave={headerBtnLeave}
+        >
+          <Sparkles style={{ width: 13, height: 13 }} />
+          {t('marketView.chatPanel.analyze')}
+        </button>
         {canOpenInChat ? (
           <button
             type="button"
