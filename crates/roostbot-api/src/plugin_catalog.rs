@@ -59,6 +59,7 @@ pub const PACK_SOURCES: &[(&str, &str)] = &[
     ("sec-filings", manifest!("sec-filings")),
     ("trading-desk", manifest!("trading-desk")),
     ("yfinance", manifest!("yfinance")),
+    ("quant-mcp", manifest!("quant-mcp")),
 ];
 
 /// `assets/plugins/<pack>/README.md`（9 个包都有）。
@@ -73,7 +74,7 @@ macro_rules! readme {
     };
 }
 
-/// `assets/mcp/<pack>.json`（只有 5 个数据包有 MCP server）。
+/// `assets/mcp/<pack>.json`（只有 6 个包有 MCP server）。
 macro_rules! mcp_manifest {
     ($pack:literal) => {
         include_str!(concat!(
@@ -163,6 +164,13 @@ pub const BUNDLED_PLUGINS: &[BundledPlugin] = &[
         manifest: manifest!("yfinance"),
         readme: readme!("yfinance"),
         mcp: Some(mcp_manifest!("yfinance")),
+    },
+    BundledPlugin {
+        dir: "quant-mcp",
+        name: "quant-mcp",
+        manifest: manifest!("quant-mcp"),
+        readme: readme!("quant-mcp"),
+        mcp: Some(mcp_manifest!("quant-mcp")),
     },
 ];
 
@@ -263,6 +271,7 @@ pub fn category_of(pack: &str) -> Option<&'static str> {
         "langalpha_research" => Some("research"),
         "langalpha_deliverables" => Some("reporting"),
         "trading-desk" => Some("trading"),
+        "quant-mcp" => Some("research"),
         _ => None,
     }
 }
@@ -553,11 +562,11 @@ mod tests {
 
     /// 1) 9 个包全部出现。
     #[test]
-    fn catalog_has_nine_entries() {
+    fn catalog_has_ten_entries() {
         let entries = entries().expect("内置目录必须可解析");
-        assert_eq!(entries.len(), 9);
+        assert_eq!(entries.len(), 10);
         let names: HashSet<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(names.len(), 9, "插件名必须唯一: {names:?}");
+        assert_eq!(names.len(), 10, "插件名必须唯一: {names:?}");
         assert!(names.contains("a-share"));
         assert!(names.contains("alternative-data"));
         assert!(names.contains("langalpha-market-data"));
@@ -619,7 +628,7 @@ mod tests {
     ///     manifest 名字与目录表一致，MCP server 数与预设逐项一致。
     #[test]
     fn bundled_packages_assemble_and_validate() {
-        assert_eq!(BUNDLED_PLUGINS.len(), 9);
+        assert_eq!(BUNDLED_PLUGINS.len(), 10);
         let mut mcp_packs = 0;
         for entry in entries().expect("内置目录必须可解析") {
             if entry.source != "bundled" {
@@ -650,7 +659,7 @@ mod tests {
                 assert!(package.mcp_document.is_none());
             }
         }
-        assert_eq!(mcp_packs, 5, "带 MCP 预设的包应有 5 个");
+        assert_eq!(mcp_packs, 6, "带 MCP 预设的包应有 6 个");
     }
 
     /// 3c) `{pack}` 同时接受规范名与资产目录名。
@@ -729,7 +738,7 @@ mod tests {
             response["source"], "bundled",
             "source 从 static 改为 bundled"
         );
-        assert_eq!(response["entries"].as_array().map(Vec::len), Some(9));
+        assert_eq!(response["entries"].as_array().map(Vec::len), Some(10));
         assert!(
             response.get("plugins").is_none(),
             "前端读 entries；旧 plugins 键已废弃"
@@ -794,6 +803,6 @@ mod tests {
                 entry.name
             );
         }
-        assert_eq!(preset_packs, 5, "带 mcp.json 的包应有 5 个");
+        assert_eq!(preset_packs, 6, "带 mcp.json 的包应有 6 个");
     }
 }

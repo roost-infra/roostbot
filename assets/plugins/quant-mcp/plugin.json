@@ -1,0 +1,84 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "quant-mcp",
+  "version": "1.0.0",
+  "description": "JingxuanC 的量化 MCP 工具集：A 股全维数据、美股宏观舆情、新闻链路、因果分析、因果链推演、因子挖掘、K 线预测、缠论、微信、因果记忆与工作区锚点。",
+  "author": {
+    "name": "JingxuanC",
+    "url": "https://github.com/JingxuanC"
+  },
+  "homepage": "https://github.com/JingxuanC",
+  "repository": "https://github.com/JingxuanC",
+  "license": "MIT",
+  "keywords": [
+    "quant",
+    "a-share",
+    "mcp",
+    "news",
+    "causal",
+    "factor",
+    "kronos",
+    "chanlun"
+  ],
+  "extensions": {
+    "ai.langalpha": {
+      "servers": {
+        "astock": {
+          "description": "A 股全维数据：行情、资金流、涨停打板、龙虎榜、财报 F10、研报、期权",
+          "instruction": "A 股数据优先用它。先看工具名再调用；批量行情用 get_a_realtime，历史用 get_a_hist，涨停/龙虎榜/资金流按域取。需要 license 时先配置 ROOSTBOT_ASTOCK_MCP_URL 指向已启动的服务。",
+          "tool_exposure_mode": "summary"
+        },
+        "global": {
+          "description": "美股 + 宏观舆情：yfinance、FRED、Reddit、StockTwits、Polymarket",
+          "instruction": "美股行情/财报、FRED 宏观、舆情与预测市场用它。FRED 相关工具需要 FRED_API_KEY。",
+          "tool_exposure_mode": "summary"
+        },
+        "news": {
+          "description": "A 股新闻链路：六源采集、SimHash 去重、事件分类、SQLite 落库",
+          "instruction": "新闻雷达和事件发现先用 news；先 collect_raw，再查事件/文章。不要用记忆里的新闻替代它。",
+          "tool_exposure_mode": "summary"
+        },
+        "causal": {
+          "description": "A 股因果分析：事件研究、反事实、因果图学习、CATE",
+          "instruction": "做事件影响、CAR、反事实、因果图时用它；输入 K 线由调用方提供，不要把计算当新闻。",
+          "tool_exposure_mode": "summary"
+        },
+        "causal-chain": {
+          "description": "A 股因果链推演：事件↔标的匹配、CAR、图谱传播、反驳评级",
+          "instruction": "需要“事件会影响谁、传导几跳”时用它；它不抓行情，K 线由调用方传入。",
+          "tool_exposure_mode": "summary"
+        },
+        "factor-miner": {
+          "description": "A 股因子挖掘：沙箱执行、qlib 回测、OOS 准入、日频计算",
+          "instruction": "因子研究/回测/上线检查用它；重任务走异步 job_status。需要 qlib、Redis 和 license。",
+          "tool_exposure_mode": "summary"
+        },
+        "kronos": {
+          "description": "K 线时序基础模型：零样本 OHLCV 预测、交易信号、批量异步",
+          "instruction": "需要未来 K 线概率路径时用它；输出是模型预测，不是事实，必须带 disclaimer。",
+          "tool_exposure_mode": "summary"
+        },
+        "chanlun": {
+          "description": "A 股 60min 缠论二买：结构、回测、扫描、跟单卡",
+          "instruction": "缠论结构/二买/回测用它；先 data_health，数据未 bootstrap 时不要假装有结论。",
+          "tool_exposure_mode": "summary"
+        },
+        "wechat": {
+          "description": "微信 Bot 连接：扫码绑定、收发消息、最近消息",
+          "instruction": "用户明确要发微信/读微信时用它；先 wechat_bind_status，未绑定就返回二维码让用户扫。",
+          "tool_exposure_mode": "summary"
+        },
+        "causal-memory": {
+          "description": "因果记忆：决策→结果、事实、时间、反事实",
+          "instruction": "跨会话记住交易/研究判断时用它；先检索再写，不要把一次性读数写进长期记忆。",
+          "tool_exposure_mode": "summary"
+        },
+        "anchor": {
+          "description": "工作区锚点：Session Tree、决策、证据、handoff packet（只读 MCP）",
+          "instruction": "跨会话恢复任务结构时用它；它是只读的，写入通过 anchor CLI。",
+          "tool_exposure_mode": "summary"
+        }
+      }
+    }
+  }
+}
