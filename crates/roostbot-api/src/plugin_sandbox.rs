@@ -502,7 +502,7 @@ pub async fn provision(
     //    `mkdir` 失败几乎只可能是"这个部署没有沙箱"或"机器没起来"。
     if let Err(err) = ensure_dirs(&ctx).await {
         return Ok(ProvisionReport::unavailable(
-            &request.content_hash,
+            request.content_hash,
             &ctx.paths.root,
             &err,
         ));
@@ -512,7 +512,7 @@ pub async fn provision(
     //    的 install 命令读到（`data/` 保留，那是用户的 venv 与模型缓存）。
     if let Err(err) = stage(&ctx, request.files).await {
         return Ok(ProvisionReport::unavailable(
-            &request.content_hash,
+            request.content_hash,
             &ctx.paths.root,
             &format!("暂存插件包失败: {err}"),
         ));
@@ -896,59 +896,51 @@ async fn stage(ctx: &Ctx<'_>, files: &PackageFiles) -> Result<(), String> {
         };
         let dest = join_root(&root, &relative);
         let policy = SandboxPolicy::DangerFullAccess;
-        match std::str::from_utf8(bytes) {
-            Ok(text) => {
-                if let Some((parent, _)) = dest.rsplit_once('/')
-                    && created.insert(parent.to_owned())
-                {
-                    mkdir(ctx, parent).await?;
-                }
-                ctx.exec
-                    .write_file(&dest, text, &policy)
-                    .await
-                    .map_err(|err| format!("写 {relative} 失败: {err}"))?;
-            }
-            Err(_) => {
-                // 二进制文件：`write_file` 只吃 `&str`，所以先写 base64 再在沙箱里
-                // 解码。用位置参数传路径，避免把用户文件名拼进 shell 语法。
-                if let Some((parent, _)) = dest.rsplit_once('/')
-                    && created.insert(parent.to_owned())
-                {
-                    mkdir(ctx, parent).await?;
-                }
-                let staged = format!("{dest}.b64");
-                let encoded = {
-                    use base64::Engine as _;
-                    base64::engine::general_purpose::STANDARD.encode(bytes)
-                };
-                ctx.exec
-                    .write_file(&staged, &encoded, &policy)
-                    .await
-                    .map_err(|err| format!("写 {relative}.b64 失败: {err}"))?;
-                let decoded = ctx
-                    .run(
-                        vec![
-                            "sh".to_owned(),
-                            "-c".to_owned(),
-                            "base64 -d \"$1\" > \"$2\" && rm -f \"$1\"".to_owned(),
-                            "sh".to_owned(),
-                            staged.clone(),
-                            dest.clone(),
-                        ],
-                        &ctx.cwd,
-                        &BTreeMap::new(),
-                        60_000,
-                    )
-                    .await
-                    .map_err(|err| format!("解码 {relative} 失败: {err}"))?;
-                if decoded.exit_code != 0 {
-                    return Err(format!(
-                        "解码 {relative} 失败（exit {}）: {}",
-                        decoded.exit_code,
-                        tail_text(&decoded.stderr, &[])
-                    ));
-                }
-            }
+        if let Some((parent, _)) = dest.rsplit_once('/')
+            && created.insert(parent.to_owned())
+        {
+            mkdir(ctx, parent).await?;
+        }
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            ctx.exec
+                .write_file(&dest, text, &policy)
+                .await
+                .map_err(|err| format!("写 {relative} 失败: {err}"))?;
+            continue;
+        }
+        // 二进制文件：`write_file` 只吃 `&str`，所以先写 base64 再在沙箱里
+        // 解码。用位置参数传路径，避免把用户文件名拼进 shell 语法。
+        let staged = format!("{dest}.b64");
+        let encoded = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        ctx.exec
+            .write_file(&staged, &encoded, &policy)
+            .await
+            .map_err(|err| format!("写 {relative}.b64 失败: {err}"))?;
+        let decoded = ctx
+            .run(
+                vec![
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    "base64 -d \"$1\" > \"$2\" && rm -f \"$1\"".to_owned(),
+                    "sh".to_owned(),
+                    staged.clone(),
+                    dest.clone(),
+                ],
+                &ctx.cwd,
+                &BTreeMap::new(),
+                60_000,
+            )
+            .await
+            .map_err(|err| format!("解码 {relative} 失败: {err}"))?;
+        if decoded.exit_code != 0 {
+            return Err(format!(
+                "解码 {relative} 失败（exit {}）: {}",
+                decoded.exit_code,
+                tail_text(&decoded.stderr, &[])
+            ));
         }
     }
     Ok(())
@@ -1008,13 +1000,13 @@ async fn provision_server(
     let secrets = secret_values(&env, spec);
 
     // git 源
-    if let Some(source) = &spec.source {
-        if let Err(reason) = sync_source(ctx, &server_root, source, budget_ms).await {
-            entry.status = ServerStatus::Failed;
-            entry.reason = Some(reason);
-            entry.duration_ms = started.elapsed().as_millis() as u64;
-            return entry;
-        }
+    if let Some(source) = &spec.source
+        && let Err(reason) = sync_source(ctx, &server_root, source, budget_ms).await
+    {
+        entry.status = ServerStatus::Failed;
+        entry.reason = Some(reason);
+        entry.duration_ms = started.elapsed().as_millis() as u64;
+        return entry;
     }
 
     // install：顺序执行，第一条非 0 就停（后面的命令基本都依赖前一条的产物）。
@@ -1581,16 +1573,20 @@ mod tests {
                 exit = i32::from(!state.files.contains_key(&pidfile));
             }
             // 探活：`exec 3<>/dev/tcp/...` 命中；前 N 次失败模拟启动中。
-            if joined.contains("/dev/tcp/") || joined.contains("curl -fsS") {
-                if state.health_misses > 0 {
-                    state.health_misses -= 1;
-                    exit = 1;
-                }
+            if (joined.contains("/dev/tcp/") || joined.contains("curl -fsS"))
+                && state.health_misses > 0
+            {
+                state.health_misses -= 1;
+                exit = 1;
             }
             Ok(ExecResult {
                 exit_code: exit,
                 stdout: String::new(),
-                stderr: (exit != 0).then(|| "boom".to_owned()).unwrap_or_default(),
+                stderr: if exit != 0 {
+                    "boom".to_owned()
+                } else {
+                    String::new()
+                },
                 duration_ms: 1,
                 denial: None,
             })
@@ -1641,7 +1637,7 @@ mod tests {
         }
     }
 
-    fn target<'a>(exec: &'a FakeSandbox) -> ProvisionTarget<'a> {
+    fn target(exec: &FakeSandbox) -> ProvisionTarget<'_> {
         ProvisionTarget {
             exec,
             cwd: "/ws".to_owned(),

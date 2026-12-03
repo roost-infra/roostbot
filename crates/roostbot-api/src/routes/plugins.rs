@@ -441,7 +441,7 @@ pub async fn provision_plugin(
     body: Option<Json<ProvisionBody>>,
 ) -> Result<Json<Value>, PluginError> {
     require_name(&name)?;
-    let force = body.map(|Json(body)| body.force).unwrap_or(false);
+    let force = body.is_some_and(|Json(body)| body.force);
     let report = plugin_fanout::reprovision(&state, &principal, &name, force).await?;
     let plugin = owned_plugin(&state, &principal.user_id, &name).await?;
     Ok(Json(json!({

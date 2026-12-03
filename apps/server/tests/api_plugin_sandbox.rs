@@ -118,7 +118,11 @@ impl ExecServer for FakeSandbox {
         Ok(ExecResult {
             exit_code: exit,
             stdout,
-            stderr: (exit != 0).then(|| "boom".to_owned()).unwrap_or_default(),
+            stderr: if exit != 0 {
+                "boom".to_owned()
+            } else {
+                String::new()
+            },
             duration_ms: 1,
             denial: None,
         })
@@ -183,6 +187,9 @@ impl Harness {
         Self::build(Some(sandbox))
     }
 
+    // `Option<Arc<..>>` 按值收是想要的形状（调用点可以 `Some(sandbox)` 直接给出去，
+    // 不用先借一次再 clone）；clippy 只看"函数体没消费"就会劝改成 `&`。
+    #[allow(clippy::needless_pass_by_value)]
     fn build(sandbox: Option<Arc<FakeSandbox>>) -> Self {
         let dir = tempfile::tempdir().expect("建临时 data_dir");
         let settings = Settings {
@@ -200,8 +207,8 @@ impl Harness {
             integrations: roostbot_core::IntegrationSettings::default(),
         };
         let mut builder = AppState::builder(settings, None);
-        if let Some(sandbox) = sandbox.as_ref() {
-            builder = builder.with_exec(sandbox.clone());
+        if let Some(sandbox) = sandbox {
+            builder = builder.with_exec(sandbox);
         }
         let state = builder.build();
         Self {
@@ -272,7 +279,7 @@ async fn body_json(response: Response) -> Value {
 }
 
 /// 一个带 `${PLUGIN_ROOT}` 文件 + 一条 sandbox 条目的插件包（zip）。
-fn plugin_zip(name: &str, sandbox_block: Value) -> Vec<u8> {
+fn plugin_zip(name: &str, sandbox_block: &Value) -> Vec<u8> {
     use std::io::Write as _;
     use zip::write::SimpleFileOptions;
 
@@ -326,7 +333,7 @@ fn sandbox_block() -> Value {
 
 async fn upload_plugin(app: &axum::Router, name: &str, sandbox_block: Value) -> Response {
     const BOUNDARY: &str = "----roostbot-adr0054";
-    let bytes = plugin_zip(name, sandbox_block);
+    let bytes = plugin_zip(name, &sandbox_block);
     let mut body = Vec::new();
     body.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
     body.extend_from_slice(
@@ -559,11 +566,7 @@ async fn one_failing_server_does_not_sink_the_plugin() {
         "安装不受落地结果牵连"
     );
     let body = body_json(response).await;
-    assert_eq!(
-        body["report"]["provisioning"]["status"], "failed",
-        "{}",
-        body
-    );
+    assert_eq!(body["report"]["provisioning"]["status"], "failed", "{body}");
     let server = &body["report"]["provisioning"]["servers"]["astock"];
     assert_eq!(server["status"], "failed", "{body}");
     assert_eq!(server["install_exit"], 1, "{body}");

@@ -447,7 +447,12 @@ fn stash_component(raw: &str) -> String {
             .collect();
     }
     // 空串与全点段：转义后仍然可读（`..` → `%2e%2e`），且不会碰撞。
-    raw.bytes().map(|byte| format!("%{byte:02x}")).collect()
+    raw.bytes().fold(String::new(), |mut out, byte| {
+        use std::fmt::Write as _;
+        // `write!` 到 String 不可能失败（`String` 的 `fmt::Write` 永远 Ok）。
+        let _ = write!(out, "%{byte:02x}");
+        out
+    })
 }
 
 /// 把包树写到控制面的 `<root>/plugin-packages/…` 下，返回落点目录。
@@ -2348,7 +2353,7 @@ mod tests {
             vec![0u8, 159, 146, 150, 255, 0],
         );
 
-        let dir = stash_package(&temp.path(), "user-alice", "pack", "sha256:abc123", &files)
+        let dir = stash_package(temp.path(), "user-alice", "pack", "sha256:abc123", &files)
             .expect("留存包树");
         assert!(
             dir.ends_with("sha256%3aabc123"),
@@ -2362,10 +2367,10 @@ mod tests {
         );
 
         let loaded =
-            load_package(&temp.path(), "user-alice", "pack", "sha256:abc123").expect("读回包树");
+            load_package(temp.path(), "user-alice", "pack", "sha256:abc123").expect("读回包树");
         assert_eq!(loaded, files);
 
-        let again = stash_package(&temp.path(), "user-alice", "pack", "sha256:abc123", &files)
+        let again = stash_package(temp.path(), "user-alice", "pack", "sha256:abc123", &files)
             .expect("重复留存");
         assert_eq!(again, dir, "同一份内容只留一次");
     }
@@ -2374,8 +2379,7 @@ mod tests {
     #[test]
     fn load_of_a_missing_stash_is_not_found() {
         let temp = tempfile::TempDir::new().expect("临时目录");
-        let err =
-            load_package(&temp.path(), "user-alice", "pack", "sha256:none").expect_err("没有");
+        let err = load_package(temp.path(), "user-alice", "pack", "sha256:none").expect_err("没有");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
@@ -2385,8 +2389,8 @@ mod tests {
         let temp = tempfile::TempDir::new().expect("临时目录");
         let mut files = PackageFiles::new();
         files.insert("plugin.json".to_owned(), b"{}".to_vec());
-        let dir = stash_package(&temp.path(), "../../etc", "../..", "sha256:x", &files)
-            .expect("留存包树");
+        let dir =
+            stash_package(temp.path(), "../../etc", "../..", "sha256:x", &files).expect("留存包树");
         assert!(
             dir.starts_with(temp.path().join(PACKAGE_STASH_DIR)),
             "落点必须在 data_dir 里: {}",
@@ -2407,17 +2411,17 @@ mod tests {
         let temp = tempfile::TempDir::new().expect("临时目录");
         let mut files = PackageFiles::new();
         files.insert("plugin.json".to_owned(), b"{}".to_vec());
-        let dir = stash_package(&temp.path(), "user-alice", "pack", "sha256:abc", &files)
+        let dir = stash_package(temp.path(), "user-alice", "pack", "sha256:abc", &files)
             .expect("留存包树");
 
         // Unix 允许文件名里带反斜杠；写回去会变成沙箱里的另一个路径。
         std::fs::write(dir.join("a\\b.txt"), b"x").expect("写脏文件");
-        let err = load_package(&temp.path(), "user-alice", "pack", "sha256:abc").expect_err("拒绝");
+        let err = load_package(temp.path(), "user-alice", "pack", "sha256:abc").expect_err("拒绝");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
         std::fs::remove_file(dir.join("a\\b.txt")).expect("清掉脏文件");
         assert!(
-            load_package(&temp.path(), "user-alice", "pack", "sha256:abc").is_ok(),
+            load_package(temp.path(), "user-alice", "pack", "sha256:abc").is_ok(),
             "清掉之后又能读了"
         );
     }
