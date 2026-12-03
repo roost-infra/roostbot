@@ -931,6 +931,9 @@ describe('ChatAgent API utilities', () => {
       );
       expect(item).toBeDefined();
       expect(item!.instruction).toBe(skillItem.instruction);
+      // The Rust route reads the top-level list; the context entry is still
+      // forwarded for the image-compatible path.
+      expect(body.skills).toEqual(['market-watch']);
     });
 
     // Our send names the thread, and the thread names the workspace, so neither
@@ -964,6 +967,7 @@ describe('ChatAgent API utilities', () => {
       const body = bodyOfLastSend();
       expect(body.market_watch).toBeUndefined();
       expect(body.additional_context).toBeUndefined();
+      expect(body.skills).toBeUndefined();
     });
   });
 

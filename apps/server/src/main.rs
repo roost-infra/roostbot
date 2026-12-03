@@ -225,6 +225,34 @@ async fn main() -> anyhow::Result<()> {
         Ok(woken) => tracing::info!(woken, "启动唤醒：已续跑等待子代理的父回合"),
         Err(err) => tracing::error!(error = %err, "启动唤醒 run_waits 失败（不阻拦启动）"),
     }
+    // API 侧兜底清扫：worker 的 run_reaper 用 15 分钟租约，纯 API 部署没有
+    // worker，而且 server 重启后旧 run 可能刚好在启动那一刻还有新鲜心跳。
+    // 每 60 秒用 120 秒租约再扫一次：正常心跳间隔 30 秒，120 秒没有心跳的
+    // running run 才收口；这样重启/崩溃后线程最多卡两分钟，而不是 15 分钟。
+    // 条件 UPDATE 幂等，多副本同时扫也不会重复收口。
+    let reaper_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match roostbot_api::run_lease::reap_stale_now(
+                &reaper_state,
+                roostbot_api::run_lease::RunLease::new(120, 30).lease(),
+            )
+            .await
+            {
+                Ok(reaped) if !reaped.is_empty() => {
+                    tracing::warn!(
+                        count = reaped.len(),
+                        "API 兜底清扫：收口无心跳的 running run"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => tracing::error!(error = %err, "API 兜底清扫 runs 失败（下轮重试）"),
+            }
+        }
+    });
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);
