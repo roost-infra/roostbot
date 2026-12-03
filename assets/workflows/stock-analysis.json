@@ -1,0 +1,47 @@
+{
+  "name": "stock-analysis",
+  "version": 1,
+  "description": "单只股票的完整研究流程：持仓/历史 → 新闻与公告 → 行情与财务 → 估值与风险 → 可发布研究笔记",
+  "params_schema": {
+    "type": "object",
+    "required": ["ticker"],
+    "properties": {
+      "ticker": {
+        "type": "string",
+        "description": "股票代码，如 AAPL / 600519.SH / 0700.HK",
+        "minLength": 1,
+        "maxLength": 32
+      }
+    }
+  },
+  "fail_fast": false,
+  "max_concurrency": 2,
+  "steps": [
+    {
+      "id": "evidence",
+      "type": "agent",
+      "subagent": "research",
+      "prompt": "研究 {{params.ticker}}，只收集有来源的证据，不做投资结论。\n\n按顺序：\n1. 用 portfolio 读持仓；没有持仓就写“未提供”，不要假设。\n2. 用 workspace_history / knowledge_search 找最近的相关报告或笔记，标明旧结论只是待验证假设。\n3. 用 news 和 web_search 收集最近的公司/行业事件，每条带来源和发布时间；搜索词不要包含持仓或画像。\n4. 用 get_quote / get_daily_prices / get_market_overview 取行情；用 get_company_overview / get_earnings 取可得财务；用 execute_code 计算收益、波动、回撤等派生数字。\n5. 输出一个“证据包”：每个数字带 symbol、周期、as_of、来源；缺失的数据明确写“未提供/未找到”。\n\n不要给目标价，不要给买卖建议。",
+      "output": "text",
+      "required": true
+    },
+    {
+      "id": "thesis",
+      "type": "agent",
+      "subagent": "equity-analyst",
+      "prompt": "基于下面的证据包，对 {{params.ticker}} 做单票研究判断。\n\n{{steps.evidence}}\n\n要求：\n- 先给结论，再给关键证据；事实、模型推导、判断分开写。\n- 估值只能用证据包里有的输入；不完整的输入说明限制，不要编造。\n- 给出 2-3 个“什么会推翻这个观点”的可验证条件。\n- 不给目标价、不给买卖指令。",
+      "output": "text",
+      "required": true,
+      "depends_on": ["evidence"]
+    },
+    {
+      "id": "note",
+      "type": "agent",
+      "subagent": "report-builder",
+      "prompt": "把 {{params.ticker}} 的研究写成一份可发布的中文研究笔记。\n\n证据包：\n{{steps.evidence}}\n\n判断：\n{{steps.thesis}}\n\n结构：结论 / 证据（claim | value | source + as-of）/ 业务与驱动 / 估值（方法与假设）/ 风险与反证条件 / 下一步观察点。\n用 html-report 技能生成 HTML，并调用 publish_artifact 发布；如果发布不可用，明确给出工作区文件路径。",
+      "output": "text",
+      "required": true,
+      "depends_on": ["evidence", "thesis"]
+    }
+  ]
+}

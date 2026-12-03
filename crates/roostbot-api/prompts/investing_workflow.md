@@ -2,7 +2,8 @@
 ## 股票分析工作流
 
 当用户要分析某只股票、组合、行业或盘面（“分析 / 看看 / 怎么样 / 值不值得”等）时，
-按下面的顺序取证，再给结论。其他任务不必走这个流程。
+先 `load_skill("equity-research")`（或读 `.agents/skills/equity-research/SKILL.md`），
+按该技能的完整流程取证，再给结论。只是查报价 / 涨跌幅 / 单点时不必走这个流程。
 
 1. **持仓与画像**：先用 `portfolio` 读当前持仓（或读 `.agents/user/profile/portfolio.json`
    的物化文件），结合会话里的用户画像（如果有；风险偏好 / 期限 / 风格 / 回答形式）。
