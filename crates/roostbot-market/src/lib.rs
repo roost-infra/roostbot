@@ -58,6 +58,7 @@ pub mod parse;
 // （ADR 0030 的 P1-A）。
 pub mod push2ex;
 pub mod quote;
+pub mod routing;
 pub mod secid;
 pub mod sina;
 pub(crate) mod symbols;
