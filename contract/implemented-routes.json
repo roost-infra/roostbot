@@ -1501,6 +1501,10 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/plugins/{name}/provision"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/plugins/{name}/sse-upgrades"
   },
   {
