@@ -64,6 +64,7 @@ pub mod sina;
 pub(crate) mod symbols;
 pub mod tencent;
 pub mod transport;
+pub mod yfinance;
 
 pub use clist::{RankField, RankOrder, SectorKind};
 pub use eastmoney::{EastmoneyConfig, EastmoneyProvider, ProviderHealth};

@@ -116,6 +116,15 @@ impl FmpProvider {
             .await
     }
 
+    /// Stock news. Raw FMP array; the API's news chain normalizes it.
+    pub async fn news(&self, symbols: Option<&str>, limit: u32) -> Result<Value, MarketError> {
+        let mut query = vec![("limit".to_owned(), limit.clamp(1, 50).to_string())];
+        if let Some(symbols) = symbols {
+            query.push(("symbols".to_owned(), symbols.to_owned()));
+        }
+        self.get_json_owned("/news/stock", query).await
+    }
+
     /// Snapshots normalized to the `MarketProvider` envelope.
     pub async fn snapshots_envelope(&self, symbols: &[String]) -> Result<Value, MarketError> {
         let raw = self.quote(symbols).await?;

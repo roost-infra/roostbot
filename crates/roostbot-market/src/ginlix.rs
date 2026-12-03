@@ -154,6 +154,16 @@ impl GinlixDataProvider {
         .await
     }
 
+    /// News feed for one ticker/keyword. Raw upstream JSON; the API's news
+    /// chain normalizes it into the `NewsFeed` shape.
+    pub async fn news(&self, ticker: Option<&str>, limit: u32) -> Result<Value, MarketError> {
+        let mut query = vec![("limit".to_owned(), limit.clamp(1, 50).to_string())];
+        if let Some(ticker) = ticker {
+            query.push(("ticker".to_owned(), ticker.to_owned()));
+        }
+        self.get_json_owned("/api/v1/data/news", query).await
+    }
+
     /// Snapshots normalized to the `MarketProvider` envelope consumed by the
     /// quote / market-overview tools: `{as_of, stale, source, snapshots, count}`.
     pub async fn snapshots_envelope(
