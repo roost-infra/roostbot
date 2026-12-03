@@ -17,22 +17,24 @@ valuation), `dcf-model` (intrinsic value), `earnings-analysis` (results), `trade
 
 ## Availability in this deployment
 
-**Tools that exist.** `portfolio`, `workspace_history`, `knowledge_search`,
-`read_file`, `list_dir`, `grep`, `news`, `web_search`, `get_quote`,
-`get_daily_prices`, `get_market_overview`, `get_company_overview`, `get_earnings`,
-`get_sec_filing` (US filers), `execute_code` (when the execution capability is on),
-`publish_artifact`, `load_skill`.
+**Core tools.** `portfolio`, `workspace_history`, `knowledge_search`,
+`read_file`, `write_file`, `list_dir`, `grep`, `news`, `web_search`, `web_fetch`,
+`get_quote`, `get_daily_prices`, `get_market_overview`, `get_company_overview`,
+`get_earnings`, `get_sec_filing` (US filers), `execute_code` (when the execution
+capability is on), `publish_artifact`, `load_skill`.
 
-**Capabilities that do not exist here.** There is no long-tail fundamentals /
-estimates / ownership / options MCP server: no `screen_stocks`, no
-`get_options_chain`, no `get_earnings_calendar`, and no page-fetch tool (web search
-returns snippets and links, not full pages). `get_sec_filing` covers 10-K / 10-Q /
-8-K for US SEC filers; non-US issuers need user-supplied documents or a market MCP.
-Do not call names this deployment lacks, do not rename an available tool into them,
-and do not imply data you were not given. When a valuation needs an input this
-deployment cannot source, say which input is missing, give the range the available
-evidence supports, and stop there — a bounded view is a result, a plausible-looking
-number standing in for a filing is not.
+**Conditional tools.** `get_options_chain` and `screen_stocks` are registered only
+when this deployment has the matching upstream (GINLIX / FMP). Use them when they
+appear in the tool list; when they do not, say which input is missing instead of
+renaming or inventing a substitute. `web_fetch` exists, but a fetched page is
+evidence only with its URL and date. `get_sec_filing` covers 10-K / 10-Q / 8-K for
+US SEC filers; non-US issuers need user-supplied documents or a market MCP.
+
+Do not call names this deployment lacks, do not rename an available tool into
+them, and do not imply data you were not given. When a valuation needs an input
+this deployment cannot source, say which input is missing, give the range the
+available evidence supports, and stop there — a bounded view is a result, a
+plausible-looking number standing in for a filing is not.
 
 ## Workflow
 
@@ -110,9 +112,13 @@ number standing in for a filing is not.
 
 - Keep fact, model-derived, and judgement visibly separate (`research-conventions`
   labels). Cite files, tools, URLs, and dates so a reader can retrace every number.
-- A saved report goes through the `html-report` skill. If `publish_artifact` is
-  available in this turn, publish it; otherwise write the file and report its path
-  so the parent agent can publish it. A short answer can stay in the thread.
+- **Persist the note before summarizing it.** Create a task directory
+  `<task_name>/` (e.g. `aapl_20261204/`) with the raw evidence in
+  `<task_name>/data/`, charts in `<task_name>/charts/`, and the note at
+  `<task_name>/report.md`. Append one line for it to the workspace's `agent.md`
+  index. Then link the report path in the chat and call `publish_artifact` when
+  it is available; the file panel opens the note beside the conversation. A
+  short answer can stay in the thread, but a research note is a file first.
   Follow the user's requested format.
 - If the bot's mandate is research-only, do not convert the note into a buy/sell
   call, a target price, or a return promise; frame it as evidence and scenarios.

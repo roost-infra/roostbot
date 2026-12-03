@@ -532,6 +532,16 @@ async fn session_runtime_context(
         }
     }
     if allows("workspace") {
+        // dsalpa's workspace index: a short `agent.md` at the root names the
+        // tasks and where their reports live. It is injected like a memory
+        // index — only the index, never the report bodies it points at.
+        if let Some(index) = read_memory_index(
+            thread_id,
+            &[("agent.md", root.join("agent.md"), root.clone())],
+            "工作区索引",
+        ) {
+            memory.push(index);
+        }
         let tier = state.stores.memory.workspace_root(&root);
         if let Some(index) = read_memory_index(
             thread_id,

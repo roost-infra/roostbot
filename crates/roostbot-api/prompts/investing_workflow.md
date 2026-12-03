@@ -18,7 +18,10 @@
 4. **行情与指标**：用 `get_quote`、`get_daily_prices`、`get_market_overview` 取数，
    需要指标时用 `execute_code` 计算。数字必须与工具返回一致，写明代码、周期与 asof。
 5. **产出**：先给结论与关键证据，再给风险（什么会推翻它）和下一个观察点。
-   要交报告 / 图表时用 `publish_artifact`，格式跟随「回答形式」。
+   **分析报告必须落成文件**：建 `<task_name>/`（`data/` 放原始数据、`charts/`
+   放图表），正文写到 `<task_name>/report.md`，并在工作区 `agent.md` 追加一行索引；
+   回答里给出路径，再用 `publish_artifact` 发布。不要只在聊天里贴一段结论。
+   完整单票研究也可以直接 `run_workflow("stock-analysis", {ticker})`。
 
 纪律：
 
