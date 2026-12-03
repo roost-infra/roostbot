@@ -380,6 +380,20 @@ export function useRoomStream(roomId: string | null, lastSeq: number, enabled = 
           setLiveRoom((current) => (current === roomId ? null : current));
           if (closed) return;
           const status = streamStatus(error);
+          // ``no_active_round`` is not a broken room: a room that has never
+          // been spoken in has no run to tail. Keep polling quietly so the
+          // first round opens the stream without a red "stopped" banner.
+          if (
+            status === 404
+            && error instanceof Error
+            && error.message.includes('no_active_round')
+          ) {
+            setConnectedRoom(roomId);
+            setLiveRoom(roomId);
+            setStreamError(null);
+            retryTimer = setTimeout(open, 3000);
+            return;
+          }
           // A 4xx is the room (gone, archived, not this caller's): reopening
           // the same tail would only be refused the same way.
           if (status !== null && status >= 400 && status < 500) {

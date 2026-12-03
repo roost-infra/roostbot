@@ -7,7 +7,11 @@
  */
 
 /** The catalog key naming a responder value ("everyone", "mentions", one bot). */
-export function responderLabelKey(responder: string): string {
+export function responderLabelKey(responder: string | null | undefined): string {
+  // The Rust room view answers `responder: null` (v1 has no responder column).
+  // An older frontend assumed the field always came back as a string, so a
+  // null crashed the whole Rooms panel with `startsWith of null`.
+  if (!responder) return 'rooms.responder.everyone';
   if (responder.startsWith('member:')) return 'rooms.responder.single';
   return responder === 'mentions' ? 'rooms.responder.mentions' : 'rooms.responder.everyone';
 }
