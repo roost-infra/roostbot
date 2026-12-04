@@ -70,9 +70,16 @@ pub struct ToolBuildCtx<'a> {
 
 impl ToolBuildCtx<'_> {
     /// 这个 bot 有没有启用某个 pack。
+    ///
+    /// **空列表 = 没有配置（不过滤，一切可用的 pack 都注册）**——这是为了保持
+    /// pack 化之前的行为：那时候控制面只看能力开关（网关在不在），没有"按 bot 启停"。
+    /// 只有列表非空时才是显式白名单。
+    ///
+    /// 这一条曾经写错（空列表被当成"一个都没启用"），后果是行情 / SEC 工具在所有
+    /// 回合里静默消失——`pack_contract` 的工具面快照当场抓到。
     #[must_use]
     pub fn has_pack(&self, id: &str) -> bool {
-        self.enabled_packs.iter().any(|p| p == id)
+        self.enabled_packs.is_empty() || self.enabled_packs.iter().any(|p| p == id)
     }
 }
 

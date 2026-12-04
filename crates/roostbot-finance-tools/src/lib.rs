@@ -48,6 +48,7 @@
 //! 两者都不注册，模型因此不会看到"注定 404 / 503"的工具。
 
 pub mod pack;
+mod pack_contract;
 pub mod sec;
 
 pub use sec::{
