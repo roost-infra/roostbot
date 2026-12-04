@@ -3,6 +3,11 @@ name: ci
 on:
   push: { branches: [main] }
   pull_request:
+  # main 上有 merge queue 规则集（ruleset `main merge queue`），而 merge queue
+  # 只会跑**登记了 `merge_group` 的**工作流。之前没有这一条，PR 入队后停在
+  # `AWAITING_CHECKS` 永远等不到检查，最后只能靠 admin 绕过——但规则集同时禁止
+  # 直接合并（"Changes must be made through the merge queue"），于是谁也合不进去。
+  merge_group:
 
 concurrency:
   group: ci-${{ github.ref }}
