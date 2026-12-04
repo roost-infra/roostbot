@@ -125,6 +125,8 @@ const WHITELIST = [
   { key: 'plane:roostbot-api->roostbot-sandbox', reason: 'api 自己构造 sandbox registry', todo: 'L6' },
   { key: 'plane:roostbot-api->roostbot-tools', reason: 'api 自己装配工具面', todo: 'L6' },
   { key: 'plane:roostbot-api->roostbot-providers', reason: 'api 自己构造模型 provider', todo: 'L6' },
+  // `api → exec`、`vault → tools`、`api → telemetry-otlp`、`models → providers` 已消除。
+  // 剩下的是 api 的 pack/工具/沙箱/模型工厂装配债，需要 V7 包注册缝（见 07-pack-extension-design.md）。
   // `api → exec` 已在 L6a 消失：契约上提到 roostbot-ports，api 只依赖端口。
   { key: 'plane:roostbot-api->roostbot-coding', reason: 'CargoCheckRunner 的新家（L3 迁入后仍需装配注入）', todo: 'L6' },
   // 以下 4 条不在 L6 的账上：随 pack 化迁出 api（见 06 §7.2），所以 #266 的 ≤15 偏高。
@@ -132,7 +134,6 @@ const WHITELIST = [
   { key: 'plane:roostbot-api->roostbot-market-stream', reason: '行情流在 api', todo: 'L0.2+' },
   { key: 'plane:roostbot-api->roostbot-finance-tools', reason: '金融工具聚合仍在 api', todo: 'L0.2+' },
   { key: 'plane:roostbot-api->roostbot-mcp-overlay', reason: 'MCP 覆盖层在 api 装配', todo: 'L0.2+ / #77' },
-  { key: 'plane:roostbot-models->roostbot-providers', reason: 'models 目录顺手构造 provider', todo: 'L6' },
 
   // C 组：结构检查 —— 目前无存量债。
   // L3 已还清两条（agent 的 tokio/process + verify.rs 的 Command::new）。

@@ -1,0 +1,70 @@
+//! 模型工厂的**生产实现**（装配层）。
+//!
+//! 它从 `roostbot-models` 搬出来：目录策略（C）不该为了构造真实 client 去依赖
+//! `roostbot-providers`（D）。契约 `ModelFactory` 与纯数据仍留在 models，实现放在
+//! 装配侧——目前是 api（与 `ProviderRegistry` 等一样，等 L6b 一并下沉到 `apps/*`）。
+
+use std::sync::Arc;
+
+use roostbot_agent::ModelMode;
+use roostbot_agent::model::{Model, ModelError};
+use roostbot_models::catalog::{LOCAL_PROVIDER, ModelFactory, ProviderKind, ResolvedModel};
+use roostbot_models::demo_model::EchoModel;
+use roostbot_providers::{
+    AnthropicCompatConfig, OpenAiCompatConfig, RecordingModel, TranscriptModel,
+    build_anthropic_model, build_model, transcript_name, transcript_path,
+};
+
+/// 生产实现：`local` → `EchoModel`，其余走 OpenAI 兼容适配器。
+///
+/// `ROOSTBOT_MODEL_MODE=record|replay`（见 [`ModelMode`]）在这里生效：
+/// - `record`：真实调用照常发生，每次调用追加进 `contract/transcripts/<name>.json`；
+/// - `replay`：只读 transcript，**不构造真实 client**；缺失即失败，不会联网。
+///
+/// transcript 名默认是模型 key，可用 `ROOSTBOT_TRANSCRIPT` 覆盖（一条链路一个文件）。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProviderModelFactory;
+
+impl ModelFactory for ProviderModelFactory {
+    fn build(&self, resolved: &ResolvedModel) -> Result<Arc<dyn Model>, ModelError> {
+        let mode = ModelMode::from_env()?;
+        if mode == ModelMode::Replay {
+            let name = transcript_name(&resolved.key);
+            return Ok(Arc::new(TranscriptModel::from_name(&name)?));
+        }
+        if resolved.provider == LOCAL_PROVIDER {
+            return Ok(Arc::new(EchoModel));
+        }
+        // issue #187：按 provider 家族分派到各自的适配器。
+        //
+        // 两家协议形状不同（Anthropic 的 `system` 是顶层字段、思维链是独立的
+        // `thinking` block），共用一层"字段转换"只会在最难定位的地方藏差异。
+        let model = match resolved.kind {
+            ProviderKind::OpenAiCompat => {
+                let config = OpenAiCompatConfig::new(
+                    resolved.base_url.clone(),
+                    resolved.api_key.clone(),
+                    resolved.model_id.clone(),
+                );
+                build_model(&config)?
+            }
+            ProviderKind::AnthropicCompat => {
+                let config = AnthropicCompatConfig::new(
+                    resolved.base_url.clone(),
+                    resolved.api_key.clone(),
+                    resolved.model_id.clone(),
+                );
+                build_anthropic_model(&config)?
+            }
+        };
+        if mode == ModelMode::Record {
+            let name = transcript_name(&resolved.key);
+            return Ok(Arc::new(RecordingModel::from_path(
+                model,
+                &name,
+                transcript_path(&name),
+            )?));
+        }
+        Ok(model)
+    }
+}

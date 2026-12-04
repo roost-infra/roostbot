@@ -93,6 +93,7 @@ pub mod mcp_stdio_bridge;
 pub mod mcp_surface;
 pub mod message_comments;
 pub mod message_skills;
+mod model_factory;
 pub mod news_chain;
 pub mod packs;
 pub mod platform_skills;

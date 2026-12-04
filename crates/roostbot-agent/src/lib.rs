@@ -17,6 +17,7 @@ pub mod inbox;
 pub mod message;
 pub mod middleware;
 pub mod model;
+pub mod model_mode;
 pub mod plan;
 pub mod prefix_diag;
 pub mod provenance;
@@ -46,6 +47,7 @@ pub use model::{
     Model, ModelError, ModelRequest, ModelResponse, PieceSink, RetryReason, ScriptedModel,
     StreamPiece, Usage,
 };
+pub use model_mode::{MODEL_MODE_ENV, ModelMode};
 pub use sink::{AgentSink, FanoutSink, MemorySink, NullSink};
 pub use skills_read::{
     READ_FILE_TOOL, SkillLoadedRecorder, SkillToolGate, SkillsReadMiddleware,

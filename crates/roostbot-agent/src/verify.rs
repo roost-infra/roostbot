@@ -37,7 +37,7 @@ pub const VERIFY_ENV: &str = "ROOSTBOT_VERIFY";
 /// 单次 `cargo check` 的超时（秒），默认 [`DEFAULT_TIMEOUT`]。
 pub const VERIFY_TIMEOUT_ENV: &str = "ROOSTBOT_VERIFY_TIMEOUT_SECS";
 /// 模型模式；`replay` 下 verify 强制关闭。
-pub const MODEL_MODE_ENV: &str = "ROOSTBOT_MODEL_MODE";
+pub use crate::model_mode::MODEL_MODE_ENV;
 
 /// 默认检查超时。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
