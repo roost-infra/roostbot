@@ -41,6 +41,7 @@ const PLANE = {
   'roostbot-protocol': 'K',
   'roostbot-policy': 'K',
   'roostbot-api-core': 'K',
+  'roostbot-ports': 'K', // 数据面能力的 trait 与值类型（零实现、零 IO）
   'roostbot-workflow': 'K',
   'roostbot-telemetry': 'K', // L7 已拆：只剩指标名/句柄/配置（零 IO）
 
@@ -105,6 +106,7 @@ const K_LEVEL = {
   'roostbot-telemetry': 0,
   'roostbot-protocol': 1,
   'roostbot-policy': 2,
+  'roostbot-ports': 3,
   'roostbot-api-core': 3,
   'roostbot-ports': 3, // 尚未创建
 };
@@ -120,10 +122,10 @@ const NET_EXEMPT = new Set(['roostbot-api-core']);
 const WHITELIST = [
   // A 组：C → D 的实现依赖。api 是今天的装配根（apps/server 的实现依赖还全在 dev-dependencies），
   // 所以它必须自己 new 出数据面；L6 把装配搬回 apps/server 后这些边才会消失。
-  { key: 'plane:roostbot-api->roostbot-exec', reason: 'api 自己构造执行器（装配根错位）', todo: 'L6' },
   { key: 'plane:roostbot-api->roostbot-sandbox', reason: 'api 自己构造 sandbox registry', todo: 'L6' },
   { key: 'plane:roostbot-api->roostbot-tools', reason: 'api 自己装配工具面', todo: 'L6' },
   { key: 'plane:roostbot-api->roostbot-providers', reason: 'api 自己构造模型 provider', todo: 'L6' },
+  // `api → exec` 已在 L6a 消失：契约上提到 roostbot-ports，api 只依赖端口。
   { key: 'plane:roostbot-api->roostbot-coding', reason: 'CargoCheckRunner 的新家（L3 迁入后仍需装配注入）', todo: 'L6' },
   // 以下 4 条不在 L6 的账上：随 pack 化迁出 api（见 06 §7.2），所以 #266 的 ≤15 偏高。
   { key: 'plane:roostbot-api->roostbot-market', reason: '行情路由仍在 api（L0.2 只搬 finance pack）', todo: 'L0.2+' },
@@ -132,7 +134,6 @@ const WHITELIST = [
   { key: 'plane:roostbot-api->roostbot-telemetry-otlp', reason: 'api 在 router 里挂 axum RED 中间件（`api/src/router.rs:152`）', todo: 'L6' },
   { key: 'plane:roostbot-api->roostbot-mcp-overlay', reason: 'MCP 覆盖层在 api 装配', todo: 'L0.2+ / #77' },
   { key: 'plane:roostbot-models->roostbot-providers', reason: 'models 目录顺手构造 provider', todo: 'L6' },
-  { key: 'plane:roostbot-vault->roostbot-tools', reason: 'vault 只用了 tools::code_exec::RUNS_DIR 一个路径常量（vault/src/file.rs:21）', todo: 'L7' },
 
   // C 组：结构检查 —— 目前无存量债。
   // L3 已还清两条（agent 的 tokio/process + verify.rs 的 Command::new）。

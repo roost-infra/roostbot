@@ -1394,7 +1394,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         let mut engine_tool_timeout = None;
         // 二次装配用的执行器信息（`narrow_tools` 之后才能生成 SDK）。
         let mut ptc_exec: Option<(
-            Arc<dyn roostbot_exec::ExecServer>,
+            Arc<dyn roostbot_ports::ExecServer>,
             std::path::PathBuf,
             String,
         )> = None;
@@ -4427,7 +4427,7 @@ mod tests {
             self.writes.lock().expect("锁未被毒化").clone()
         }
 
-        fn children(&self, dir: &str) -> Vec<roostbot_exec::FileInfo> {
+        fn children(&self, dir: &str) -> Vec<roostbot_ports::FileInfo> {
             let prefix = format!("{}/", dir.trim_end_matches('/'));
             self.files
                 .lock()
@@ -4438,7 +4438,7 @@ mod tests {
                     if rest.contains('/') {
                         return None;
                     }
-                    Some(roostbot_exec::FileInfo {
+                    Some(roostbot_ports::FileInfo {
                         path: path.clone(),
                         size: 0,
                         is_dir: false,
@@ -4449,12 +4449,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl roostbot_exec::ExecServer for RecordingSandboxExec {
+    impl roostbot_ports::ExecServer for RecordingSandboxExec {
         async fn exec(
             &self,
-            _request: roostbot_exec::ExecRequest,
-        ) -> Result<roostbot_exec::ExecResult, roostbot_exec::ExecError> {
-            Err(roostbot_exec::ExecError::Unavailable(
+            _request: roostbot_ports::ExecRequest,
+        ) -> Result<roostbot_ports::ExecResult, roostbot_ports::ExecError> {
+            Err(roostbot_ports::ExecError::Unavailable(
                 "测试不执行命令".to_owned(),
             ))
         }
@@ -4463,13 +4463,13 @@ mod tests {
             &self,
             path: &str,
             _policy: &roostbot_policy::SandboxPolicy,
-        ) -> Result<String, roostbot_exec::ExecError> {
+        ) -> Result<String, roostbot_ports::ExecError> {
             self.files
                 .lock()
                 .expect("锁未被毒化")
                 .get(path)
                 .cloned()
-                .ok_or_else(|| roostbot_exec::ExecError::Unavailable(format!("沙箱里没有 {path}")))
+                .ok_or_else(|| roostbot_ports::ExecError::Unavailable(format!("沙箱里没有 {path}")))
         }
 
         async fn write_file(
@@ -4477,7 +4477,7 @@ mod tests {
             path: &str,
             contents: &str,
             _policy: &roostbot_policy::SandboxPolicy,
-        ) -> Result<(), roostbot_exec::ExecError> {
+        ) -> Result<(), roostbot_ports::ExecError> {
             self.writes
                 .lock()
                 .expect("锁未被毒化")
@@ -4492,7 +4492,7 @@ mod tests {
         async fn list(
             &self,
             path: &str,
-        ) -> Result<Vec<roostbot_exec::FileInfo>, roostbot_exec::ExecError> {
+        ) -> Result<Vec<roostbot_ports::FileInfo>, roostbot_ports::ExecError> {
             Ok(self.children(path))
         }
     }
@@ -4504,81 +4504,81 @@ mod tests {
     }
 
     #[async_trait]
-    impl roostbot_exec::SandboxProvider for DaytonaTestProvider {
-        fn kind(&self) -> roostbot_exec::SandboxProviderKind {
-            roostbot_exec::SandboxProviderKind::Daytona
+    impl roostbot_ports::SandboxProvider for DaytonaTestProvider {
+        fn kind(&self) -> roostbot_ports::SandboxProviderKind {
+            roostbot_ports::SandboxProviderKind::Daytona
         }
 
-        fn handle_for(&self, workspace_id: &str) -> roostbot_exec::SandboxHandle {
-            roostbot_exec::SandboxHandle::new(format!("fake-daytona-{workspace_id}"), self.kind())
+        fn handle_for(&self, workspace_id: &str) -> roostbot_ports::SandboxHandle {
+            roostbot_ports::SandboxHandle::new(format!("fake-daytona-{workspace_id}"), self.kind())
         }
 
         async fn create(
             &self,
-            spec: roostbot_exec::SandboxSpec,
-        ) -> Result<roostbot_exec::SandboxHandle, roostbot_exec::ExecError> {
+            spec: roostbot_ports::SandboxSpec,
+        ) -> Result<roostbot_ports::SandboxHandle, roostbot_ports::ExecError> {
             Ok(self.handle_for(&spec.workspace_id))
         }
 
         async fn state(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<roostbot_exec::SandboxState, roostbot_exec::ExecError> {
-            Ok(roostbot_exec::SandboxState::Ready)
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<roostbot_ports::SandboxState, roostbot_ports::ExecError> {
+            Ok(roostbot_ports::SandboxState::Ready)
         }
 
         async fn stop(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<(), roostbot_exec::ExecError> {
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<(), roostbot_ports::ExecError> {
             Ok(())
         }
 
         async fn archive(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<(), roostbot_exec::ExecError> {
-            Err(roostbot_exec::ExecError::Unavailable(
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<(), roostbot_ports::ExecError> {
+            Err(roostbot_ports::ExecError::Unavailable(
                 "测试不归档".to_owned(),
             ))
         }
 
         async fn remove(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<(), roostbot_exec::ExecError> {
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<(), roostbot_ports::ExecError> {
             Ok(())
         }
 
         async fn set_auto_stop(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
+            _handle: &roostbot_ports::SandboxHandle,
             _minutes: u32,
-        ) -> Result<(), roostbot_exec::ExecError> {
-            Err(roostbot_exec::ExecError::Unavailable(
+        ) -> Result<(), roostbot_ports::ExecError> {
+            Err(roostbot_ports::ExecError::Unavailable(
                 "测试不设 idle".to_owned(),
             ))
         }
 
         async fn metadata(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<serde_json::Value, roostbot_exec::ExecError> {
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<serde_json::Value, roostbot_ports::ExecError> {
             Ok(serde_json::json!({ "provider": "fake-daytona" }))
         }
 
         fn classify_error(
             &self,
-            err: &roostbot_exec::ExecError,
-        ) -> roostbot_exec::SandboxFailureKind {
-            roostbot_exec::classify_exec_error(err)
+            err: &roostbot_ports::ExecError,
+        ) -> roostbot_ports::SandboxFailureKind {
+            roostbot_ports::classify_exec_error(err)
         }
 
         async fn exec_server(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<Arc<dyn roostbot_exec::ExecServer>, roostbot_exec::ExecError> {
-            Ok(Arc::clone(&self.exec) as Arc<dyn roostbot_exec::ExecServer>)
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<Arc<dyn roostbot_ports::ExecServer>, roostbot_ports::ExecError> {
+            Ok(Arc::clone(&self.exec) as Arc<dyn roostbot_ports::ExecServer>)
         }
     }
 

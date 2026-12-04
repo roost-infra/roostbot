@@ -27,12 +27,12 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use roostbot_exec::{
+use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
     SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
     map_workspace_path, sandbox_join,
 };
-use roostbot_policy::SandboxPolicy;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 

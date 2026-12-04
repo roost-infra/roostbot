@@ -12,11 +12,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use roostbot_exec::{
+use roostbot_policy::{Decision, ExecPolicy, SandboxPolicy};
+use roostbot_ports::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
     SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
 };
-use roostbot_policy::{Decision, ExecPolicy, SandboxPolicy};
 use serde_json::Value;
 
 /// 没有显式 `PATH` 时给子进程的兜底值。
@@ -131,7 +131,7 @@ impl SandboxProvider for LocalProvider {
 
     /// 预览：宿主上没有端口映射，`http://127.0.0.1:<port>` 是**用户自己的**进程，
     /// 不是沙箱的。显式返回 `None` → HTTP 501。
-    fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_exec::PreviewProvider>> {
+    fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_ports::PreviewProvider>> {
         None
     }
 

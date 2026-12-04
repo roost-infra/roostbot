@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use roostbot_agent::model::Model;
 use roostbot_core::{Integrations, Settings, WorkspaceId};
-use roostbot_exec::ExecServer;
-use roostbot_exec::sandbox::SandboxProvider;
+use roostbot_ports::ExecServer;
+use roostbot_ports::sandbox::SandboxProvider;
 use roostbot_sandbox::DesktopRuntime;
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BlobStore, BotMarketStore, BotStore,

@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use roostbot_exec::{
+use roostbot_ports::{
     ExecError, PreviewUrl, SandboxFailureKind, SandboxHandle, SandboxProviderKind,
 };
 use serde_json::Value;
@@ -706,7 +706,7 @@ pub fn desktop_runtime_from_env() -> Option<Arc<dyn DesktopRuntime>> {
 mod tests {
     use super::*;
     use crate::fake_http::{FakeHttpServer, FakeResponse, RecordedRequest};
-    use roostbot_exec::SandboxProviderKind;
+    use roostbot_ports::SandboxProviderKind;
     use serde_json::json;
 
     fn handle(id: &str) -> SandboxHandle {

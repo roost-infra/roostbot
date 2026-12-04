@@ -23,14 +23,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use roostbot_exec::{
+use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{
     EnvProvider, EnvUpdate, ExecError, ExecRequest, ExecResult, ExecServer, FileInfo,
     FileTransferProvider, MetricsProvider, RecoveryProvider, SandboxFailureKind, SandboxHandle,
     SandboxMetrics, SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState,
     SessionCommand, SessionLogs, SessionProvider, classify_exec_error, map_workspace_path,
     sandbox_join,
 };
-use roostbot_policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -1997,7 +1997,7 @@ impl SandboxProvider for DaytonaProvider {
     /// `docs/design/sandbox-providers.md` §5 明确不迁的能力（没有 Rust 端点抄写目标、
     /// 也没有前端 iframe 契约）。返回 `None` → HTTP 501 `preview_unsupported`，
     /// 而不是拼一个 `https://<port>-<id>.proxy.daytona.work` 猜出来的地址。
-    fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_exec::PreviewProvider>> {
+    fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_ports::PreviewProvider>> {
         None
     }
 

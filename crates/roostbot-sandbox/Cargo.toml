@@ -15,7 +15,7 @@ workspace = true
 tempfile = { workspace = true }
 
 [dependencies]
-roostbot-exec = { workspace = true }
+roostbot-ports = { workspace = true }
 roostbot-telemetry = { workspace = true }
 roostbot-policy = { workspace = true }
 async-trait = { workspace = true }

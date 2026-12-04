@@ -334,7 +334,7 @@ pub(crate) fn workspace_backend(
 ///
 /// 这是 HTTP 文件面与回合内文件工具**共用的唯一入口**（issue #174）：
 /// - 远端 provider（daytona）→ [`roostbot_tools::SandboxFs`]，相对路径先做与
-///   `cwd` 同一套映射，再经 [`roostbot_exec::ExecServer`] 读写。`create` 时的
+///   `cwd` 同一套映射，再经 [`roostbot_ports::ExecServer`] 读写。`create` 时的
 ///   上行同步只是冷启动种子，之后沙箱才是真相；
 /// - local / docker / 注入执行器 → `host`（宿主目录；docker 是 bind mount，
 ///   两者本来就是同一份文件）。

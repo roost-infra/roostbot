@@ -1180,11 +1180,11 @@ async fn discovery_sandbox(
     let kind = provider.kind();
     if matches!(
         kind,
-        roostbot_exec::SandboxProviderKind::E2b | roostbot_exec::SandboxProviderKind::Ssh
+        roostbot_ports::SandboxProviderKind::E2b | roostbot_ports::SandboxProviderKind::Ssh
     ) {
         return None;
     }
-    if kind == roostbot_exec::SandboxProviderKind::Local {
+    if kind == roostbot_ports::SandboxProviderKind::Local {
         crate::routes::workspaces::ensure_dir(&host_root).ok()?;
     }
     let handle = provider.handle_for(&workspace_id.to_string());

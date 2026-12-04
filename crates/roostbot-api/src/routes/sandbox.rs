@@ -152,7 +152,7 @@ pub async fn sandbox_stats(
         .state(&handle)
         .await
         .map_err(control::exec_api_error)?;
-    let uptime_ms = if matches!(sandbox_state, roostbot_exec::SandboxState::Ready) {
+    let uptime_ms = if matches!(sandbox_state, roostbot_ports::SandboxState::Ready) {
         uptime_ms(provider.as_ref(), &handle).await
     } else {
         0
@@ -166,8 +166,8 @@ pub async fn sandbox_stats(
 
 /// 从 provider 的元数据里读创建时间算 uptime；读不到就是 0（不猜）。
 async fn uptime_ms(
-    provider: &dyn roostbot_exec::SandboxProvider,
-    handle: &roostbot_exec::SandboxHandle,
+    provider: &dyn roostbot_ports::SandboxProvider,
+    handle: &roostbot_ports::SandboxHandle,
 ) -> u64 {
     let Ok(meta) = provider.metadata(handle).await else {
         return 0;
@@ -239,7 +239,7 @@ pub async fn install_packages(
         &workspace.dir_name,
     )
     .await?;
-    let request = roostbot_exec::ExecRequest {
+    let request = roostbot_ports::ExecRequest {
         command: argv,
         cwd: Some(default_cwd),
         env: Vec::new(),

@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use roostbot_exec::{
+use roostbot_ports::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
     SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState,
 };
@@ -237,7 +237,7 @@ impl SandboxProvider for FakeProvider {
         Ok(serde_json::json!({ "kind": "fake" }))
     }
     fn classify_error(&self, err: &ExecError) -> SandboxFailureKind {
-        roostbot_exec::classify_exec_error(err)
+        roostbot_ports::classify_exec_error(err)
     }
     async fn exec_server(&self, _handle: &SandboxHandle) -> Result<Arc<dyn ExecServer>, ExecError> {
         Ok(Arc::new(FakeExec {

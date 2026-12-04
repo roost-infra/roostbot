@@ -39,7 +39,7 @@ use chrono::{DateTime, Utc};
 use ring::rand::{SecureRandom, SystemRandom};
 use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolSpec};
 use roostbot_core::{ComputerId, WorkspaceId};
-use roostbot_exec::SandboxHandle;
+use roostbot_ports::SandboxHandle;
 use roostbot_sandbox::{DesktopError, DesktopInput, DesktopRuntime, MouseButton};
 use roostbot_store::{
     CONTROL_IDLE_TIMEOUT, ComputerRecord, ComputerStatus, DESKTOP_HISTORY_LIMIT, DesktopRole,
@@ -1442,12 +1442,12 @@ impl Tool for HumanControlGuard {
     }
 }
 
-fn sandbox_kind(kind: roostbot_store::ComputerKind) -> roostbot_exec::SandboxProviderKind {
+fn sandbox_kind(kind: roostbot_store::ComputerKind) -> roostbot_ports::SandboxProviderKind {
     match kind {
-        roostbot_store::ComputerKind::Docker => roostbot_exec::SandboxProviderKind::Docker,
-        roostbot_store::ComputerKind::Daytona => roostbot_exec::SandboxProviderKind::Daytona,
-        roostbot_store::ComputerKind::E2b => roostbot_exec::SandboxProviderKind::E2b,
-        roostbot_store::ComputerKind::Ssh => roostbot_exec::SandboxProviderKind::Ssh,
+        roostbot_store::ComputerKind::Docker => roostbot_ports::SandboxProviderKind::Docker,
+        roostbot_store::ComputerKind::Daytona => roostbot_ports::SandboxProviderKind::Daytona,
+        roostbot_store::ComputerKind::E2b => roostbot_ports::SandboxProviderKind::E2b,
+        roostbot_store::ComputerKind::Ssh => roostbot_ports::SandboxProviderKind::Ssh,
     }
 }
 
@@ -1485,7 +1485,7 @@ pub(crate) mod test_support {
 
     use async_trait::async_trait;
     use roostbot_core::{ComputerId, Env, Settings};
-    use roostbot_exec::SandboxHandle;
+    use roostbot_ports::SandboxHandle;
     use roostbot_sandbox::{DesktopError, DesktopRuntime, DesktopStatus};
     use roostbot_store::{
         ComputerKind, ComputerStatus, ComputerStore, MemoryComputerStore, NewComputer, ResourceTier,

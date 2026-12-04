@@ -18,11 +18,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use roostbot_core::{ThreadId, WorkspaceId};
-use roostbot_exec::{
+use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxHandle, SandboxProvider,
     SandboxProviderKind, SandboxSpec,
 };
-use roostbot_policy::SandboxPolicy;
 use roostbot_sandbox::{ProviderRegistry, SandboxSettings};
 use serde_json::json;
 
@@ -503,11 +503,11 @@ mod tests {
 
     use async_trait::async_trait;
     use roostbot_core::{Env, Settings, ThreadId, WorkspaceId};
-    use roostbot_exec::{
+    use roostbot_policy::SandboxPolicy;
+    use roostbot_ports::{
         ExecError, ExecRequest, ExecResult, FileInfo, SandboxFailureKind, SandboxHandle,
         SandboxProviderKind, SandboxState,
     };
-    use roostbot_policy::SandboxPolicy;
     use roostbot_protocol::Thread;
     use roostbot_protocol::item::ThreadSettings;
 
@@ -628,7 +628,7 @@ mod tests {
         }
 
         fn classify_error(&self, err: &ExecError) -> SandboxFailureKind {
-            roostbot_exec::classify_exec_error(err)
+            roostbot_ports::classify_exec_error(err)
         }
 
         async fn exec_server(
@@ -780,7 +780,7 @@ mod tests {
         }
 
         fn classify_error(&self, err: &ExecError) -> SandboxFailureKind {
-            roostbot_exec::classify_exec_error(err)
+            roostbot_ports::classify_exec_error(err)
         }
 
         async fn exec_server(

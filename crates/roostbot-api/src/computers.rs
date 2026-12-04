@@ -35,11 +35,11 @@ use chrono::{DateTime, Utc};
 use futures_util::Stream;
 use roostbot_core::ComputerId;
 use roostbot_db::{NewSandboxRun, SandboxRunRepo};
-use roostbot_exec::{
+use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{
     ExecError, ExecRequest, ExecServer, SandboxFailureKind, SandboxHandle, SandboxProvider,
     SandboxProviderKind, SandboxSpec, SandboxState,
 };
-use roostbot_policy::SandboxPolicy;
 use roostbot_protocol::workspace::FIXED_STORAGE_BYTES;
 use roostbot_sandbox::{DesktopError, DesktopRuntime};
 use roostbot_store::{

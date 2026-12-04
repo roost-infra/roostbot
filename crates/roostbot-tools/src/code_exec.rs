@@ -91,7 +91,7 @@ pub const PYTHON: &str = "python3";
 /// 工作区里的 PTC 状态目录（**不算产物**）。
 pub const STATE_DIR: &str = ".roostbot";
 /// 本次运行的代码目录（相对工作区）。
-pub const RUNS_DIR: &str = ".roostbot/runs";
+pub use roostbot_core::paths::RUNS_DIR;
 /// 生成的 SDK 目录（相对工作区）。
 pub const SDK_DIR: &str = ".roostbot/sdk";
 /// 沙箱内 SDK 的模块名。

@@ -70,7 +70,7 @@ pub fn unsafe_full_access_from_env() -> bool {
         Some("dev" | "local" | "test")
     )
 }
-pub use roostbot_exec::{
+pub use roostbot_ports::{
     EnvProvider, EnvUpdate, ExecError, ExecRequest, ExecResult, ExecServer, FileInfo,
     FileTransferProvider, MetricsProvider, PreviewProvider, PreviewUrl, RecoveryProvider,
     SandboxFailureKind, SandboxHandle, SandboxMetrics, SandboxProvider, SandboxProviderKind,
@@ -522,27 +522,27 @@ impl SandboxProvider for ProviderRegistry {
         self.default.handle_for(workspace_id)
     }
 
-    fn preview(&self) -> Option<Arc<dyn roostbot_exec::sandbox::PreviewProvider>> {
+    fn preview(&self) -> Option<Arc<dyn roostbot_ports::sandbox::PreviewProvider>> {
         self.default.preview()
     }
 
-    fn file_transfer(&self) -> Option<Arc<dyn roostbot_exec::FileTransferProvider>> {
+    fn file_transfer(&self) -> Option<Arc<dyn roostbot_ports::FileTransferProvider>> {
         self.default.file_transfer()
     }
 
-    fn sessions(&self) -> Option<Arc<dyn roostbot_exec::SessionProvider>> {
+    fn sessions(&self) -> Option<Arc<dyn roostbot_ports::SessionProvider>> {
         self.default.sessions()
     }
 
-    fn env_update(&self) -> Option<Arc<dyn roostbot_exec::EnvProvider>> {
+    fn env_update(&self) -> Option<Arc<dyn roostbot_ports::EnvProvider>> {
         self.default.env_update()
     }
 
-    fn metrics(&self) -> Option<Arc<dyn roostbot_exec::MetricsProvider>> {
+    fn metrics(&self) -> Option<Arc<dyn roostbot_ports::MetricsProvider>> {
         self.default.metrics()
     }
 
-    fn recovery(&self) -> Option<Arc<dyn roostbot_exec::RecoveryProvider>> {
+    fn recovery(&self) -> Option<Arc<dyn roostbot_ports::RecoveryProvider>> {
         self.default.recovery()
     }
 
