@@ -3014,6 +3014,7 @@ dependencies = [
  "roostbot-sandbox",
  "roostbot-store",
  "roostbot-telemetry",
+ "roostbot-telemetry-otlp",
  "roostbot-tools",
  "roostbot-vault",
  "roostbot-wire",
@@ -3114,15 +3115,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "roostbot-config"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]
@@ -3238,7 +3230,7 @@ dependencies = [
  "roostbot-policy",
  "roostbot-protocol",
  "roostbot-store",
- "roostbot-telemetry",
+ "roostbot-telemetry-otlp",
  "roostbot-vault",
  "serde",
  "serde_json",
@@ -3359,13 +3351,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "roostbot-patch"
-version = "0.1.0"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
 name = "roostbot-policy"
 version = "0.1.0"
 dependencies = [
@@ -3460,7 +3445,7 @@ dependencies = [
  "roostbot-protocol",
  "roostbot-sandbox",
  "roostbot-store",
- "roostbot-telemetry",
+ "roostbot-telemetry-otlp",
  "roostbot-tools",
  "serde_json",
  "sha2 0.11.3",
@@ -3502,6 +3487,17 @@ dependencies = [
 name = "roostbot-telemetry"
 version = "0.1.0"
 dependencies = [
+ "opentelemetry",
+ "opentelemetry-prometheus",
+ "opentelemetry_sdk",
+ "prometheus",
+ "thiserror",
+]
+
+[[package]]
+name = "roostbot-telemetry-otlp"
+version = "0.1.0"
+dependencies = [
  "axum",
  "http-body",
  "metrics",
@@ -3512,6 +3508,7 @@ dependencies = [
  "opentelemetry-prometheus",
  "opentelemetry_sdk",
  "prometheus",
+ "roostbot-telemetry",
  "serde_json",
  "thiserror",
  "tokio",
@@ -3586,7 +3583,7 @@ dependencies = [
  "roostbot-core",
  "roostbot-db",
  "roostbot-store",
- "roostbot-telemetry",
+ "roostbot-telemetry-otlp",
  "serde_json",
  "sqlx",
  "tokio",

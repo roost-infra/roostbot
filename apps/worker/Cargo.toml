@@ -20,7 +20,7 @@ roostbot-api = { workspace = true }
 roostbot-billing = { workspace = true }
 roostbot-db = { workspace = true }
 # 可观测：OTLP trace + Prometheus 指标（未配置时 no-op）。
-roostbot-telemetry = { workspace = true }
+roostbot-telemetry-otlp = { workspace = true }
 roostbot-store = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true }

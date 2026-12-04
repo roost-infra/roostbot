@@ -14,7 +14,7 @@
 //!
 //! `ROOSTBOT_METRICS_ADDR=1|true|default` 时端口按 service 取，避免同机抢端口：
 //! `roostbot-api` → 9092、`roostbot-worker` → 9093、`roostbot-gateway` → 9094，
-//! 其它 service 回退 9092（见 [`crate::config::default_metrics_addr`]）。
+//! 其它 service 回退 9092（见 [`roostbot_telemetry::config::default_metrics_addr`]）。
 //!
 //! # 启动顺序（这条很重要）
 //!
@@ -64,10 +64,12 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{TelemetryConfig, TelemetryError, clamp_sampler, metrics_addr_from_env};
 use crate::logfmt::{TraceIdLayer, json_fmt_layer};
-use crate::metrics::Telemetry;
 use crate::server::{MetricsServer, ProcessMetrics};
+use roostbot_telemetry::Telemetry;
+use roostbot_telemetry::config::{
+    TelemetryConfig, TelemetryError, clamp_sampler, metrics_addr_from_env,
+};
 
 /// 服务版本：与 workspace 版本一致。
 pub const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -341,7 +343,7 @@ mod tests {
     use opentelemetry::Key;
 
     use super::*;
-    use crate::config::{METRICS_ADDR_ENV, OTLP_ENDPOINT_ENV};
+    use roostbot_telemetry::config::{METRICS_ADDR_ENV, OTLP_ENDPOINT_ENV};
 
     /// 环境里显式配了出口时跳过（部署机器上跑测试不该起端口）。
     fn environment_is_unconfigured() -> bool {

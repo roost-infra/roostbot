@@ -149,7 +149,7 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
             telemetry,
-            roostbot_telemetry::http::track,
+            roostbot_telemetry_otlp::http::track,
         ))
 }
 
@@ -240,14 +240,14 @@ mod tests {
             if route.path.starts_with("/ws/") {
                 assert!(is_timeout_excluded(route.path), "{}", route.path);
                 assert!(
-                    !roostbot_telemetry::http::is_sse_route(route.path),
+                    !roostbot_telemetry::is_sse_route(route.path),
                     "WS 不是 SSE: {}",
                     route.path
                 );
                 continue;
             }
             assert_eq!(
-                roostbot_telemetry::http::is_sse_route(route.path),
+                roostbot_telemetry::is_sse_route(route.path),
                 is_timeout_excluded(route.path),
                 "SSE 判定不一致: {}",
                 route.path

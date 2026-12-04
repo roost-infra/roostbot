@@ -26,7 +26,7 @@ use axum::routing::get;
 use prometheus::{Encoder, Registry, TextEncoder};
 use tokio::sync::oneshot;
 
-use crate::config::TelemetryError;
+use roostbot_telemetry::TelemetryError;
 
 /// 进程指标：`metrics-process` 的 collector + Prometheus 渲染句柄。
 pub(crate) struct ProcessMetrics {

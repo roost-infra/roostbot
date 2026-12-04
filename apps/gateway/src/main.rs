@@ -16,7 +16,7 @@ use roostbot_store::{
     BotStore, McpStore, MemoryBotStore, MemoryMcpStore, MemoryUserMcpStore, MemoryWorkspaceStore,
     PgBotStore, PgMcpStore, PgUserMcpStore, PgWorkspaceStore, UserMcpStore, WorkspaceStore,
 };
-use roostbot_telemetry::TelemetryConfig;
+use roostbot_telemetry_otlp::TelemetryConfig;
 use roostbot_vault::V2SecretBox;
 use tokio::net::TcpListener;
 
@@ -38,9 +38,9 @@ async fn main() -> anyhow::Result<()> {
     // telemetry 必须在任何打点之前初始化；两个出口（OTLP /metrics）都没配时是
     // no-op，不会绑端口，也不会 panic。service.name = roostbot-gateway，默认
     // 指标端口 9094（见 docs/design/observability.md）。
-    let telemetry = roostbot_telemetry::init(&TelemetryConfig::from_env("roostbot-gateway"))
+    let telemetry = roostbot_telemetry_otlp::init(&TelemetryConfig::from_env("roostbot-gateway"))
         .context("初始化 telemetry 失败")?;
-    roostbot_telemetry::init_tracing(&settings.log_filter, &telemetry);
+    roostbot_telemetry_otlp::init_tracing(&settings.log_filter, &telemetry);
     tracing::info!(
         env = settings.env.as_str(),
         version = env!("CARGO_PKG_VERSION"),

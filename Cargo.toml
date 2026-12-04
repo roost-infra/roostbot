@@ -18,15 +18,16 @@ members = [
     "crates/roostbot-mcp-overlay",
     "crates/roostbot-wire",
     "crates/roostbot-client",
-    "crates/roostbot-config",
+    "crates/roostbot-patch",
     "crates/roostbot-policy",
     "crates/roostbot-store",
     "crates/roostbot-workflow",
     "crates/roostbot-exec",
     "crates/roostbot-sandbox",
-    "crates/roostbot-patch",
     "crates/roostbot-compaction",
+    "crates/roostbot-config",
     "crates/roostbot-history",
+    "crates/roostbot-telemetry-otlp",
     "crates/roostbot-frame",
     "crates/roostbot-frame-redis",
     "crates/roostbot-frame-nats",
@@ -66,15 +67,16 @@ roostbot-tools = { path = "crates/roostbot-tools" }
 roostbot-mcp-overlay = { path = "crates/roostbot-mcp-overlay" }
 roostbot-wire = { path = "crates/roostbot-wire" }
 roostbot-client = { path = "crates/roostbot-client" }
-roostbot-config = { path = "crates/roostbot-config" }
+roostbot-patch = { path = "crates/roostbot-patch" }
 roostbot-policy = { path = "crates/roostbot-policy" }
 roostbot-store = { path = "crates/roostbot-store" }
 roostbot-workflow = { path = "crates/roostbot-workflow" }
 roostbot-exec = { path = "crates/roostbot-exec" }
 roostbot-sandbox = { path = "crates/roostbot-sandbox" }
-roostbot-patch = { path = "crates/roostbot-patch" }
 roostbot-compaction = { path = "crates/roostbot-compaction" }
+roostbot-config = { path = "crates/roostbot-config" }
 roostbot-history = { path = "crates/roostbot-history" }
+roostbot-telemetry-otlp = { path = "crates/roostbot-telemetry-otlp" }
 roostbot-frame = { path = "crates/roostbot-frame" }
 roostbot-frame-redis = { path = "crates/roostbot-frame-redis" }
 roostbot-frame-nats = { path = "crates/roostbot-frame-nats" }

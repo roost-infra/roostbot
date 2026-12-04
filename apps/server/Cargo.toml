@@ -20,7 +20,7 @@ roostbot-api = { workspace = true }
 roostbot-billing = { workspace = true }
 roostbot-db = { workspace = true }
 # 可观测：OTLP trace + Prometheus 指标（未配置时 no-op）。
-roostbot-telemetry = { workspace = true }
+roostbot-telemetry-otlp = { workspace = true }
 # 启动时构造 sandbox provider 注册表（配置错就快速失败，不静默回退）。
 roostbot-sandbox = { workspace = true }
 # 行情实时推送（WS）：开关开着就构造并启动 poller；连不上 Redis 只降级。

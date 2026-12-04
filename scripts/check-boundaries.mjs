@@ -42,7 +42,7 @@ const PLANE = {
   'roostbot-policy': 'K',
   'roostbot-api-core': 'K',
   'roostbot-workflow': 'K',
-  'roostbot-telemetry': 'K', // 目标：只留指标名/宏；导出器下沉 D（V9，L7）
+  'roostbot-telemetry': 'K', // L7 已拆：只剩指标名/句柄/配置（零 IO）
 
   // H harness（只判断，零 IO）
   'roostbot-agent': 'H',
@@ -71,9 +71,12 @@ const PLANE = {
   'roostbot-mcp-overlay': 'D',
   'roostbot-coding': 'D',
   'roostbot-client': 'D', // HTTP 传输（reqwest），不是契约
+  'roostbot-telemetry-otlp': 'D', // 导出器：OTLP/axum/prometheus（K 面 telemetry 只剩指标名）
   'roostbot-finance-tools': 'D',
   'roostbot-market': 'D',
   'roostbot-market-stream': 'D',
+
+  // X 待删（零消费者；任何 crate 不得依赖它）
 
   // X 待删（零消费者；任何 crate 不得依赖它）
   'roostbot-config': 'X',
@@ -126,6 +129,7 @@ const WHITELIST = [
   { key: 'plane:roostbot-api->roostbot-market', reason: '行情路由仍在 api（L0.2 只搬 finance pack）', todo: 'L0.2+' },
   { key: 'plane:roostbot-api->roostbot-market-stream', reason: '行情流在 api', todo: 'L0.2+' },
   { key: 'plane:roostbot-api->roostbot-finance-tools', reason: '金融工具聚合仍在 api', todo: 'L0.2+' },
+  { key: 'plane:roostbot-api->roostbot-telemetry-otlp', reason: 'api 在 router 里挂 axum RED 中间件（`api/src/router.rs:152`）', todo: 'L6' },
   { key: 'plane:roostbot-api->roostbot-mcp-overlay', reason: 'MCP 覆盖层在 api 装配', todo: 'L0.2+ / #77' },
   { key: 'plane:roostbot-models->roostbot-providers', reason: 'models 目录顺手构造 provider', todo: 'L6' },
   { key: 'plane:roostbot-vault->roostbot-tools', reason: 'vault 只用了 tools::code_exec::RUNS_DIR 一个路径常量（vault/src/file.rs:21）', todo: 'L7' },
@@ -133,19 +137,10 @@ const WHITELIST = [
   // C 组：结构检查 —— 目前无存量债。
   // L3 已还清两条（agent 的 tokio/process + verify.rs 的 Command::new）。
   // 这两条规则仍然生效：谁把起进程的代码写回 harness，CI 立刻红。
-  // V9：H 的 4 个 crate 闭包里都出现了 HTTP 栈，**根因是同一个**——telemetry 把"指标名"与
-  // "OTLP 导出器"放在一个 crate 里，而 4 个 H crate 都依赖 telemetry。L7 把导出器拆到 D 后，
-  // 下面 8 条会同时消失（这也是为什么它值得单独一步：一处修，整族干净）。
-  { key: 'closure:H:roostbot-agent:axum', reason: 'telemetry 把 axum 带进 harness 闭包', todo: 'L7' },
-  { key: 'closure:H:roostbot-agent:opentelemetry-otlp', reason: 'telemetry 的 OTLP 导出器', todo: 'L7' },
-  { key: 'closure:H:roostbot-wire:axum', reason: '同上（经 telemetry）', todo: 'L7' },
-  { key: 'closure:H:roostbot-wire:opentelemetry-otlp', reason: '同上（经 telemetry）', todo: 'L7' },
-  { key: 'closure:H:roostbot-compaction:axum', reason: '同上（经 telemetry）', todo: 'L7' },
-  { key: 'closure:H:roostbot-compaction:opentelemetry-otlp', reason: '同上（经 telemetry）', todo: 'L7' },
-  { key: 'closure:H:roostbot-history:axum', reason: '同上（经 telemetry）', todo: 'L7' },
-  { key: 'closure:H:roostbot-history:opentelemetry-otlp', reason: '同上（经 telemetry）', todo: 'L7' },
-  { key: 'closure:K:roostbot-telemetry:axum', reason: 'telemetry 同时是 K 的指标名与 D 的导出器', todo: 'L7' },
-  { key: 'closure:K:roostbot-telemetry:opentelemetry-otlp', reason: '同上', todo: 'L7' },
+  // C 组：闭包检查 —— 目前无存量债。
+  // L7 已还清 10 条（H 的 4 个 crate + telemetry 自身 × axum/otlp）：根因是 telemetry
+  // 把"指标名"和"导出器"放在一个 crate 里，拆成 K/D 后一次全消。
+  // 规则仍然生效：谁把网络栈带回 K 或 H 的闭包，CI 立刻红。
 ];
 
 // ──────────────────────────────────────────────────────────── 读 cargo metadata

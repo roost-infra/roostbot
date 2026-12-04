@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 # 上下文投影（H 面）：api 只是调用方。
 roostbot-history = { workspace = true }
+# 只在 router 里挂 axum RED 中间件（装配债，TODO L6 与装配一起搬到 apps）。
+roostbot-telemetry-otlp = { workspace = true }
 roostbot-core = { workspace = true }
 roostbot-api-core = { workspace = true }
 roostbot-identity = { workspace = true }

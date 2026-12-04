@@ -36,7 +36,7 @@ use roostbot_db::{
     NewSandboxRun, RunSettlementRepo, RunSettlementRow, SandboxRunRepo, SandboxRunRow,
 };
 use roostbot_store::ApprovalStore;
-use roostbot_telemetry::TelemetryConfig;
+use roostbot_telemetry_otlp::TelemetryConfig;
 use tracing::Instrument;
 
 const LEASE: TimeDelta = TimeDelta::seconds(60);
@@ -120,7 +120,7 @@ async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     let settings = Settings::from_env().context("读取配置失败")?;
     // 与 API 同一套 no-op 语义；worker 的指标端口是 9093（见 observability.md）。
-    let telemetry = roostbot_telemetry::init(&TelemetryConfig::from_env("roostbot-worker"))
+    let telemetry = roostbot_telemetry_otlp::init(&TelemetryConfig::from_env("roostbot-worker"))
         .context("初始化 telemetry 失败")?;
     init_tracing(&settings.log_filter, &telemetry);
     // 与 API 同一套失败语义：非 dev 缺 `ROOSTBOT_VAULT_KEY` → 启动失败。
@@ -1203,8 +1203,8 @@ async fn reschedule_billing(
 }
 
 /// JSON 日志 + 可选 OTel 层（实现与 API 共用 `roostbot-telemetry`）。
-fn init_tracing(filter: &str, telemetry: &roostbot_telemetry::TelemetryGuard) {
-    roostbot_telemetry::init_tracing(filter, telemetry);
+fn init_tracing(filter: &str, telemetry: &roostbot_telemetry_otlp::TelemetryGuard) {
+    roostbot_telemetry_otlp::init_tracing(filter, telemetry);
 }
 
 #[cfg(test)]

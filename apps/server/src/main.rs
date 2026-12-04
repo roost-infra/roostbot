@@ -10,7 +10,7 @@ use anyhow::Context;
 use roostbot_api::{AppState, V2SecretBox};
 use roostbot_core::{Integrations, Settings};
 use roostbot_sandbox::{ProviderRegistry, SandboxSettings};
-use roostbot_telemetry::{TelemetryConfig, TelemetryGuard};
+use roostbot_telemetry_otlp::{TelemetryConfig, TelemetryGuard};
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -75,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // telemetry 必须在任何指标打点与 subscribers 之前初始化：
     // 未配置（两个出口都没设）时是 no-op，不会绑端口、也不会 panic。
-    let telemetry = roostbot_telemetry::init(&TelemetryConfig::from_env("roostbot-api"))
+    let telemetry = roostbot_telemetry_otlp::init(&TelemetryConfig::from_env("roostbot-api"))
         .context("初始化 telemetry 失败")?;
     init_tracing(&settings.log_filter, &telemetry);
 
@@ -285,7 +285,7 @@ async fn main() -> anyhow::Result<()> {
 ///
 /// 实现在 `roostbot-telemetry`：未配置 trace 时与原来的 `fmt().json()` 等价。
 fn init_tracing(filter: &str, telemetry: &TelemetryGuard) {
-    roostbot_telemetry::init_tracing(filter, telemetry);
+    roostbot_telemetry_otlp::init_tracing(filter, telemetry);
 }
 
 /// Ctrl-C 或 SIGTERM 时开始优雅关停：停止接受新连接，等在途请求结束。
