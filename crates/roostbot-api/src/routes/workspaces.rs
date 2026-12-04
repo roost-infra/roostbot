@@ -295,7 +295,7 @@ pub(crate) fn ensure_dir(path: &Path) -> Result<(), ApiError> {
 fn access_policy(access: WorkspaceAccess, writable_root: String) -> SandboxPolicy {
     // 本地开发逃生门：显式 `ROOSTBOT_UNSAFE_FULL_ACCESS=1` 时忽略 access。
     // 生产不得设置；名字里的 UNSAFE 是字面意思。
-    if roostbot_sandbox::unsafe_full_access_from_env() {
+    if roostbot_core::flags::unsafe_full_access_from_env() {
         return SandboxPolicy::DangerFullAccess;
     }
     match access {
@@ -455,7 +455,7 @@ pub(crate) fn workspace_composite_fs_in(
 ) -> Result<Arc<dyn FileSystem>, ApiError> {
     let backend = workspace_backend(state, workspace)?;
     // `.agents/**` 的写权限跟工作区 `access` 一致：只读工作区里连记忆也不能写。
-    let writable = roostbot_sandbox::unsafe_full_access_from_env()
+    let writable = roostbot_core::flags::unsafe_full_access_from_env()
         || !matches!(workspace.access, WorkspaceAccess::ReadOnly);
 
     // 用户记忆（跨工作区）：根由服务端按 principal 决定，不接受客户端传。

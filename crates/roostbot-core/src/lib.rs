@@ -6,6 +6,7 @@
 pub mod action;
 pub mod clock;
 pub mod error;
+pub mod flags;
 pub mod hash;
 pub mod id;
 pub mod integrations;

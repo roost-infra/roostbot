@@ -36,12 +36,12 @@ use futures_util::Stream;
 use roostbot_core::ComputerId;
 use roostbot_db::{NewSandboxRun, SandboxRunRepo};
 use roostbot_policy::SandboxPolicy;
+use roostbot_ports::desktop::{DesktopError, DesktopRuntime};
 use roostbot_ports::{
     ExecError, ExecRequest, ExecServer, SandboxFailureKind, SandboxHandle, SandboxProvider,
     SandboxProviderKind, SandboxSpec, SandboxState,
 };
 use roostbot_protocol::workspace::FIXED_STORAGE_BYTES;
-use roostbot_sandbox::{DesktopError, DesktopRuntime};
 use roostbot_store::{
     ComputerKind, ComputerRecord, ComputerStatus, ComputerStore, NewComputer, NewSshPairing,
     PrimaryOutcome, ResourceTier, SshClientKey, SshPairing, SshPairingStatus,
@@ -107,24 +107,24 @@ pub fn tiers_for(kind: ComputerKind) -> &'static [ResourceTier] {
 /// （[`ComputerService::record_sandbox_closed`]）都从这里取，避免出现
 /// “按 2 CPU 创建、按 4 CPU 上报”的两套数值（#231 review）。
 ///
-/// standard / performance / max 沿用 `roostbot_sandbox::SandboxTier::resources()`
+/// standard / performance / max 沿用 `roostbot_ports::sandbox::SandboxTier::resources()`
 /// 的文档值；`xlarge` 是 E2B 的额外档位（max 的 2 倍）。
 const fn tier_resources(tier: ResourceTier) -> (f32, u32, u32) {
     let (cpu, memory_mb, disk_gb) = match tier {
         ResourceTier::Standard => {
-            let resources = roostbot_sandbox::SandboxTier::Standard.resources();
+            let resources = roostbot_ports::sandbox::SandboxTier::Standard.resources();
             (resources.cpu, resources.memory_mb, resources.disk_gb)
         }
         ResourceTier::Performance => {
-            let resources = roostbot_sandbox::SandboxTier::Performance.resources();
+            let resources = roostbot_ports::sandbox::SandboxTier::Performance.resources();
             (resources.cpu, resources.memory_mb, resources.disk_gb)
         }
         ResourceTier::Max => {
-            let resources = roostbot_sandbox::SandboxTier::Max.resources();
+            let resources = roostbot_ports::sandbox::SandboxTier::Max.resources();
             (resources.cpu, resources.memory_mb, resources.disk_gb)
         }
         ResourceTier::Xlarge => {
-            let resources = roostbot_sandbox::SandboxTier::Max.resources();
+            let resources = roostbot_ports::sandbox::SandboxTier::Max.resources();
             (
                 resources.cpu.saturating_mul(2),
                 resources.memory_mb.saturating_mul(2),

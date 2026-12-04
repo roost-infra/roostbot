@@ -1415,7 +1415,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                 code_cwd.clone(),
             ));
 
-            let exec_policy = if roostbot_sandbox::unsafe_full_access_from_env() {
+            let exec_policy = if roostbot_core::flags::unsafe_full_access_from_env() {
                 roostbot_policy::ExecPolicy::allow_all()
             } else {
                 roostbot_policy::ExecPolicy::default()

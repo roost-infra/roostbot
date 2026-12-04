@@ -47,7 +47,6 @@ roostbot-vault = { workspace = true }
 roostbot-grant = { workspace = true }
 # 控制面只认 SandboxProvider，工具层只认 ExecServer（见 docs/design/sandbox-providers.md）。
 roostbot-ports = { workspace = true }
-roostbot-sandbox = { workspace = true }
 # 指标 / trace：未配置时是 no-op（见 crates/roostbot-telemetry）。
 roostbot-telemetry = { workspace = true }
 # SSH 客户端密钥：Ed25519 生成用 ring（已在 reqwest/rustls 的依赖树里，不新增编译单元）。
@@ -78,13 +77,19 @@ sha2 = { workspace = true }
 hmac = { workspace = true }
 tracing = { workspace = true }
 sqlx = { workspace = true }
-reqwest = { workspace = true }
+# `query`：`news_chain` 用 `RequestBuilder::query`。它以前是**靠 roostbot-sandbox
+# 传递启用**的（feature 统一），把那个依赖降为 dev 之后才暴露出来——自己用到的
+# feature 必须自己声明。
+reqwest = { workspace = true, features = ["query"] }
 # 浏览器 MCP 端点的解析/校验（`BrowserMcpConfig.url`）；url 已在 reqwest 的依赖树里，
 # 不新增编译单元。
 url = "2"
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# 只有测试要本地执行器骨架（`roostbot_sandbox::local::LocalExecServer`）。
+# 生产路径的沙箱由装配根注入（`apps/assembly`），控制面只依赖 `SandboxProvider` 接口。
+roostbot-sandbox = { workspace = true }
 # 行情/SEC 的工具装配搬到了 pack（`roostbot-finance-tools::pack`）；
 # 控制面的测试仍要断言工具清单，所以只在测试里依赖它。
 roostbot-finance-tools = { workspace = true }

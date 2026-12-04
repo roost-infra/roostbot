@@ -157,7 +157,6 @@ const ACCEPTED = [
 const WHITELIST = [
   // A 组：C → D 的实现依赖。api 是今天的装配根（apps/server 的实现依赖还全在 dev-dependencies），
   // 所以它必须自己 new 出数据面；L6 把装配搬回 apps/server 后这些边才会消失。
-  { key: 'plane:roostbot-api->roostbot-sandbox', reason: 'api 自己构造 sandbox registry', todo: 'L6' },
   { key: 'plane:roostbot-api->roostbot-tools', reason: 'api 自己装配工具面', todo: 'L6' },
   // `api → exec`、`vault → tools`、`api → telemetry-otlp`、`models → providers` 已消除。
   // 剩下的是 api 的工具/沙箱/模型工厂装配债。pack 边里 `finance-tools` 已在 V7a 断开

@@ -351,7 +351,7 @@ impl TurnTools {
     /// 本回合需要人工批准的工具（grant 快照优先）。
     #[must_use]
     pub fn guarded(&self) -> &[String] {
-        if roostbot_sandbox::unsafe_full_access_from_env() {
+        if roostbot_core::flags::unsafe_full_access_from_env() {
             return &[];
         }
         &self.guarded
@@ -366,7 +366,7 @@ impl TurnTools {
     /// `ask` / `edits` 下，direct（MCP JSON 工具）调用也要问一次。
     #[must_use]
     pub fn approval_requires_gate(&self) -> bool {
-        if roostbot_sandbox::unsafe_full_access_from_env() {
+        if roostbot_core::flags::unsafe_full_access_from_env() {
             return false;
         }
         matches!(self.approval, Some(ApprovalMode::Ask | ApprovalMode::Edits))
@@ -540,7 +540,7 @@ fn allowed_by(allow: &[String], deny: &[String], name: &str) -> bool {
 /// 审批只是"要不要问人"这一层。
 #[must_use]
 pub fn guarded_tools(bot: Option<&Bot>, local_exec: bool) -> Vec<String> {
-    if roostbot_sandbox::unsafe_full_access_from_env() {
+    if roostbot_core::flags::unsafe_full_access_from_env() {
         return Vec::new();
     }
     let fallback = approval_broker::guarded_tools_from_env(local_exec);
@@ -600,7 +600,7 @@ pub fn guarded_actions(bot: Option<&Bot>) -> Vec<ActionKind> {
 
 /// [`guarded_actions`] / [`TurnTools::guarded_actions`] 的共同实现。
 fn guarded_actions_for(approval: Option<ApprovalMode>) -> Vec<ActionKind> {
-    if roostbot_sandbox::unsafe_full_access_from_env() {
+    if roostbot_core::flags::unsafe_full_access_from_env() {
         return Vec::new();
     }
     match approval {
@@ -670,7 +670,7 @@ impl BackgroundToolGate {
     pub fn new(guarded: impl IntoIterator<Item = String>) -> Self {
         Self {
             guarded: guarded.into_iter().collect(),
-            unsafe_full_access: roostbot_sandbox::unsafe_full_access_from_env(),
+            unsafe_full_access: roostbot_core::flags::unsafe_full_access_from_env(),
         }
     }
 

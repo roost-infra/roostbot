@@ -39,20 +39,7 @@ fn default_path() -> String {
     format!("{}:{DEFAULT_PATH}", user_bin.display())
 }
 
-/// `ROOSTBOT_ALLOW_LOCAL_EXEC=1` 是否生效。
-///
-/// 这是**本地执行面**的唯一开关（`LocalProvider::from_env` 与审批层共用同一份
-/// 判定）：只有显式打开时，本地执行才算"配置好的执行面"；审批层据此决定要不要
-/// 把 `run_command` / `execute_code` 加回守卫名单（本地命令没有隔离边界）。
-#[must_use]
-pub fn allow_local_exec_from_env() -> bool {
-    matches!(
-        std::env::var("ROOSTBOT_ALLOW_LOCAL_EXEC")
-            .ok()
-            .map(|value| value.trim().to_ascii_lowercase()),
-        Some(ref value) if matches!(value.as_str(), "1" | "true" | "yes")
-    )
-}
+use roostbot_core::flags::allow_local_exec_from_env;
 
 fn denied(message: impl Into<String>) -> ExecError {
     ExecError::Denied(message.into())

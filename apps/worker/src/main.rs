@@ -160,6 +160,14 @@ async fn main() -> anyhow::Result<()> {
         builder = builder.with_billing_backend(Arc::new(billing));
     }
     builder = with_gateway(builder, gateway);
+    // 沙箱 / 桌面：装配根注入（与 `apps/server` 同一套；原来靠 api 里的
+    // `SandboxChoice::FromEnv` 兜底，那个兜底已经删掉——控制面不构造实现）。
+    if let Some(provider) = roostbot_assembly::sandbox_provider() {
+        builder = builder.with_sandbox_provider(provider);
+    }
+    if let Some(runtime) = roostbot_assembly::desktop_runtime() {
+        builder = builder.with_desktop_runtime(runtime);
+    }
     let state = builder.build();
     // jobs / approvals / inbox / 连接池的 15s 采样（worker 也开：两个进程各报一份，
     // 进程级 gauge 本来就该按实例区分）。

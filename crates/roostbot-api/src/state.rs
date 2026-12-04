@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use roostbot_agent::model::Model;
 use roostbot_core::{Integrations, Settings, WorkspaceId};
 use roostbot_ports::ExecServer;
+use roostbot_ports::desktop::DesktopRuntime;
 use roostbot_ports::sandbox::SandboxProvider;
-use roostbot_sandbox::DesktopRuntime;
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BlobStore, BotMarketStore, BotStore,
     ChartAnnotationStore, CodeReviewStore, ComputerStore, DesktopSessionStore, DiskMemoryStore,
@@ -481,7 +481,7 @@ pub struct AppStateBuilder {
 /// 三态的原因：`Option` 的 `None` 同时表示"没设置"与"显式关闭"，而这两件事
 /// 在测试里必须能区分（一个要用环境变量，一个要断言 503）。
 enum SandboxChoice {
-    FromEnv,
+    /// 没有沙箱。**默认值**：装配根负责按环境构造并注入（`apps/assembly`）。
     Disabled,
     Provider(Arc<dyn SandboxProvider>),
 }
@@ -978,18 +978,14 @@ impl AppStateBuilder {
 
         // 桌面跟随沙箱来源：生产（FromEnv）按同一份配置构造，测试注入的 provider
         // 不会偷偷读环境变量。判定要在 `self.sandbox` 被移走之前做。
-        let sandbox_from_env = matches!(self.sandbox, SandboxChoice::FromEnv);
         let sandbox = match self.sandbox {
             SandboxChoice::Provider(provider) => Some(provider),
             SandboxChoice::Disabled => None,
-            SandboxChoice::FromEnv => crate::sandbox::provider_from_env(),
         };
         let desktop = match self.desktop {
             DesktopChoice::Runtime(runtime) => Some(runtime),
             DesktopChoice::Disabled => None,
-            DesktopChoice::FollowSandbox if sandbox_from_env => {
-                roostbot_sandbox::desktop_runtime_from_env()
-            }
+            // 桌面同样由装配根注入（`apps/assembly::desktop_runtime`）。
             DesktopChoice::FollowSandbox => None,
         };
         // 交棒账本只在有数据库时存在（内存模式没有"另一个进程"来收命令）。
@@ -1298,7 +1294,7 @@ impl AppState {
             secrets: None,
             subagent: None,
             insight: None,
-            sandbox: SandboxChoice::FromEnv,
+            sandbox: SandboxChoice::Disabled,
             desktop: DesktopChoice::FollowSandbox,
             browser: BrowserChoice::FromEnv,
             browser_mcp: None,
