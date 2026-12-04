@@ -162,6 +162,10 @@ cast_possible_truncation = "allow"
 # 只要行号级 debug（backtrace 仍可用），通常能省 60% 以上。
 [profile.dev]
 debug = "line-tables-only"
+# 增量编译缓存会涨到几十 GB（实测一次会话 39 GB，本机因此三次写满磁盘），
+# 而它换来的只是"改一行少等十几秒"（api 单 crate 重建：无增量 29s，有增量约 15s）。
+# 对这个规模的工作区不划算：关掉。单个 crate 的重建仍然只重编它自己。
+incremental = false
 
 [profile.release]
 lto = "thin"
