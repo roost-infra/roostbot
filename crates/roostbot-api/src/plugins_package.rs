@@ -24,10 +24,19 @@
 //!
 //! 分隔拼进同一条 `content`。二进制文件跳过并记一条 warning——技能存储只有
 //! 一个 `content` 字段，v1 不做多文件归档（这是与 dsalpha 的已知差距）。
+//!
+//! ADR 0054 之后这一层还多承担一件事：**整棵包树要留下来**。插件安装要把包
+//! 摊进用户沙箱（`servers/news/server.py` 这类"没被建模"的文件正是要跑的东西），
+//! 所以校验结果多带一份 [`ValidatedPackage::files`]；控制面另外留一份字节
+//! （[`stash_package`] / [`load_package`]，落在部署的 data_dir 里），沙箱被重建
+//! 后可以直接重新 stage。写库仍然一律留给 [`crate::plugin_fanout`]：这一层碰的
+//! 只有内存和那个 data_dir，不碰数据库。
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
+use roostbot_store::plugin::PluginPackageFile;
 use roostbot_store::{
     MAX_MANIFEST_BYTES, MAX_PACKAGE_FILES, MAX_README_BYTES, MAX_UNPACKED_BYTES, ManifestError,
     PluginManifest,
@@ -140,10 +149,25 @@ pub struct ValidatedPackage {
     /// `plugin.json.secrets` 声明的凭据（安装前必须可解析）。
     pub secrets: Vec<SecretPlan>,
     /// 没有被建模的包根顶层条目（README 之外的 LICENSE / 扩展目录）。
+    ///
+    /// **它们仍然留在 [`Self::files`] 里**：插件可以自带 server 代码
+    /// （`servers/news/server.py`），沙箱要把它摊进 `${PLUGIN_ROOT}`。这个清单
+    /// 只回答"插件模型不建模哪些条目"（给用户看的 info 诊断），不回答"哪些条目
+    /// 被丢掉了"——ADR 0054 之后一个字节都不丢。
     pub dropped_files: Vec<String>,
+    /// 整棵归一化后的包树，**路径相对包根**（`/` 分隔，已剥掉唯一的外层包装目录）。
+    ///
+    /// 为什么要留着全部字节（而不只是 `skills/` / `agents/` / 两个 json）：沙箱里
+    /// 的 `install` / `start` 要读 `requirements.txt`、要跑 `servers/news/server.py`。
+    /// 相对包根是因为清单里写的相对路径（`-r requirements.txt`）就是相对包根。
+    pub files: PackageFiles,
     /// 找到清单的方言：`canonical` / `claude` / `codex` / `cursor` / `bare`。
     pub dialect: &'static str,
     /// 整包规范化内容指纹（sha256，`sha256:<hex>`）。更新时写回 `plugins.content_hash`。
+    ///
+    /// 输入是 [`Self::files`] 这棵**完整**归一化包树（含 `servers/` 这类没被
+    /// 插件模型建模的文件），所以它同时是控制面留档（[`stash_package`]）与沙箱
+    /// 重建（`reprovision`）的键：任何一个文件改一个字节都必须换新键。
     pub content_hash: String,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -153,61 +177,68 @@ impl ValidatedPackage {
     pub fn name(&self) -> &str {
         &self.manifest.name
     }
+
+    /// 整棵包树的清单 `[{path,size,sha256}]`（ADR 0054 §3）。
+    ///
+    /// 落成 `plugins.package_manifest`：沙箱重建后按它对账"控制面留的那份树"还是
+    /// 不是当初落地的那一份。顺序即路径升序（[`PackageFiles`] 是 `BTreeMap`，
+    /// 迭代本身就是有序的）；`sha256` 是裸十六进制——`sha256:` 前缀是整包指纹
+    /// `content_hash` 的写法，两者别混。
+    #[must_use]
+    pub fn package_manifest(&self) -> Vec<PluginPackageFile> {
+        self.files
+            .iter()
+            .map(|(path, bytes)| PluginPackageFile {
+                path: path.clone(),
+                size: bytes.len() as u64,
+                sha256: sha256_hex(bytes),
+            })
+            .collect()
+    }
 }
 
-/// 规范化内容指纹：manifest 原文 + mcp 原文 + README + 技能正文 + subagent 记录。
+/// 整包规范化内容指纹：按路径升序，把**完整归一化包树**的每个相对路径与文件
+/// 字节依次喂进 sha256；路径和内容都带长度前缀，边界是明确的。
 ///
-/// 数组都按稳定顺序（skills/subagents 在采集时已排序），JSON 走 serde_json 的
-/// 确定性键序。目的不是可读性，而是"同内容同 hash、改一个字节就不同"。
-fn content_hash(
-    manifest: &PluginManifest,
-    mcp_document: Option<&Value>,
-    readme: Option<&str>,
-    skills: &[SkillPlan],
-    subagents: &[SubagentPlan],
-) -> String {
+/// 为什么是整棵树而不是"建模过的字段"：这个指纹同时是控制面留档
+/// （[`stash_package`]）与沙箱重建（`reprovision`）的键。只哈希 manifest /
+/// skills / agents 会让 `servers/news/server.py` 这种没被建模的文件改完仍复用
+/// 旧留档目录——更新只改脚本时，沙箱重建会从旧树里恢复旧脚本。因此任何文件改
+/// 一个字节都必须换新键；同一棵归一化树（路径集合与字节全部相同）必须同键，
+/// 留档才能复用。
+///
+/// 输入是 [`PackageFiles`]（`BTreeMap`），迭代顺序即路径升序；外层包装目录已在
+/// 校验时剥掉，所以"包在 `repo-main/` 里"与"包在根"同树同键。
+fn content_hash(files: &PackageFiles) -> String {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
-    hasher.update(b"roostbot-plugin-v1\0");
-    hasher.update(serde_json::to_vec(&manifest.to_value()).unwrap_or_default());
-    hasher.update(b"\0");
-    if let Some(document) = mcp_document {
-        hasher.update(serde_json::to_vec(document).unwrap_or_default());
-    }
-    hasher.update(b"\0");
-    if let Some(readme) = readme {
-        hasher.update(readme.as_bytes());
-    }
-    hasher.update(b"\0");
-    for skill in skills {
-        hasher.update(skill.dir.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(skill.content.as_bytes());
-        hasher.update(b"\0");
-    }
-    for subagent in subagents {
-        // 归一化后的整条记录都进 hash：只改 description / display_name 也算新内容，
-        // 否则更新时会把"展示字段变了"误判成没变。
-        hasher.update(subagent.key.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(subagent.name.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(subagent.display_name.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(subagent.description.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(subagent.instructions.as_bytes());
-        hasher.update(b"\0");
+    hasher.update(b"roostbot-plugin-tree-v1\0");
+    for (path, bytes) in files {
+        // 长度前缀固定"路径 / 内容"的边界：`a` + `bc` 与 `ab` + `c` 不能撞流。
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
     }
     let digest = hasher.finalize();
-    let mut out = String::with_capacity("sha256:".len() + digest.len() * 2);
-    out.push_str("sha256:");
-    for byte in digest {
+    format!("sha256:{}", hex(&digest))
+}
+
+/// 裸十六进制（小写）。整包指纹与单文件指纹共用同一份拼法。
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         use std::fmt::Write as _;
         write!(out, "{byte:02x}").expect("写 String 不会失败");
     }
     out
+}
+
+/// 单个文件的 sha256（裸十六进制，无 `sha256:` 前缀）。
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex(&Sha256::digest(bytes))
 }
 
 /// 解包 / 发现 / 清单校验的失败。全部映射成 **422**（可重试的是客户端的问题）。
@@ -324,13 +355,18 @@ pub fn validate_files(
             .then_with(|| left.code.cmp(&right.code))
     });
 
-    let content_hash = content_hash(
-        &manifest,
-        mcp_document.as_ref(),
-        readme.as_deref(),
-        &skills,
-        &subagents,
-    );
+    // 沙箱把整棵树摊进 `${PLUGIN_ROOT}`，所以这里把**包根**剥掉：清单里的相对
+    // 路径（`-r requirements.txt`、`servers/news/server.py`）都是相对包根的；
+    // 留着 `repo-main/` 会让 `${SERVER_ROOT}/requirements.txt` 指向不存在的位置。
+    // `under` 只是过滤，不丢内容——ADR 0054 之后包里一个字节都不丢。
+    let mut package_files = PackageFiles::new();
+    for (path, data) in files {
+        if let Some(relative) = under(&path, &root.root) {
+            package_files.insert(relative.to_owned(), data);
+        }
+    }
+    // 留档 / 重建用的就是这棵树，指纹必须从**同一份**字节算（见 `content_hash`）。
+    let content_hash = content_hash(&package_files);
 
     Ok(ValidatedPackage {
         manifest,
@@ -342,10 +378,209 @@ pub fn validate_files(
         subagents,
         secrets,
         dropped_files,
+        files: package_files,
         dialect: root.dialect,
         content_hash,
         diagnostics,
     })
+}
+
+// ---------------------------------------------------------------- 控制面留存
+
+/// 控制面留存包树的目录名：`<data_dir>/plugin-packages/`。
+pub const PACKAGE_STASH_DIR: &str = "plugin-packages";
+
+/// 包树在控制面的落点：`<root>/plugin-packages/<user>/<plugin>/<content_hash>/`。
+///
+/// 三段都来自进程外部（principal / 包名 / 指纹），所以逐段过
+/// [`stash_component`]——防的是"用户可控字符串直接变成文件系统路径"，不指望
+/// 调用方都校验过。
+fn package_stash_dir(root: &Path, user_id: &str, plugin: &str, content_hash: &str) -> PathBuf {
+    root.join(PACKAGE_STASH_DIR)
+        .join(stash_component(user_id))
+        .join(stash_component(plugin))
+        .join(stash_component(content_hash))
+}
+
+/// 一段路径的安全形式：`[A-Za-z0-9._-]` 原样保留，其余按 UTF-8 字节做 `%XX`
+/// 转义。
+///
+/// 为什么是转义而不是"换成 `-`"：换字符会让两个不同的 id（`a:b` / `a-b`）落到
+/// 同一个目录，也就是一个插件读到另一个插件的包树；转义是一对一的。`.` / `..`
+/// / 空段整段转义，否则它们会把路径指回上层或让 `join` 少一级。
+fn stash_component(raw: &str) -> String {
+    let safe = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
+    let all_dots = raw.bytes().all(|byte| byte == b'.');
+    if !raw.is_empty() && !all_dots {
+        return raw
+            .bytes()
+            .map(|byte| {
+                if safe(byte) {
+                    char::from(byte).to_string()
+                } else {
+                    format!("%{byte:02x}")
+                }
+            })
+            .collect();
+    }
+    // 空串与全点段：转义后仍然可读（`..` → `%2e%2e`），且不会碰撞。
+    raw.bytes().fold(String::new(), |mut out, byte| {
+        use std::fmt::Write as _;
+        // `write!` 到 String 不可能失败（`String` 的 `fmt::Write` 永远 Ok）。
+        let _ = write!(out, "%{byte:02x}");
+        out
+    })
+}
+
+/// 把包树写到控制面的 `<root>/plugin-packages/…` 下，返回落点目录。
+///
+/// 沙箱会被重建（docker recreate / 镜像换代），重建后要能不看用户重装一次就
+/// 重新 stage，所以字节留在控制面（ADR 0054 §3）；`root` 是部署的 data_dir，
+/// 由调用方解析——这一层不认识 `AppState`。
+///
+/// 幂等 + 原子：目录已存在就直接返回（内容寻址，同一份指纹 = 同一棵树）；
+/// 否则先写兄弟临时目录再 `rename`。两个并发安装同一份内容时，谁都不会读到
+/// 一棵写了一半的树，也不会互相覆盖。
+pub fn stash_package(
+    root: &Path,
+    user_id: &str,
+    plugin: &str,
+    content_hash: &str,
+    files: &PackageFiles,
+) -> std::io::Result<PathBuf> {
+    let dir = package_stash_dir(root, user_id, plugin, content_hash);
+    if dir.is_dir() {
+        return Ok(dir);
+    }
+    let parent = dir.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "包树落点没有父目录（root 不能是文件系统根）",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+    // 临时目录用随机后缀：并发者各有各的，最后只有一个人 rename 成功。
+    let staging = parent.join(format!(".tmp-{}", uuid::Uuid::now_v7()));
+    if let Err(err) = write_package_tree(&staging, files) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&staging, &dir) {
+        let _ = std::fs::remove_dir_all(&staging);
+        // 并发者先 rename 成功：内容相同，直接用它的那份。
+        if dir.is_dir() {
+            return Ok(dir);
+        }
+        return Err(err);
+    }
+    Ok(dir)
+}
+
+/// 读回 [`stash_package`] 留下的包树。
+///
+/// 目录不存在 → `ErrorKind::NotFound`：0096 之前装的插件没留过树，调用方要按
+/// "需要用户重新上传"处理，而不是 stage 一棵空树假装成功。
+///
+/// 路径判据比归档更严（这里的输入是**磁盘上的文件名**，可能是有人手工塞进去
+/// 的）：绝对路径 / `..` / 反斜杠 / 空段一律**拒绝**而非净化——这些字节会被
+/// 重新写进用户沙箱，净化会把"两个不同文件"写成同一个沙箱路径。
+pub fn load_package(
+    root: &Path,
+    user_id: &str,
+    plugin: &str,
+    content_hash: &str,
+) -> std::io::Result<PackageFiles> {
+    let dir = package_stash_dir(root, user_id, plugin, content_hash);
+    let mut files = PackageFiles::new();
+    let mut total = 0usize;
+    read_package_tree(&dir, "", &mut files, &mut total)?;
+    Ok(files)
+}
+
+/// 严格相对路径：与 `plugin_sandbox::safe_relative` 同一套判据。
+fn strict_relative(path: &str) -> Option<String> {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+        return None;
+    }
+    if path
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
+fn write_package_tree(dir: &Path, files: &PackageFiles) -> std::io::Result<()> {
+    for (path, bytes) in files {
+        let Some(relative) = strict_relative(path) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("包内路径非法: {path}"),
+            ));
+        };
+        let dest = dir.join(&relative);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, bytes)?;
+    }
+    Ok(())
+}
+
+fn read_package_tree(
+    dir: &Path,
+    prefix: &str,
+    files: &mut PackageFiles,
+    total: &mut usize,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "包树里的文件名不是 UTF-8",
+            ));
+        };
+        let path = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            read_package_tree(&entry.path(), &path, files, total)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            // 符号链接 / 设备文件：stash 只写普通文件，出现别的说明有人动过。
+            // 跳过而不跟随——跟随会把沙箱外的文件读进"包"里。
+            continue;
+        }
+        let Some(relative) = strict_relative(&path) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("包树里的路径非法: {path}"),
+            ));
+        };
+        let data = std::fs::read(entry.path())?;
+        *total = total.saturating_add(data.len());
+        if *total > MAX_UNPACKED_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("留存包树超过 {MAX_UNPACKED_BYTES} 字节上限"),
+            ));
+        }
+        files.insert(relative, data);
+        if files.len() > MAX_PACKAGE_FILES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("留存包树的文件数超过 {MAX_PACKAGE_FILES}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 解包
@@ -962,6 +1197,18 @@ fn validate_mcp_entry_schema(
         "url",
         "headers",
         "description",
+        // 进 system prompt 的说明 / 指令 / 暴露形态。装完之后 agent 就是靠这两条
+        // 知道"这套工具是干什么的、什么时候该用"，所以它们是 mcp.json 的一等字段，
+        // 不是给 UI 看的装饰。
+        "instruction",
+        "tool_exposure_mode",
+        // ADR 0054：放置与沙箱落地块。**结构**在这一层把关（是字符串 / 是对象），
+        // **语义**归 `plugin_fanout` + `plugin_sandbox`（一条坏条目只该废掉自己
+        // 那一台，不该让整包装不上）。不给它们开口子的话，带 `sandbox` 块的包会
+        // 在 closed schema 这里整包被拒——正是"HTTP 服务反而成了控制面 preset"
+        // 那条老问题的镜像。
+        "placement",
+        "sandbox",
     ];
     for field in entry.keys() {
         if !ALLOWED.contains(&field.as_str()) {
@@ -971,7 +1218,14 @@ fn validate_mcp_entry_schema(
             });
         }
     }
-    for field in ["type", "transport", "command", "url", "description"] {
+    for field in [
+        "type",
+        "transport",
+        "command",
+        "url",
+        "description",
+        "placement",
+    ] {
         if let Some(value) = entry.get(field)
             && !value.is_null()
             && !value.is_string()
@@ -981,6 +1235,15 @@ fn validate_mcp_entry_schema(
                 reason: "必须是字符串".to_owned(),
             });
         }
+    }
+    if let Some(value) = entry.get("sandbox")
+        && !value.is_null()
+        && !value.is_object()
+    {
+        return Err(PackageError::InvalidManifest {
+            field: format!("mcpServers.{key}.sandbox"),
+            reason: "必须是对象（sandbox 块）".to_owned(),
+        });
     }
     if let Some(value) = entry.get("args")
         && !value.is_null()
@@ -1821,6 +2084,52 @@ mod tests {
         );
     }
 
+    /// CodeRabbit major（PR #365）：留档键必须覆盖**整棵**归一化包树，不能只看
+    /// 建模过的字段。只改 `servers/news/server.py` 这种没被建模的脚本也要换指纹，
+    /// 否则沙箱重建后会从旧留档目录里恢复旧脚本。
+    #[test]
+    fn content_hash_covers_unmodeled_package_files() {
+        fn package_with(server: &[u8]) -> Vec<u8> {
+            zip_of(&[
+                ("plugin.json", br#"{"name":"news","version":"1.0.0"}"#),
+                ("servers/news/server.py", server),
+            ])
+        }
+        let one =
+            validate_package(&package_with(b"print('v1')\n"), Some("news.zip"), None).expect("v1");
+        let two =
+            validate_package(&package_with(b"print('v2')\n"), Some("news.zip"), None).expect("v2");
+        assert_ne!(
+            one.content_hash, two.content_hash,
+            "只改非 manifest 的脚本也必须换留档键"
+        );
+
+        let again = validate_package(&package_with(b"print('v1')\n"), Some("news.zip"), None)
+            .expect("同一棵树");
+        assert_eq!(
+            one.content_hash, again.content_hash,
+            "同一棵归一化树必须同指纹（留档才能复用）"
+        );
+    }
+
+    /// 归一化之后相同的包树必须恒等：外层包装目录（forge archive 的
+    /// `<repo>-<ref>/`）剥掉后，同一份内容不能因为来源不同而换留档键。
+    #[test]
+    fn content_hash_is_equal_for_the_same_normalized_tree() {
+        let plain = zip_of(&[
+            ("plugin.json", br#"{"name":"pack","version":"1.0.0"}"#),
+            ("servers/news/server.py", b"print('news')\n"),
+        ]);
+        let plain = validate_package(&plain, Some("pack.zip"), None).expect("plain");
+        let wrapped = validate_package(&zip_with_wrapper("repo-main"), Some("repo-main.zip"), None)
+            .expect("wrapper");
+        assert_eq!(plain.files, wrapped.files, "归一化后的包树必须一样");
+        assert_eq!(
+            plain.content_hash, wrapped.content_hash,
+            "同一棵归一化树必须同留档键"
+        );
+    }
+
     #[test]
     fn archive_directory_entry_path_traversal_is_fatal() {
         for bytes in [
@@ -1957,5 +2266,231 @@ mod tests {
         let package = validate_package(&bytes, Some("pack.zip"), None).expect("crlf subagent");
         assert_eq!(package.subagents.len(), 1);
         assert_eq!(package.subagents[0].instructions, "Do it.\r\n");
+    }
+
+    /// ADR 0054：包里没被建模的文件（server 代码）也要留在整棵树里，否则沙箱里
+    /// 的 `install` / `start` 没有任何东西可跑。
+    #[test]
+    fn unmodeled_server_files_stay_in_the_package_tree() {
+        let server = b"print('news')\n";
+        let bytes = zip_of(&[
+            ("plugin.json", br#"{"name":"news-mcp","version":"1.0.0"}"#),
+            (
+                "mcp.json",
+                br#"{"mcpServers":{"news":{"type":"http","url":"http://127.0.0.1:50059/mcp"}}}"#,
+            ),
+            ("servers/news/server.py", server),
+            ("requirements.txt", b"mcp==1.2.3\n"),
+        ]);
+        let package = validate_package(&bytes, Some("news.zip"), None).expect("带 server 代码");
+        assert_eq!(
+            package
+                .files
+                .get("servers/news/server.py")
+                .map(Vec::as_slice),
+            Some(&server[..]),
+            "server 代码必须原样留在包树里"
+        );
+        assert_eq!(
+            package.files.get("requirements.txt").map(Vec::as_slice),
+            Some(&b"mcp==1.2.3\n"[..])
+        );
+        assert!(
+            package.dropped_files.contains(&"servers".to_owned()),
+            "没建模的顶层条目仍要进 info 诊断"
+        );
+
+        let manifest = package.package_manifest();
+        let entry = manifest
+            .iter()
+            .find(|file| file.path == "servers/news/server.py")
+            .expect("清单里有 server 代码");
+        assert_eq!(entry.size, server.len() as u64);
+        assert_eq!(entry.sha256, sha256_hex(server));
+        assert_eq!(entry.sha256.len(), 64, "裸十六进制，不带 sha256: 前缀");
+        let mut paths: Vec<&str> = manifest.iter().map(|file| file.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            manifest
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            "清单按路径升序"
+        );
+    }
+
+    /// 包树以**包根**为基准：外层包装目录不能带进 `${PLUGIN_ROOT}`。
+    #[test]
+    fn package_tree_is_relative_to_the_package_root() {
+        let bytes = zip_with_wrapper("repo-main");
+        let package = validate_package(&bytes, Some("pack.zip"), None).expect("包装目录");
+        assert_eq!(package.name(), "pack");
+        assert!(
+            package.files.contains_key("plugin.json"),
+            "包装目录必须剥掉，实际是 {:?}",
+            package.files.keys().collect::<Vec<_>>()
+        );
+        assert!(package.files.contains_key("servers/news/server.py"));
+        assert!(
+            !package
+                .files
+                .keys()
+                .any(|path| path.starts_with("repo-main/")),
+            "路径不能带包装目录前缀"
+        );
+    }
+
+    /// 带唯一外层包装目录的 zip（forge 的 archive 就是这个形状）。
+    fn zip_with_wrapper(dir_name: &str) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buffer);
+            for (path, data) in [
+                ("plugin.json", &br#"{"name":"pack","version":"1.0.0"}"#[..]),
+                ("servers/news/server.py", &b"print('news')\n"[..]),
+            ] {
+                zip.start_file(
+                    format!("{dir_name}/{path}"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .expect("写 zip 条目");
+                zip.write_all(data).expect("写 zip 内容");
+            }
+            zip.finish().expect("收口 zip");
+        }
+        buffer.into_inner()
+    }
+
+    /// 控制面留存：stash → load 逐字节一致，且重复 stash 是幂等的。
+    #[test]
+    fn stash_and_load_round_trip_byte_identically() {
+        let temp = tempfile::TempDir::new().expect("临时目录");
+        let mut files = PackageFiles::new();
+        files.insert("plugin.json".to_owned(), br#"{"name":"pack"}"#.to_vec());
+        files.insert("servers/news/server.py".to_owned(), b"print(1)\n".to_vec());
+        // 二进制也要能原样往返：stage 走的是 base64 分支，差一个字节都不行。
+        files.insert(
+            "assets/logo.bin".to_owned(),
+            vec![0u8, 159, 146, 150, 255, 0],
+        );
+
+        let dir = stash_package(temp.path(), "user-alice", "pack", "sha256:abc123", &files)
+            .expect("留存包树");
+        assert!(
+            dir.ends_with("sha256%3aabc123"),
+            "指纹里的 `:` 要转义成安全的目录名: {}",
+            dir.display()
+        );
+        assert!(
+            dir.starts_with(temp.path().join(PACKAGE_STASH_DIR).join("user-alice")),
+            "落点必须是 <data_dir>/plugin-packages/<user>/<plugin>/<hash>: {}",
+            dir.display()
+        );
+
+        let loaded =
+            load_package(temp.path(), "user-alice", "pack", "sha256:abc123").expect("读回包树");
+        assert_eq!(loaded, files);
+
+        let again = stash_package(temp.path(), "user-alice", "pack", "sha256:abc123", &files)
+            .expect("重复留存");
+        assert_eq!(again, dir, "同一份内容只留一次");
+    }
+
+    /// 回归（PR #365 CodeRabbit major）：更新只改 `servers/news/server.py` 时，
+    /// 留档必须落进新目录；沙箱重建后 `reprovision` 用插件的 `content_hash`
+    /// 读回的必须是新脚本，而不是第一次安装留下的旧树。
+    #[test]
+    fn stash_uses_the_whole_tree_fingerprint_for_reprovision() {
+        fn package_with(server: &[u8]) -> ValidatedPackage {
+            let bytes = zip_of(&[
+                ("plugin.json", br#"{"name":"news","version":"1.0.0"}"#),
+                ("servers/news/server.py", server),
+            ]);
+            validate_package(&bytes, Some("news.zip"), None).expect("校验包")
+        }
+        let v1 = package_with(b"print('v1')\n");
+        let v2 = package_with(b"print('v2')\n");
+        assert_ne!(v1.content_hash, v2.content_hash, "脚本变了必须换留档键");
+
+        let temp = tempfile::TempDir::new().expect("临时目录");
+        let dir1 = stash_package(
+            temp.path(),
+            "user-alice",
+            "news",
+            &v1.content_hash,
+            &v1.files,
+        )
+        .expect("留存 v1");
+        let dir2 = stash_package(
+            temp.path(),
+            "user-alice",
+            "news",
+            &v2.content_hash,
+            &v2.files,
+        )
+        .expect("留存 v2");
+        assert_ne!(dir1, dir2, "新指纹不能复用装着旧脚本的留档目录");
+
+        // `reprovision` 读留档时用的就是插件的 `content_hash`。
+        let loaded = load_package(temp.path(), "user-alice", "news", &v2.content_hash)
+            .expect("按新指纹读回");
+        assert_eq!(
+            loaded.get("servers/news/server.py").map(Vec::as_slice),
+            Some(&b"print('v2')\n"[..]),
+            "重建沙箱必须拿到新脚本"
+        );
+    }
+
+    /// 没留过树（0096 之前装的插件）要能区分出来，不能假装成功。
+    #[test]
+    fn load_of_a_missing_stash_is_not_found() {
+        let temp = tempfile::TempDir::new().expect("临时目录");
+        let err = load_package(temp.path(), "user-alice", "pack", "sha256:none").expect_err("没有");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// 用户可控的三段不能把包树写到 `<root>` 外面去。
+    #[test]
+    fn stash_paths_cannot_escape_the_root() {
+        let temp = tempfile::TempDir::new().expect("临时目录");
+        let mut files = PackageFiles::new();
+        files.insert("plugin.json".to_owned(), b"{}".to_vec());
+        let dir =
+            stash_package(temp.path(), "../../etc", "../..", "sha256:x", &files).expect("留存包树");
+        assert!(
+            dir.starts_with(temp.path().join(PACKAGE_STASH_DIR)),
+            "落点必须在 data_dir 里: {}",
+            dir.display()
+        );
+        assert!(
+            !dir.components()
+                .any(|part| part == std::path::Component::ParentDir),
+            "路径里不能出现 ..: {}",
+            dir.display()
+        );
+    }
+
+    /// 留存目录是磁盘上手改过也能变坏的地方：绝对路径 / 反斜杠 / `..` 一律拒绝。
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_unsafe_paths_on_disk() {
+        let temp = tempfile::TempDir::new().expect("临时目录");
+        let mut files = PackageFiles::new();
+        files.insert("plugin.json".to_owned(), b"{}".to_vec());
+        let dir = stash_package(temp.path(), "user-alice", "pack", "sha256:abc", &files)
+            .expect("留存包树");
+
+        // Unix 允许文件名里带反斜杠；写回去会变成沙箱里的另一个路径。
+        std::fs::write(dir.join("a\\b.txt"), b"x").expect("写脏文件");
+        let err = load_package(temp.path(), "user-alice", "pack", "sha256:abc").expect_err("拒绝");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        std::fs::remove_file(dir.join("a\\b.txt")).expect("清掉脏文件");
+        assert!(
+            load_package(temp.path(), "user-alice", "pack", "sha256:abc").is_ok(),
+            "清掉之后又能读了"
+        );
     }
 }

@@ -156,13 +156,19 @@ python3 -c "import sys; sys.path.insert(0,'/tmp/ws/.agents'); from tools.demo im
 ## 8. 迁移自 dsalpha 的包清单（issue #34）
 
 - `assets/mcp/<pack>.json`（`a-share` / `alternative_data` /
-  `langalpha_market_data` / `sec-filings` / `yfinance`）是**包清单**：一个文件
-  挂该包的全部 stdio server（`transport` / `command` / `args` / `env`），带
-  `enabled` / `requires` / `reason`。它们没有顶层 `transport`，所以
+  `langalpha_market_data` / `sec-filings` / `yfinance` / `quant-mcp`）是**包清单**：
+  一个文件挂该包的全部 server（`transport` / `command` / `args` / `env` /
+  `url`），带 `enabled` / `requires` / `reason`。它们没有顶层 `transport`，所以
   `mcp_presets::load_presets` 会把它们跳过，不会误进工具面。
-- 包清单的 stdio server 由**沙箱 sidecar** 启动（`mcp_stdio_bridge`）：
-  `ROOSTBOT_MCP_SIDECAR=1` + `ROOSTBOT_MCP_SIDECAR_PACKS=<pack>` 才动作；
-  控制面不 spawn MCP 进程。启动失败只跳过该 server，并留 pack/server 的 error 日志。
+- 包清单的 server 有两条落地路径，**都不是控制面 spawn**：
+  - 走**插件安装**（`POST /api/v1/plugins/bundled/{pack}/install`）：安装器把带
+    `sandbox` 块的 server 直接装进该用户的沙箱并在沙箱里跑一次 `tools/list`
+    （ADR 0054，见 §9）。
+  - 走**沙箱 sidecar**（`mcp_stdio_bridge`）：`ROOSTBOT_MCP_SIDECAR=1` +
+    `ROOSTBOT_MCP_SIDECAR_PACKS=<pack>` 才动作；启动失败只跳过该 server，
+    并留 pack/server 的 error 日志。**带 `sandbox` 块的 stdio 条目会被跳过**
+    （`attach_sidecar_packs_with`）：它们归安装器管，sidecar 再起一份就成了两个
+    进程抢同一份状态 / 端口。
 - 新增的可选字段（P0，#253）：
   - `process`：多条逻辑 server 共享同一个 stdio 进程（`command`/`args`/`env`
     必须一致）；配合 `expose` 把一份 server 的工具分给多个 connector。
@@ -184,3 +190,72 @@ python3 -c "import sys; sys.path.insert(0,'/tmp/ws/.agents'); from tools.demo im
   `GET /api/v1/mcp/presets` 会列出它们并带 `disabled_reason`；禁用的预设
   **不注册、不拨号**。包 / 工具数 / 技能数 / 缺什么的完整表见
   `docs/design/mcp-connectors.md` §11。
+- `quant-mcp` 是唯一的例外：`"enabled": true`。它不需要预置 URL 或本机依赖——
+  每台 server 都带 `sandbox` 块，装插件时在用户沙箱里自己拉源码、装依赖、起进程
+  （§9）。
+
+## 9. `placement` 与 `sandbox`：插件安装即沙箱落地（ADR 0054）
+
+包清单里的 server 条目从 ADR 0054 起多两个可选键。**控制面永远不 spawn MCP
+进程**；`sandbox` 只是"怎么在用户沙箱里把它装起来"的声明，由
+`plugin_sandbox::ServerSandboxSpec::parse` 在 `plugin_fanout` 里解析并执行。
+
+```jsonc
+{
+  "servers": {
+    "news": {
+      "transport": "http",
+      "url": "http://127.0.0.1:50059/mcp",   // 沙箱内的地址
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "source": { "git": "https://github.com/JingxuanC/news-mcp", "rev": "main" },
+        "install": [ ["uv", "venv", "${SERVER_ROOT}/.venv"] ],
+        "start":   [ ["${SERVER_ROOT}/.venv/bin/python", "${SERVER_ROOT}/server.py",
+                      "--host", "127.0.0.1", "--port", "50059"] ],
+        "health":  { "tcp": "127.0.0.1:50059", "timeout_s": 180, "interval_s": 2 },
+        "env":     { "PYTHONUNBUFFERED": "1" }
+      }
+    }
+  }
+}
+```
+
+字段：
+
+| 键 | 形状 | 语义 |
+|---|---|---|
+| `placement` | `"host"` / `"sandbox"` | 缺省：有 `sandbox` 块 ⇒ `sandbox`，否则按 transport 规则（stdio 只能沙箱，http/sse 控制面） |
+| `sandbox.source.git` | string | 上游仓库；有它时 `${SERVER_ROOT}` = `${PLUGIN_DATA}/servers/<key>` |
+| `sandbox.source.rev` | string? | 分支 / tag / commit SHA；缺省 HEAD |
+| `sandbox.install` | argv[][] | 顺序执行，非 0 退出即该 server 失败；单条 600 s，整包 1800 s |
+| `sandbox.start` | argv[][] | 每条命令一个 `setsid` 后台进程：pidfile `${PLUGIN_DATA}/run/<key>.<n>.pid`，日志 `${PLUGIN_DATA}/logs/<key>.<n>.log`。起完会等 1.5 s 确认子进程没退出，否则这台报 `failed`（不是 `installed`）。`force` 重跑会先按进程组停掉旧进程再起 |
+| `sandbox.health.tcp` / `.http` | 二选一 | 轮询探活；`timeout_s` 缺省 120（上限 900）、`interval_s` 缺省 2（上限 30） |
+| `sandbox.env` | string→string | 进 install/start 的环境变量；名字像密钥（含 TOKEN/KEY/SECRET/PASSWORD/PASSWD/CREDENTIAL）的值**必须**写 `${vault:NAME}`，写字面值会被直接拒绝 |
+
+- 命令是 **argv 数组，不经 shell**。要 shell 语义就自己写 `["sh","-lc","..."]`。
+- 三个路径变量只在这台 server 的 argv 里展开，且只在沙箱侧有意义：
+  `${PLUGIN_ROOT}`（插件包树）、`${PLUGIN_DATA}`（跨版本保留的数据）、
+  `${SERVER_ROOT}`（有 git 源时的源码树，否则等于 `${PLUGIN_ROOT}`）。
+- `install` / `start` / `source` 全缺 ⇒ 该 server 只是**声明**，安装器不动它
+  （向后兼容：`a-share` / `alternative_data` / `langalpha_market_data` /
+  `sec-filings` / `yfinance` 都是这种，靠 sidecar 或 uvx/npx 现取）。
+- 幂等：`${PLUGIN_ROOT}/.provisioned` 记 `content_hash` 与每台的终态；指纹没变且
+  不带 `force` ⇒ 整条流程短路，一条命令都不跑，原样回放上次那份报告（含上次的
+  失败）。`sandbox_unavailable` 不写指纹，下次工作区就绪会自动重跑。
+- 报告状态分两层：
+  - 整包 `provisioning.status`：`installed`（每台都是 `installed` 或 `skipped`）/
+    `partial`（成了至少一台，但也有失败或超时）/ `failed`（一台都没成，含全被
+    `blocked_secrets` 挡住）/ `sandbox_unavailable`（这个部署没有执行面，不写指纹，
+    下次重跑）。
+  - 逐台 `provisioning.servers.<key>.status`：`installed` / `skipped`（清单里没有
+    `sandbox` 块，安装器不碰）/ `failed` / `blocked_secrets`（`${vault:NAME}` 在
+    vault 里没有值，宁可不动）/ `timeout`（整包预算用光，可重跑）。
+- 两个开关，不是一个：
+  - `ROOSTBOT_PLUGIN_SANDBOX_INSTALL=off` 关掉安装期的沙箱落地（本机制）。
+  - **执行面本身得可用**，否则永远是 `sandbox_unavailable`：`local` provider 默认
+    禁用（宿主进程没有隔离），自托管 / 开发机要 `ROOSTBOT_ALLOW_LOCAL_EXEC=1`；
+    docker / daytona 走各自 provider（`ROOSTBOT_SANDBOX_PROVIDER`）。
+- 端口：v1 **不分配、不仲裁**，由包作者写死；同一沙箱里所有包共用一个网络命名
+  空间，作者必须自己保证不撞车（`quant-mcp` 就是这么把 `causal-chain` 挪到
+  50060、`kronos` 挪到 50061 的）。

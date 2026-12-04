@@ -16,11 +16,18 @@
 
 ```text
 plugin.json              必填
-mcp.json                 可选，{"mcpServers": {name: {type, command, args, env} | {type, url, headers}}}
+mcp.json                 可选，{"mcpServers": {name: {type, command, args, env, placement?, sandbox?} | {type, url, headers, placement?, sandbox?}}}
 skills/<name>/SKILL.md   可选，可多个（一个目录一个技能）
 agents/<name>.md         可选，可多个（一个文件一个 subagent；P2）
 README.md                可选
 ```
+
+`mcp.json` 是 **closed schema**（未知字段 422）：条目只认 `type` / `transport` /
+`command` / `args` / `env` / `url` / `headers` / `description` / `placement` /
+`sandbox`，多一个键就拒。ADR 0054（0096）把 `placement` 与 `sandbox` 加进了白名单，
+但**只校验结构**——`placement` 必须是字符串、`sandbox` 必须是对象；`sandbox` 里面的
+语义归安装器（`plugin_sandbox::ServerSandboxSpec`），包校验层不解释它。字段含义见
+`assets/mcp/README.md` §9 与本文 §3.3。
 
 `plugin.json`（**宽容 schema**：未知顶层字段容忍并原样保留）：
 
@@ -62,8 +69,10 @@ README.md                可选
 - `mcp_handshake_failed`：安装前的 MCP 探活失败，**整包不装**；`detail.component`
   是 `mcpServers` 的 key，`detail.reason` 是失败原因（URL 非法 / 回环探活失败等，
   上游细节只进服务端日志）。只有**真正执行了探测且失败**才返回该错误：stdio
-  一律不在安装期执行，非回环 HTTP 不探活（这些在 `report.probes` 里记
-  `skipped`，握手推迟到首次运行，见 §3）；
+  一律不在安装期执行，非回环 HTTP 不探活，**`placement: "sandbox"` 或带 `sandbox`
+  块的条目更不探**（它在沙箱里的回环，控制面探等于去问宿主上同端口别的服务）
+  ——这些都在 `report.probes` 里记 `skipped`，握手推迟到沙箱里由安装器做
+  （§3.3）。**所以 sandbox 条目永远不会触发这个 422。**
 - multipart 上传包 ≤ **8 MiB**（`MAX_PACKAGE_BYTES`）；URL 下载 ≤ **64 MiB**
   （`MAX_SOURCE_PACKAGE_BYTES`）→ 超限都是 **413 `upload_too_large`**；
 - 解包总量 ≤ 64 MiB、文件数 ≤ 2000（防 zip bomb）；路径逃逸（`..`）直接 422；
@@ -82,6 +91,10 @@ README.md                可选
 | `skills/<name>/` | `skills` 表一行（用户级） | `skills.source_plugin = <插件名>` |
 | `mcpServers.<key>` | `mcp_servers` 表一行（用户 home 工作区） | `mcp_servers.source_plugin = <插件名>` |
 | `agents/<name>.md` | `plugin_subagents` 表一行（用户级，P2） | `plugin_subagents.source_plugin = <插件名>` |
+
+`mcpServers.<key>` 若带 `sandbox` 块，写行之后还要**在这个用户的沙箱里落地**
+（拉源码 / 装依赖 / 起进程 / 探活 / 发现），见 §3.3。落地的成败不改行的存在性：
+行照写，`placement` 按清单写 `sandbox`，装失败了在 `provisioning` 里如实报。
 
 agent 侧只看见技能、MCP server 与 subagent：`.agents/skills` 投影读 `skills`，
 MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——**没有任何
@@ -106,7 +119,7 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
 
 ---
 
-## 3. 插件（10 条）
+## 3. 插件（11 条）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -117,6 +130,7 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
 | `GET` | `/api/v1/plugins/{name}` | 单个（含组件状态） |
 | `DELETE` | `/api/v1/plugins/{name}` | 卸载：删三类 fan-out 行 + 插件行，204 |
 | `PATCH` | `/api/v1/plugins/{name}/enabled` | 插件级启停（不删行） |
+| `POST` | `/api/v1/plugins/{name}/provision` | **重装 MCP 进用户沙箱**（ADR 0054）；`{force?: bool}` → 200 `{plugin, provisioning}` |
 | `GET` | `/api/v1/plugins/{name}/export` | 重新打成 zip（可再次上传） |
 | `POST` | `/api/v1/plugins/{name}/update` | 远程更新：v1 **501 `source_url_unsupported`** |
 | `POST` | `/api/v1/plugins/{name}/update/upload` | multipart 替换（先删旧 fan-out） |
@@ -145,9 +159,13 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
      "enabled": true, "source_plugin": "market-brief"}
   ],
   "content_hash": "sha256:…",            // 整包规范化指纹；0062 前旧行为 ""
+  "provisioning": { /* ProvisionReport */ }, // ADR 0054；没装过 / 不需要落地时为 null
   "installed_at": "…", "updated_at": "…"
 }
 ```
+
+`provisioning` 在 `GET /api/v1/plugins`（列表）与 `GET /api/v1/plugins/{name}`
+（单个）里**都带**——列表里也带，页面刷新后才不用再点一次才知道装没装上。
 
 - 插件是**用户级**：路径里没有工作区段；`plugins.workspace_id` 列预留（v1 恒 `null`）。
 - `content_hash`：整包规范化 sha256（`sha256:<hex>`），更新时覆写，同版本改内容
@@ -179,7 +197,8 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
       {"component": "github", "transport": "http", "status": "passed", "reason": ""},
       {"component": "local", "transport": "stdio", "status": "skipped",
        "reason": "安装期不执行上传包指定的宿主程序（安全）；stdio 握手推迟到首次运行"}
-    ]
+    ],
+    "provisioning": { /* ProvisionReport，见 §3.3；没有要落地的条目时为 null */ }
   }
 }
 ```
@@ -202,9 +221,10 @@ MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——*
 - `probes`：每个**可解析**的 `mcpServers` 条目的安装期探测结果——
   `component`（条目 key）/ `transport`（`stdio` / `sse` / `http`）/ `status`
   （`passed` / `skipped`）/ `reason`。`skipped` 表示**没有做握手**（stdio 一律
-  不执行上传包指定的宿主程序；非回环 HTTP 不探活；引用的凭据不在 vault 也
-  跳过），**不是通过**——真正的握手推迟到首次运行。`mcp_handshake_failed` 只在
-  确实执行了探测且失败时返回（当前只有回环 HTTP）；解析失败的条目在
+  不执行上传包指定的宿主程序；非回环 HTTP 不探活；`placement: "sandbox"` 或带
+  `sandbox` 块的条目一律跳过——那是沙箱里的回环；引用的凭据不在 vault 也跳过），
+  **不是通过**——真正的握手推迟到首次运行 / 沙箱落地（§3.3）。`mcp_handshake_failed`
+  只在确实执行了探测且失败时返回（当前只有非沙箱的回环 HTTP）；解析失败的条目在
   `components` 里报 `invalid`，不进 `probes`；
 - `PATCH …/enabled` 缺 `enabled` → 400 `invalid_enabled`；停用后技能**不在**
   `.agents/skills` 投影里、MCP server 与 subagent 不启用，但**行还在**；
@@ -280,6 +300,79 @@ README + 由 `assets/mcp/<pack>.json` 生成的 `mcp.json` 组装包，走与上
 - 未知 `{pack}` → 404 `plugin_not_found`；内置资产损坏 → 500
   `bundled_package_invalid`（构建期 bug）；同名插件 → 409 `plugin_exists`。
 
+### 3.3 沙箱落地（ADR 0054）
+
+装完不只是在库里加行。`mcpServers.<key>` 带 `sandbox` 块的条目，安装器在
+**同一次请求里**把它落到这个用户的沙箱：`source.git` 拉源码 → `install[]` 顺序执行
+→ `start[]` 后台起 → `health` 轮询 → 跑一次 `tools/list` 把工具快照写回。**控制面
+一个 MCP 进程都不 spawn**，全部经沙箱执行面（ADR 0011）。
+
+`ProvisionReport`（`plugins.provisioning` 列 / 安装响应 `report.provisioning` /
+`POST …/provision`）：
+
+```jsonc
+{
+  "status": "installed",          // installed | partial | failed | sandbox_unavailable
+                                  // installed = 每台都 installed/skipped；partial = 成了
+                                  // 至少一台但另有失败；failed = 一台都没成
+  "provisioned_at": "2026-12-04T00:00:00+00:00",
+  "content_hash": "sha256:…",     // 幂等键：整包内容指纹
+  "root": "<沙箱内 .roostbot/plugins/<plugin>>",
+  "reason": null,                 // sandbox_unavailable 时必填
+  "servers": {
+    "astock": {
+      "status": "installed",      // installed|skipped|failed|blocked_secrets|timeout
+      "source": "https://github.com/JingxuanC/astock-data-mcp",
+      "install_exit": 0,
+      "health": "127.0.0.1:50052",
+      "duration_ms": 41233
+    },
+    "wechat": {
+      "status": "failed",
+      "reason": "install 第 1 条退出码 1",
+      "log_tail": "…最后 4 KiB（已脱敏）…"
+    }
+  }
+}
+```
+
+- **幂等**：`<插件根>/.provisioned` 记 `content_hash` 与逐台终态。指纹没变且请求
+  不带 `force` ⇒ 一条命令都不跑，**原样回放上次那份报告**（含上次的失败：同一个
+  坏包不会每装一次都重来一遍，想硬重跑给 `force`）。换了包内容、`content_hash`
+  变了就自动重跑。
+- `force: true` 忽略指纹重跑全部条目——装依赖超时之后接着补就是靠这个
+  （`cargo` / `uv` / `pip` 都是增量的）。
+- **预算**：单条 `install` 600 s，整包 1800 s。超了那台报 `timeout`（**不是**
+  `failed`：可重跑）。整包预算用光时剩下的条目全部 `timeout`。
+- `sandbox.env` 里凡是名字像密钥的键（含 `TOKEN` / `KEY` / `SECRET` /
+  `PASSWORD` / `PASSWD` / `CREDENTIAL`），值**必须**写 `${vault:NAME}`，写字面值
+  直接被拒；`${vault:NAME}` 在 vault 里查不到 ⇒ 该台 `blocked_secrets`，
+  命令一条都不跑（宁可不动，也不带着一句字面量 `${vault:NAME}` 起进程）。
+- **没有执行面**（工作区没起 / 部署没有 provider）⇒ 报告 `status =
+  "sandbox_unavailable"` + `reason`，**不写指纹**（下次工作区就绪会重跑）。
+  安装请求仍是 **201**（行照写、组件照落库），只是 `report.provisioning.status =
+  "sandbox_unavailable"` 并带一条 `sandbox_unavailable` warning 诊断；
+  `POST …/provision` 的契约里这种情形是 **409 `sandbox_unavailable`**。
+- **两个开关，不是一个**：`ROOSTBOT_PLUGIN_SANDBOX_INSTALL=off` 只管本机制（关掉后
+  同样返回 `status = "sandbox_unavailable"`，reason 说明是本部署关了，落地整段跳过；
+  `provisioning` 只有"这个插件根本没有带 `sandbox` 块的条目"时才是 `null`）。**执行面
+  本身还得可用**，否则永远是 `sandbox_unavailable`：`local` provider 默认**禁用**
+  （宿主进程没有隔离），自托管 / 开发机要 `ROOSTBOT_ALLOW_LOCAL_EXEC=1`；docker /
+  daytona 走各自 provider（`ROOSTBOT_SANDBOX_PROVIDER`，daytona 还要机器起来）。
+  两者都不可用时报告是 `sandbox_unavailable` + `reason`，安装仍是 201。
+- **`POST …/provision` 的两个 400**：插件里没有带 `sandbox` 块的条目 ⇒
+  `plugin_has_no_sandbox_servers`；控制面没有这份包树的留档 ⇒
+  `plugin_package_unavailable`，提示重装。留档在**执行面检查之前**就做了，所以
+  "装的时候没有沙箱"不会导致以后补不上（补上执行面之后直接
+  `POST …/provision {"force": true}` 就能重跑）。**409 `sandbox_unavailable` 只在
+  这条显式重跑的路径上出现**，安装期永远是 201 + 报告里 `unavailable`。
+- 卸载（`DELETE /plugins/{name}`）会顺手拆掉沙箱里这个插件的目录、进程与控制面留的
+  包树留档；拆不掉（机器已经没了、执行面不可用）**不拦卸载**，只记日志——否则一个
+  挂掉的沙箱会把插件永久钉在列表里。
+- 端口：v1 **不分配、不仲裁**，由包清单写死。同一沙箱里多个包共用网络命名空间，
+  作者必须自己保证不撞车（`quant-mcp` 因此把 `causal-chain` 挪到 50060、
+  `kronos` 挪到 50061）。见 `docs/contracts/mcp.md` §8。
+
 ---
 
 ## 4. 市场（1 条）
@@ -301,8 +394,8 @@ README + 由 `assets/mcp/<pack>.json` 生成的 `mcp.json` 组装包，走与上
 ```
 
 - 条目来自 `crates/roostbot-api/src/plugin_catalog.rs` 用 `include_str!` 嵌入的
-  9 个 dsalpha 包；`plugin.json` 是唯一事实，分类 / `icon_url` / `source_url`
-  是展示层派生（详见 `assets/plugins/README.md`）；
+  10 个包（9 个从 dsalpha 迁来 + `quant-mcp`）；`plugin.json` 是唯一事实，分类 /
+  `icon_url` / `source_url` 是展示层派生（详见 `assets/plugins/README.md`）；
 - 前端读 `entries`：旧的 `{"plugins": [], "source": "static"}` 形状**已废弃**；
   `ROOSTBOT_MARKETPLACE_FILE` / `marketplace.json` 不再参与响应；
 - 目录坏了（资产不是合法 JSON / 含未知字段）→ **500 `marketplace_invalid`**：
@@ -404,11 +497,12 @@ topic, clip}`、默认风格 `style-default`；`revision` 从 0 起，成功写�
 
 ---
 
-## 8. 存储（迁移 0018 + 0023 + 0062）
+## 8. 存储（迁移 0018 + 0023 + 0062 + 0096）
 
 ```
 plugins(id, user_id, workspace_id?, name, version, description?, manifest jsonb,
         mcp_document jsonb?, readme text?, components jsonb, source_ref text?,
+        content_hash, package_manifest jsonb, provisioning jsonb?,
         enabled, installed_at, updated_at)   unique (user_id, name)
 page_plugins(id, user_id, plugin_id, enabled, config jsonb, created_at, updated_at)
         unique (user_id, plugin_id)
@@ -426,6 +520,14 @@ mcp_servers(..., source_plugin text?)
   `plugin_subagents(id, user_id, name, display_name, description, instructions,
   enabled, source_plugin, created_at, updated_at)`，唯一索引
   `(user_id, lower(name))`，provenance 索引 `(user_id, source_plugin)`；
+- ADR 0054（0096）：`plugins` 再加两列——`package_manifest jsonb not null
+  default '[]'`（整棵包树的 `[{path,size,sha256}]`，**只存清单不存字节**；字节留在
+  控制面的 `<data_dir>/plugin-packages/<user_id>/<plugin>/sha256%3a<hex>/`（目录段把
+  `content_hash` 里的 `:` 按 `%XX` 转义，插件名本身符合 `^[a-z0-9-]{1,64}$` 不用转），沙箱被
+  重建后靠它重新 stage）与 `provisioning jsonb`（最近一次落地的 `ProvisionReport`，
+  写入前脱敏）。`provisioning` 的 `null` 是**独立状态**："从没落地过"，与"落地过但
+  失败了"（有报告、`status != installed`）语义不同，所以缺省不是 `'{}'`。两列都
+  不是并发不变量：安装事实的权威仍是 `content_hash` / `components`。
 - `Stores` 仍只加**一个字段**（`plugins: Arc<dyn PluginStore>`）；fan-out 直接
   复用既有的 `skills` / `mcp` store；
 - 内存实现（无数据库模式 / 契约测试）与 Postgres 实现逐条对齐语义。
@@ -448,6 +550,10 @@ mcp_servers(..., source_plugin text?)
   装成 `subagent`（报告里因此有三种 `kind`，见 §3）。
 - **部分道具**：安装整体不是事务（先占名 → fan-out → 报告；失败回滚已写行），
   与 dsalpha 的取舍一致。
+- **沙箱落地的三处留白**（ADR 0054 v1 的已知边界，详见 `docs/contracts/mcp.md`
+  §8）：端口不分配 / 不仲裁（由包作者写死）；没有 per-server 安装预算（只有单条
+  600 s / 整包 1800 s）；`sandbox.env` 的值不能引用 `${PLUGIN_ROOT}` /
+  `${PLUGIN_DATA}` / `${SERVER_ROOT}`（只有 `install` / `start` 的 argv 支持）。
 - **市场写操作 / 远端商店**：只读本地静态清单，也不做缓存。
 - **内容台生成**：需要模型流水线与发布通道，v1 只持久化 state。
 - **计费本体**：属 `roost-console`，本服务只转发。

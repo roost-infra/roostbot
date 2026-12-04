@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 use crate::plugin::{
     ContentDeskState, MAX_PLUGINS_PER_USER, NewPlugin, NewPluginSubagent, PagePlugin,
-    PagePluginPatch, Plugin, PluginComponent, PluginManifest, PluginStore, PluginStoreError,
-    PluginSubagent,
+    PagePluginPatch, Plugin, PluginComponent, PluginManifest, PluginPackageFile, PluginStore,
+    PluginStoreError, PluginSubagent,
 };
 
 #[derive(Debug, Clone)]
@@ -44,6 +44,30 @@ fn components_from_value(value: &Value) -> Result<Vec<PluginComponent>, PluginSt
         .map_err(|err| PluginStoreError::Unavailable(format!("组件清单损坏: {err}")))
 }
 
+/// 包树清单 → 领域类型，**解码失败时降级成空清单**而不是报错。
+///
+/// 与 `components` 的处理方向相反，理由是两者的后果不同：`components` 坏了说明
+/// 安装事实丢了，装作能用会让 UI 报告一个没发生过的安装；而 `package_manifest`
+/// 只是"上次留了什么树"的索引，坏掉的最坏结果是这次重建沙箱时要用户重装一次
+/// （报告里会是 `failed`）——不该因为一行 jsonb 被手改过就让整个插件列表 500。
+fn package_manifest_from_value(value: &Value, plugin: &str) -> Vec<PluginPackageFile> {
+    match serde_json::from_value::<Vec<PluginPackageFile>>(value.clone()) {
+        Ok(files) => files,
+        Err(err) => {
+            tracing::warn!(
+                plugin = %plugin,
+                error = %err,
+                "插件包树清单损坏，按空清单处理（沙箱重建时需要重装）"
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn package_manifest_value(files: &[PluginPackageFile]) -> Result<Value, PluginStoreError> {
+    serde_json::to_value(files).map_err(|err| PluginStoreError::Unavailable(err.to_string()))
+}
+
 /// 行 → 领域类型。清单在读回时**再校验一次**：库里出现非法清单说明有人绕过了
 /// 写入路径，属于数据完整性问题，按"存储不可用"报（503）而不是假装能用。
 fn plugin_from_row(row: PluginRow) -> Result<Plugin, PluginStoreError> {
@@ -51,6 +75,7 @@ fn plugin_from_row(row: PluginRow) -> Result<Plugin, PluginStoreError> {
         PluginStoreError::Unavailable(format!("清单损坏（插件 {}）: {err}", row.name))
     })?;
     let components = components_from_value(&row.components)?;
+    let package_manifest = package_manifest_from_value(&row.package_manifest, &row.name);
     Ok(Plugin {
         id: row.id,
         user_id: row.user_id,
@@ -64,6 +89,8 @@ fn plugin_from_row(row: PluginRow) -> Result<Plugin, PluginStoreError> {
         components,
         source_ref: row.source_ref,
         content_hash: row.content_hash,
+        package_manifest,
+        provisioning: row.provisioning,
         enabled: row.enabled,
         installed_at: row.installed_at,
         updated_at: row.updated_at,
@@ -153,6 +180,8 @@ impl PluginStore for PgPluginStore {
             components: components_value(&plugin.components)?,
             source_ref: plugin.source_ref,
             content_hash: plugin.content_hash,
+            package_manifest: package_manifest_value(&plugin.package_manifest)?,
+            provisioning: plugin.provisioning,
             enabled: plugin.enabled,
         };
         let inserted = PluginRepo::create(&self.pool, &row)
@@ -189,6 +218,7 @@ impl PluginStore for PgPluginStore {
             readme: plugin.readme,
             source_ref: plugin.source_ref,
             content_hash: plugin.content_hash,
+            package_manifest: package_manifest_value(&plugin.package_manifest)?,
         };
         PluginRepo::update(&self.pool, &row)
             .await
@@ -220,6 +250,20 @@ impl PluginStore for PgPluginStore {
         enabled: bool,
     ) -> Result<Plugin, PluginStoreError> {
         PluginRepo::set_enabled(&self.pool, user_id, name, enabled)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(plugin_from_row)
+            .transpose()?
+            .ok_or_else(|| PluginStoreError::NotFound(name.to_owned()))
+    }
+
+    async fn set_plugin_provisioning(
+        &self,
+        user_id: &str,
+        name: &str,
+        report: Value,
+    ) -> Result<Plugin, PluginStoreError> {
+        PluginRepo::set_provisioning(&self.pool, user_id, name, &report)
             .await
             .map_err(|err| db_error(&err))?
             .map(plugin_from_row)

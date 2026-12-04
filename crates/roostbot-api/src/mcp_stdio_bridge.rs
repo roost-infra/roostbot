@@ -1020,6 +1020,8 @@ for line in sys.stdin:
                 default_url: None,
                 process: None,
                 expose: Vec::new(),
+                placement: None,
+                sandbox: None,
             },
         );
         let pack = crate::mcp_presets::McpPackPreset {
@@ -1144,6 +1146,8 @@ for line in sys.stdin:
             default_url: None,
             process: Some("shared".to_owned()),
             expose: expose.iter().copied().map(str::to_owned).collect(),
+            placement: None,
+            sandbox: None,
         };
         let pack = crate::mcp_presets::McpPackPreset {
             name: "demo".to_owned(),

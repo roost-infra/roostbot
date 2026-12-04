@@ -1,78 +1,393 @@
 {
   "name": "quant-mcp",
-  "description": "JingxuanC 量化 MCP 伞包：7 个 HTTP 数据/研究服务 + 4 个本地 stdio 服务。HTTP 服务需先按各自仓库启动；stdio 服务需在沙箱镜像里安装对应二进制。",
+  "description": "JingxuanC 量化 MCP 伞包：7 个 HTTP 数据/研究服务 + 4 个 stdio 服务。全部 placement=sandbox，插件安装时由沙箱执行器按各自的 sandbox 块拉源码、装依赖、起常驻进程（ADR 0054）；控制面不再 spawn，也不再要求 ROOSTBOT_*_MCP_URL。",
   "enabled": true,
   "requires": [
-    "HTTP: 启动对应 Python 服务并配置 *_MCP_URL",
-    "stdio: 沙箱内安装 chanlun-mcp / wechat-mcp / causal-memory / anchor",
-    "部分服务需要 license / FRED_API_KEY"
+    "安装期需联网：github.com（源码 / release 资产）、pypi.org（Python 依赖）、huggingface.co（kronos 模型权重）",
+    "沙箱镜像不带 cargo / go：chanlun 会先装 rustup 再编译（单条 install 上限 600 s，release 开了 lto=thin，很可能超）；wechat 的上游仓库缺 cmd/wechat-mcp，当前无法构建",
+    "kronos / factor-miner 依赖 torch，单台安装数百 MB 到 2 GB；整包 install 预算 1800 s，11 台全装很可能在最后几台报 timeout（需 force 重跑补齐）",
+    "端口由本清单写死：50052/50053/50057/50058/50059 分别是 astock/factor-miner/causal/global/news 的上游默认值；causal-chain 从默认 50058 改到 50060、kronos 从默认 50059 改到 50061，因为原默认值在同一沙箱里会撞车",
+    "astock / factor-miner / kronos 未配 MCP_LICENSE_FILE ⇒ 跑在开放模式；要鉴权请自己挂 license 文件",
+    "global 的宏观工具需要 FRED_API_KEY（未配置时只有该工具不可用，服务本身能起）"
   ],
   "tool_exposure_mode": "summary",
   "startup_timeout_secs": 60,
   "servers": {
     "astock": {
       "transport": "http",
-      "url_env": "ROOSTBOT_ASTOCK_MCP_URL",
-      "expose": []
+      "url": "http://127.0.0.1:50052/mcp",
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "source": {
+          "git": "https://github.com/JingxuanC/astock-data-mcp",
+          "rev": "main"
+        },
+        "install": [
+          [
+            "uv",
+            "venv",
+            "${SERVER_ROOT}/.venv"
+          ],
+          [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            "${SERVER_ROOT}/.venv/bin/python",
+            "-r",
+            "${SERVER_ROOT}/requirements.txt"
+          ]
+        ],
+        "start": [
+          [
+            "${SERVER_ROOT}/.venv/bin/python",
+            "${SERVER_ROOT}/server.py",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "50052"
+          ]
+        ],
+        "health": {
+          "tcp": "127.0.0.1:50052",
+          "timeout_s": 180,
+          "interval_s": 2
+        },
+        "env": {
+          "PYTHONUNBUFFERED": "1"
+        }
+      }
     },
     "global": {
       "transport": "http",
-      "url_env": "ROOSTBOT_GLOBAL_MCP_URL",
-      "expose": []
+      "url": "http://127.0.0.1:50058/mcp",
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "source": {
+          "git": "https://github.com/JingxuanC/global-data-mcp",
+          "rev": "main"
+        },
+        "install": [
+          [
+            "uv",
+            "venv",
+            "${SERVER_ROOT}/.venv"
+          ],
+          [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            "${SERVER_ROOT}/.venv/bin/python",
+            "-r",
+            "${SERVER_ROOT}/requirements.txt"
+          ]
+        ],
+        "start": [
+          [
+            "${SERVER_ROOT}/.venv/bin/python",
+            "${SERVER_ROOT}/server.py",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "50058"
+          ]
+        ],
+        "health": {
+          "tcp": "127.0.0.1:50058",
+          "timeout_s": 180,
+          "interval_s": 2
+        },
+        "env": {
+          "PYTHONUNBUFFERED": "1"
+        }
+      }
     },
     "news": {
       "transport": "http",
-      "url_env": "ROOSTBOT_NEWS_MCP_URL",
-      "expose": []
+      "url": "http://127.0.0.1:50059/mcp",
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "source": {
+          "git": "https://github.com/JingxuanC/news-mcp",
+          "rev": "main"
+        },
+        "start": [
+          [
+            "python3",
+            "${SERVER_ROOT}/server.py",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "50059"
+          ]
+        ],
+        "health": {
+          "tcp": "127.0.0.1:50059",
+          "timeout_s": 30,
+          "interval_s": 2
+        },
+        "env": {
+          "PYTHONUNBUFFERED": "1"
+        }
+      }
     },
     "causal": {
       "transport": "http",
-      "url_env": "ROOSTBOT_CAUSAL_MCP_URL",
-      "expose": []
+      "url": "http://127.0.0.1:50057/mcp",
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "source": {
+          "git": "https://github.com/JingxuanC/causal-mcp",
+          "rev": "main"
+        },
+        "install": [
+          [
+            "uv",
+            "venv",
+            "${SERVER_ROOT}/.venv"
+          ],
+          [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            "${SERVER_ROOT}/.venv/bin/python",
+            "-r",
+            "${SERVER_ROOT}/requirements.txt"
+          ]
+        ],
+        "start": [
+          [
+            "${SERVER_ROOT}/.venv/bin/python",
+            "${SERVER_ROOT}/server.py",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "50057"
+          ]
+        ],
+        "health": {
+          "tcp": "127.0.0.1:50057",
+          "timeout_s": 180,
+          "interval_s": 2
+        },
+        "env": {
+          "PYTHONUNBUFFERED": "1"
+        }
+      }
     },
     "causal-chain": {
       "transport": "http",
-      "url_env": "ROOSTBOT_CAUSAL_CHAIN_MCP_URL",
-      "expose": []
+      "url": "http://127.0.0.1:50060/mcp",
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "source": {
+          "git": "https://github.com/JingxuanC/causal-chain-mcp",
+          "rev": "main"
+        },
+        "start": [
+          [
+            "python3",
+            "${SERVER_ROOT}/server.py",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "50060"
+          ]
+        ],
+        "health": {
+          "tcp": "127.0.0.1:50060",
+          "timeout_s": 30,
+          "interval_s": 2
+        },
+        "env": {
+          "PYTHONUNBUFFERED": "1"
+        }
+      }
     },
     "factor-miner": {
       "transport": "http",
-      "url_env": "ROOSTBOT_FACTOR_MINER_MCP_URL",
-      "expose": []
+      "url": "http://127.0.0.1:50053/mcp",
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "source": {
+          "git": "https://github.com/JingxuanC/factor-miner-mcp",
+          "rev": "main"
+        },
+        "install": [
+          [
+            "uv",
+            "venv",
+            "${SERVER_ROOT}/.venv"
+          ],
+          [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            "${SERVER_ROOT}/.venv/bin/python",
+            "-r",
+            "${SERVER_ROOT}/requirements.txt"
+          ]
+        ],
+        "start": [
+          [
+            "${SERVER_ROOT}/.venv/bin/python",
+            "${SERVER_ROOT}/server.py",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "50053"
+          ]
+        ],
+        "health": {
+          "tcp": "127.0.0.1:50053",
+          "timeout_s": 240,
+          "interval_s": 5
+        },
+        "env": {
+          "PYTHONUNBUFFERED": "1"
+        }
+      }
     },
     "kronos": {
       "transport": "http",
-      "url_env": "ROOSTBOT_KRONOS_MCP_URL",
-      "expose": []
+      "url": "http://127.0.0.1:50061/mcp",
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "source": {
+          "git": "https://github.com/JingxuanC/kronos-mcp",
+          "rev": "main"
+        },
+        "install": [
+          [
+            "uv",
+            "venv",
+            "${SERVER_ROOT}/.venv"
+          ],
+          [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            "${SERVER_ROOT}/.venv/bin/python",
+            "-r",
+            "${SERVER_ROOT}/requirements.txt"
+          ]
+        ],
+        "start": [
+          [
+            "${SERVER_ROOT}/.venv/bin/python",
+            "${SERVER_ROOT}/server.py",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "50061"
+          ]
+        ],
+        "health": {
+          "tcp": "127.0.0.1:50061",
+          "timeout_s": 300,
+          "interval_s": 5
+        },
+        "env": {
+          "PYTHONUNBUFFERED": "1"
+        }
+      }
     },
     "chanlun": {
       "transport": "stdio",
-      "command": "chanlun-mcp",
+      "command": "${SERVER_ROOT}/target/release/chanlun-mcp",
       "args": [
-        "serve"
+        "serve",
+        "--data",
+        "${PLUGIN_DATA}/chanlun/60min",
+        "--jobs",
+        "${PLUGIN_DATA}/chanlun/jobs"
       ],
-      "expose": []
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "source": {
+          "git": "https://github.com/JingxuanC/chanlun-mcp",
+          "rev": "main"
+        },
+        "install": [
+          [
+            "sh",
+            "-c",
+            "\"$HOME/.cargo/bin/rustup\" toolchain list >/dev/null 2>&1 || { curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init.sh https://sh.rustup.rs && sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path --default-toolchain stable; }"
+          ],
+          [
+            "sh",
+            "-c",
+            "\"$HOME/.cargo/bin/cargo\" build --release --locked --manifest-path \"${SERVER_ROOT}/Cargo.toml\""
+          ]
+        ]
+      }
     },
     "wechat": {
       "transport": "stdio",
-      "command": "wechat-mcp",
+      "command": "${SERVER_ROOT}/bin/wechat-mcp",
       "args": [],
-      "expose": []
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "source": {
+          "git": "https://github.com/JingxuanC/wechat-mcp",
+          "rev": "main"
+        }
+      }
     },
     "causal-memory": {
       "transport": "stdio",
-      "command": "causal-memory",
+      "command": "${PLUGIN_DATA}/bin/causal-memory",
       "args": [],
-      "expose": []
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "install": [
+          [
+            "sh",
+            "-c",
+            "set -eu; mkdir -p \"${PLUGIN_DATA}/bin\"; case \"$(uname -m)\" in x86_64|amd64) a=x86_64 ;; aarch64|arm64) a=aarch64 ;; *) echo \"unsupported arch $(uname -m)\" >&2; exit 1 ;; esac; curl -fsSL -o /tmp/causal-memory.tar.gz \"https://github.com/JingxuanC/causal-memory/releases/download/v0.10.0/causal-memory-v0.10.0-linux-${a}.tar.gz\"; tar -xzf /tmp/causal-memory.tar.gz -C \"${PLUGIN_DATA}/bin\"; chmod 755 \"${PLUGIN_DATA}/bin/causal-memory\"; \"${PLUGIN_DATA}/bin/causal-memory\" --version || true"
+          ]
+        ]
+      }
     },
     "anchor": {
       "transport": "stdio",
-      "command": "anchor",
+      "command": "${PLUGIN_DATA}/bin/anchor",
       "args": [
         "mcp",
-        "serve"
+        "serve",
+        "--dir",
+        "${PLUGIN_DATA}/anchor"
       ],
-      "expose": []
+      "placement": "sandbox",
+      "expose": [],
+      "sandbox": {
+        "install": [
+          [
+            "sh",
+            "-c",
+            "set -eu; case \"$(uname -m)\" in x86_64|amd64) a=amd64 ;; aarch64|arm64) a=arm64 ;; *) echo \"unsupported arch $(uname -m)\" >&2; exit 1 ;; esac; if \"${PLUGIN_DATA}/bin/anchor\" version >/dev/null 2>&1; then echo \"anchor already installed\"; exit 0; fi; d=/tmp/anchor-dl; rm -rf \"$d\"; mkdir -p \"$d\" \"${PLUGIN_DATA}/bin\"; asset=\"anchor_0.4.0_linux_${a}.tar.gz\"; base=https://github.com/JingxuanC/anchor/releases/download/v0.4.0; curl -fsSL -o \"$d/$asset\" \"$base/$asset\"; curl -fsSL -o \"$d/checksums.txt\" \"$base/checksums.txt\"; ( cd \"$d\" && sha256sum -c --ignore-missing checksums.txt ); tar -xzf \"$d/$asset\" -C \"$d\" anchor; cp \"$d/anchor\" \"${PLUGIN_DATA}/bin/anchor\"; chmod 755 \"${PLUGIN_DATA}/bin/anchor\"; \"${PLUGIN_DATA}/bin/anchor\" version"
+          ],
+          [
+            "sh",
+            "-c",
+            "mkdir -p \"${PLUGIN_DATA}/anchor\"; if [ -f \"${PLUGIN_DATA}/anchor/.anchor/manifest.json\" ]; then echo \"anchor workspace already initialized\"; else \"${PLUGIN_DATA}/bin/anchor\" init --dir \"${PLUGIN_DATA}/anchor\" --agents none --no-agent-setup; fi"
+          ]
+        ]
+      }
     }
   }
 }

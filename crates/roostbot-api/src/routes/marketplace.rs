@@ -1,11 +1,11 @@
 //! 插件市场（issue #34，1 条）：`GET /api/v1/marketplace` 读**编进二进制**的目录。
 //!
-//! 目录 = `assets/plugins/<pack>/plugin.json`（9 个从 dsalpha 迁来的包），由
-//! [`crate::plugin_catalog`] 解析。响应形状对齐前端 `MarketplaceResponse`
-//! （`apps/web/src/pages/ChatAgent/utils/api/marketplace.ts`）：
+//! 目录 = `assets/plugins/<pack>/plugin.json`（10 个包：9 个从 dsalpha 迁来 +
+//! `quant-mcp`），由 [`crate::plugin_catalog`] 解析。响应形状对齐前端
+//! `MarketplaceResponse`（`apps/web/src/pages/ChatAgent/utils/api/marketplace.ts`）：
 //!
 //! - `entries` 是条目（不是旧的 `plugins` 键）；
-//! - `configured: true`，`vocabulary` 为空表（这 9 个包没有资产 × 地区覆盖矩阵）；
+//! - `configured: true`，`vocabulary` 为空表（这些包没有资产 × 地区覆盖矩阵）；
 //! - 额外回 `source: "bundled"`，标记"编进二进制"而不是运维放的
 //!   `marketplace.json`。旧的 `{"plugins": [], "source": "static"}` 已废弃
 //!   ——前端从来读的是 `entries`。

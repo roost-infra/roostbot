@@ -265,6 +265,8 @@ mod tests {
             default_url: None,
             process: None,
             expose: Vec::new(),
+            placement: None,
+            sandbox: None,
         };
         assert!(matches!(
             plan_for_server("p", "s", &http),
@@ -297,6 +299,8 @@ mod tests {
             default_url: None,
             process: None,
             expose: Vec::new(),
+            placement: None,
+            sandbox: None,
         };
         let plan = plan_for_server("p", "s", &spec).unwrap();
         let json = serde_json::to_string(&plan).unwrap();

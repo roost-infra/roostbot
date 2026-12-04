@@ -25,7 +25,7 @@
       "servers": {
         "astock": {
           "description": "A 股全维数据：行情、资金流、涨停打板、龙虎榜、财报 F10、研报、期权",
-          "instruction": "A 股数据优先用它。先看工具名再调用；批量行情用 get_a_realtime，历史用 get_a_hist，涨停/龙虎榜/资金流按域取。需要 license 时先配置 ROOSTBOT_ASTOCK_MCP_URL 指向已启动的服务。",
+          "instruction": "A 股数据优先用它。先看工具名再调用；批量行情用 get_a_realtime，历史用 get_a_hist，涨停/龙虎榜/资金流按域取。它在你自己的沙箱里常驻（127.0.0.1:50052），装完即用；未挂 license 时跑在开放模式。",
           "tool_exposure_mode": "summary"
         },
         "global": {
@@ -50,7 +50,7 @@
         },
         "factor-miner": {
           "description": "A 股因子挖掘：沙箱执行、qlib 回测、OOS 准入、日频计算",
-          "instruction": "因子研究/回测/上线检查用它；重任务走异步 job_status。需要 qlib、Redis 和 license。",
+          "instruction": "因子研究/回测/上线检查用它；重任务走异步 job_status。因子计算与回测本身可用；qlib 与 Redis 不在沙箱镜像里，依赖它们的工具会失败。未挂 license 时跑在开放模式。",
           "tool_exposure_mode": "summary"
         },
         "kronos": {

@@ -835,7 +835,11 @@ function ChatBody(props: ChatBodyProps): React.ReactElement {
           style={{
             ...headerBtnStyle,
             opacity: !symbol || isLoading || !activeWorkspaceId ? 0.5 : 1,
-            color: 'var(--color-accent)',
+            // `--color-accent` 没有声明过（`tokenRefs.test.ts` 就是抓这个的）：
+            // 设计系统里深色面上的强调文字/图标一律用 `--color-accent-light`
+            // （见 `chat-input.toolbar.tsx` 的激活态、`AccountMenu`），实心面才用
+            // `--color-accent-primary`。这里是一枚文字+图标的按钮，取前者。
+            color: 'var(--color-accent-light)',
             borderColor: 'var(--color-border-elevated)',
           }}
           onMouseEnter={headerBtnHover}

@@ -27,7 +27,7 @@ pub use pg::PgPluginStore;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -118,6 +118,19 @@ impl PluginComponent {
     }
 }
 
+/// 插件包里的一个文件条目（ADR 0054 §3）。**只记清单，不记字节**。
+///
+/// 沙箱被重建后要按这份清单把控制面留存的包树重新 stage 进去，因此三样东西
+/// 都要稳定：`path` 是相对**包根**的归一化路径（`/` 分隔、无 `.` / `..`），
+/// `size` 是字节数，`sha256` 是内容的裸十六进制（不带 `sha256:` 前缀——那个前缀
+/// 是整包指纹 `content_hash` 的写法，别混）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPackageFile {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
 /// 一个已安装的插件。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plugin {
@@ -141,6 +154,10 @@ pub struct Plugin {
     pub source_ref: Option<String>,
     /// 整包规范化内容指纹（issue #255）。
     pub content_hash: String,
+    /// 整棵包树的清单（ADR 0054 §3）。`[]` = 0096 之前装的 / 没留过树。
+    pub package_manifest: Vec<PluginPackageFile>,
+    /// 最近一次沙箱落地报告；`None` = 从没落地过（与"落地失败"区分）。
+    pub provisioning: Option<Value>,
     pub enabled: bool,
     pub installed_at: String,
     pub updated_at: String,
@@ -158,8 +175,41 @@ pub struct NewPlugin {
     pub source_ref: Option<String>,
     /// 整包规范化内容指纹（issue #255）。
     pub content_hash: String,
+    /// 整棵包树的清单（ADR 0054 §3）。安装与更新都整份替换：它描述的是
+    /// "当前这一版包含哪些文件"，不是跨版本累加的历史。
+    pub package_manifest: Vec<PluginPackageFile>,
+    /// 落地报告（ADR 0054 §4）。**只在 `create_plugin` 生效**：更新不写它
+    /// （旧报告自带 `content_hash`，比清空更诚实），落地流程另用
+    /// [`PluginStore::set_plugin_provisioning`] 补写。
+    pub provisioning: Option<Value>,
     /// 新装时是否启用（API 默认 `true`；更新路径保留原值，不读这个字段）。
     pub enabled: bool,
+}
+
+impl Default for NewPlugin {
+    /// 只为 `NewPlugin { …, ..Default::default() }` 这种结构体更新语法存在：
+    /// 加字段时不必再去改每一个构造点。
+    ///
+    /// 缺省值刻意选成"合法但什么都不指向"：`enabled` 与 API 的缺省一致是 `true`
+    /// （漏填时静默装成停用是最坏的一种"看起来成功了"），`manifest` 用一个能
+    /// 通过校验的占位清单（[`PluginManifest`] 没有 `Default`，也不该有——空清单
+    /// 不是合法插件）。`user_id` 留空会在插入时被外键拒绝，不会留下坏行。
+    fn default() -> Self {
+        Self {
+            user_id: String::new(),
+            workspace_id: None,
+            manifest: PluginManifest::parse(&json!({ "name": "unnamed", "version": "0.0.0" }))
+                .expect("占位清单必须能通过校验"),
+            mcp_document: None,
+            readme: None,
+            components: Vec::new(),
+            source_ref: None,
+            content_hash: String::new(),
+            package_manifest: Vec::new(),
+            provisioning: None,
+            enabled: true,
+        }
+    }
 }
 
 /// 插件 fan-out 出来的一个 subagent（`agents/<name>.md`）。
@@ -268,6 +318,19 @@ pub trait PluginStore: Send + Sync + std::fmt::Debug {
         user_id: &str,
         name: &str,
         enabled: bool,
+    ) -> Result<Plugin, PluginStoreError>;
+
+    /// 写沙箱落地报告（ADR 0054 §4；`POST /plugins/{name}/provision` 装完之后
+    /// 调用一次）。
+    ///
+    /// 与 [`Self::set_components`] 的区别是**它不改安装事实**：报告是落地观测，
+    /// 版本 / 指纹 / 组件一个字都不动，也不推进 `updated_at`——否则"上次更新"
+    /// 会在用户只是重跑了一次落地时跳动。
+    async fn set_plugin_provisioning(
+        &self,
+        user_id: &str,
+        name: &str,
+        report: Value,
     ) -> Result<Plugin, PluginStoreError>;
 
     /// 卸载；返回是否真的删掉了（`false` → 404）。
