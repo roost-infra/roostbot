@@ -1,7 +1,10 @@
 # 依赖图（workspace / API 内部）
 
 > 生成：`node scripts/gen-dependency-graph.mjs`（只含 workspace 内部普通依赖，省略外部 crate / dev-deps）
-> 更新：2026-11-30，main `5d7d94b`
+> 更新：2026-12-04，`refactor/plane-split`（L1/L3/L4/L7 之后重生成）
+> 注意：本图是**归属轴**（harness / platform / domain / runtime / apps）。
+> **责任轴**（K 契约 / H harness / C 控制面 / D 数据面）是另一条正交的轴，
+> 由 `scripts/check-boundaries.mjs` 强制，见 `reviews/roostbot-harness/06-plane-split-plan.md` §2。
 
 ## 1. crate 级依赖
 
@@ -12,9 +15,11 @@ flowchart LR
     p_roostbot_client["roostbot-client"]
     p_roostbot_compaction["roostbot-compaction"]
     p_roostbot_core["roostbot-core"]
+    p_roostbot_history["roostbot-history"]
     p_roostbot_protocol["roostbot-protocol"]
     p_roostbot_telemetry["roostbot-telemetry"]
     p_roostbot_wire["roostbot-wire"]
+    p_roostbot_workflow["roostbot-workflow"]
   end
   subgraph platform["platform（身份/计费/模型）"]
     p_roostbot_billing["roostbot-billing"]
@@ -25,6 +30,7 @@ flowchart LR
     p_roostbot_vault["roostbot-vault"]
   end
   subgraph domain["domain（金融）"]
+    p_roostbot_coding["roostbot-coding"]
     p_roostbot_finance_tools["roostbot-finance-tools"]
     p_roostbot_market["roostbot-market"]
     p_roostbot_market_stream["roostbot-market-stream"]
@@ -41,10 +47,12 @@ flowchart LR
     p_roostbot_providers["roostbot-providers"]
     p_roostbot_sandbox["roostbot-sandbox"]
     p_roostbot_store["roostbot-store"]
+    p_roostbot_telemetry_otlp["roostbot-telemetry-otlp"]
     p_roostbot_tools["roostbot-tools"]
   end
   subgraph app["apps（装配与 HTTP）"]
     p_roostbot_api["roostbot-api"]
+    p_roostbot_api_core["roostbot-api-core"]
     p_roostbot_gateway["roostbot-gateway"]
     p_roostbot_server["roostbot-server"]
     p_roostbot_worker["roostbot-worker"]
@@ -56,12 +64,15 @@ flowchart LR
   p_roostbot_store --> p_roostbot_protocol
   p_roostbot_agent --> p_roostbot_core
   p_roostbot_agent --> p_roostbot_telemetry
+  p_roostbot_history --> p_roostbot_agent
+  p_roostbot_history --> p_roostbot_protocol
   p_roostbot_protocol --> p_roostbot_core
   p_roostbot_wire --> p_roostbot_agent
   p_roostbot_wire --> p_roostbot_core
   p_roostbot_wire --> p_roostbot_protocol
   p_roostbot_db --> p_roostbot_core
   p_roostbot_db --> p_roostbot_protocol
+  p_roostbot_billing --> p_roostbot_core
   p_roostbot_models --> p_roostbot_agent
   p_roostbot_models --> p_roostbot_providers
   p_roostbot_providers --> p_roostbot_agent
@@ -73,7 +84,9 @@ flowchart LR
   p_roostbot_tools --> p_roostbot_exec
   p_roostbot_tools --> p_roostbot_policy
   p_roostbot_tools --> p_roostbot_telemetry
+  p_roostbot_tools --> p_roostbot_workflow
   p_roostbot_exec --> p_roostbot_policy
+  p_roostbot_coding --> p_roostbot_agent
   p_roostbot_market_stream --> p_roostbot_market
   p_roostbot_mcp_overlay --> p_roostbot_core
   p_roostbot_mcp_overlay --> p_roostbot_exec
@@ -81,7 +94,9 @@ flowchart LR
   p_roostbot_client --> p_roostbot_core
   p_roostbot_client --> p_roostbot_protocol
   p_roostbot_api --> p_roostbot_agent
+  p_roostbot_api --> p_roostbot_api_core
   p_roostbot_api --> p_roostbot_billing
+  p_roostbot_api --> p_roostbot_coding
   p_roostbot_api --> p_roostbot_compaction
   p_roostbot_api --> p_roostbot_core
   p_roostbot_api --> p_roostbot_db
@@ -91,6 +106,7 @@ flowchart LR
   p_roostbot_api --> p_roostbot_frame_nats
   p_roostbot_api --> p_roostbot_frame_redis
   p_roostbot_api --> p_roostbot_grant
+  p_roostbot_api --> p_roostbot_history
   p_roostbot_api --> p_roostbot_identity
   p_roostbot_api --> p_roostbot_market
   p_roostbot_api --> p_roostbot_market_stream
@@ -102,9 +118,11 @@ flowchart LR
   p_roostbot_api --> p_roostbot_sandbox
   p_roostbot_api --> p_roostbot_store
   p_roostbot_api --> p_roostbot_telemetry
+  p_roostbot_api --> p_roostbot_telemetry_otlp
   p_roostbot_api --> p_roostbot_tools
   p_roostbot_api --> p_roostbot_vault
   p_roostbot_api --> p_roostbot_wire
+  p_roostbot_api --> p_roostbot_workflow
   p_roostbot_compaction --> p_roostbot_agent
   p_roostbot_compaction --> p_roostbot_core
   p_roostbot_compaction --> p_roostbot_telemetry
@@ -121,28 +139,31 @@ flowchart LR
   p_roostbot_sandbox --> p_roostbot_exec
   p_roostbot_sandbox --> p_roostbot_policy
   p_roostbot_sandbox --> p_roostbot_telemetry
+  p_roostbot_telemetry_otlp --> p_roostbot_telemetry
   p_roostbot_vault --> p_roostbot_core
   p_roostbot_vault --> p_roostbot_store
   p_roostbot_vault --> p_roostbot_tools
   p_roostbot_server --> p_roostbot_api
+  p_roostbot_server --> p_roostbot_billing
   p_roostbot_server --> p_roostbot_core
   p_roostbot_server --> p_roostbot_db
   p_roostbot_server --> p_roostbot_market_stream
   p_roostbot_server --> p_roostbot_sandbox
-  p_roostbot_server --> p_roostbot_telemetry
+  p_roostbot_server --> p_roostbot_telemetry_otlp
   p_roostbot_gateway --> p_roostbot_core
   p_roostbot_gateway --> p_roostbot_db
   p_roostbot_gateway --> p_roostbot_grant
   p_roostbot_gateway --> p_roostbot_policy
   p_roostbot_gateway --> p_roostbot_protocol
   p_roostbot_gateway --> p_roostbot_store
-  p_roostbot_gateway --> p_roostbot_telemetry
+  p_roostbot_gateway --> p_roostbot_telemetry_otlp
   p_roostbot_gateway --> p_roostbot_vault
   p_roostbot_worker --> p_roostbot_api
+  p_roostbot_worker --> p_roostbot_billing
   p_roostbot_worker --> p_roostbot_core
   p_roostbot_worker --> p_roostbot_db
   p_roostbot_worker --> p_roostbot_store
-  p_roostbot_worker --> p_roostbot_telemetry
+  p_roostbot_worker --> p_roostbot_telemetry_otlp
   classDef hub fill:#7c3aed,color:#fff,stroke:#4c1d95;
   class p_roostbot_api hub;
 ```
@@ -234,3 +255,27 @@ node scripts/gen-dependency-graph.mjs > /tmp/deps.mmd
 ```
 
 脚本只读取 `cargo metadata`，不需要编译；新增 workspace crate 会自动出现在图里。
+
+## 6. 两张表：归属轴 × 责任轴
+
+同一张 crate 图可以从两条轴看，**不要混用**（混用会把 legal 的边当成违规）：
+
+- **归属轴**（上图）：crate 属于哪个业务层，决定"谁能 import 谁的业务"；
+- **责任轴**（下表）：crate 能不能做 IO / 做决定 / 写真相表，决定"改一处还是改四处"。
+
+| 面 | 成员（34 crate + 3 apps） | 判定 |
+|---|---|---|
+| **K 契约**（6） | `core` `protocol` `policy` `api-core` `workflow` `telemetry` | 零 IO、零决策 |
+| **H harness**（4） | `agent` `wire` `compaction` `history` | 只判断，零 IO |
+| **C 控制面**（11） | `api` `store` `db` `identity` `billing` `models` `vault` `grant` `frame` `frame-redis` `frame-nats` | 决定 + 记账；唯一写真相表 |
+| **D 数据面**（11） | `exec` `sandbox` `providers` `tools` `mcp-overlay` `coding` `client` `finance-tools` `market` `market-stream` `telemetry-otlp` | 执行 + 外部 IO |
+| **X 待删**（2） | `config` `patch` | 零消费者的占位骨架；任何 crate 不得依赖（删不删是 §10 决策 4） |
+| **apps**（3） | `server` `worker` `gateway` | 唯一装配根 |
+
+两条轴的差别有实例：`client` 归属 harness（它是 agent 的客户端骨架），责任上是 **D**
+（`reqwest` 传输）；`telemetry` 归属 harness，责任上是 **K**（导出器已拆到
+`telemetry-otlp`，D）。这就是为什么"看归属觉得合法、看责任是违规"的边确实存在。
+
+面的边集是**菱形**：`apps → {C, D} → H → K`；C 与 D 是兄弟，互不依赖实现（pack 内另有
+限域豁免 R3′）。当前存量债与消除它们的步骤见 `scripts/check-boundaries.mjs` 的 `WHITELIST`
+——那里是唯一的真相，别在这份文档里抄一遍数字。

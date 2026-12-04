@@ -3118,6 +3118,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roostbot-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "roostbot-core"
 version = "0.1.0"
 dependencies = [
@@ -3348,6 +3357,13 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "roostbot-patch"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
