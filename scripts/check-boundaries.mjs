@@ -119,6 +119,24 @@ const NET_EXEMPT = new Set(['roostbot-api-core']);
 // ──────────────────────────────────────────────────────────── 白名单
 // 每条：key（机器判定用）、reason（为什么现在不合规）、todo（谁来消掉）。
 // 规矩：债还完必须删条目——脚本会对未命中的条目告警（--strict-whitelist 下算失败）。
+// 有意保留的违规：**这不是债，是决定**。
+//
+// 与 WHITELIST 的区别很重要：白名单是"我们知道它错了，某一步会消掉"，
+// 这里是"这样做是对的，别再提"。混在一起会让债务台账失真。
+//
+// 条目失效（不再命中）时同样会告警——决定也可能过期，那时该删掉。
+const ACCEPTED = [
+  {
+    key: 'plane:roostbot-api->roostbot-coding',
+    reason:
+      'coding 工具的装配要按回合解析 GitHub 连接（`connection(...).await`：查库 + SecretBox 解封），' +
+      '而当前的 `ToolPack` 缝是同步纯函数。把这条边做掉的前提是把**明文 GitHub token** 或' +
+      '"能铸造 token 的源"注入进数据面（pack），凭据生命周期会从 api 里的几行扩散到 pack 的' +
+      '对象图 / 测试夹具 / Debug 面。为 1 条边动凭据面不划算。',
+    decision: '07-pack-extension-design.md §为什么 coding 这条边没有直接做（倾向 B）',
+  },
+];
+
 const WHITELIST = [
   // A 组：C → D 的实现依赖。api 是今天的装配根（apps/server 的实现依赖还全在 dev-dependencies），
   // 所以它必须自己 new 出数据面；L6 把装配搬回 apps/server 后这些边才会消失。
@@ -129,7 +147,6 @@ const WHITELIST = [
   // 剩下的是 api 的工具/沙箱/模型工厂装配债。pack 边里 `finance-tools` 已在 V7a 断开
   // （`ToolPack` 缝 + 端口化行情/SEC 网关），其余 pack 照同一套复制。
   // `api → exec` 已在 L6a 消失：契约上提到 roostbot-ports，api 只依赖端口。
-  { key: 'plane:roostbot-api->roostbot-coding', reason: 'CargoCheckRunner 的新家（L3 迁入后仍需装配注入）', todo: 'L6' },
   // 以下 4 条不在 L6 的账上：随 pack 化迁出 api（见 06 §7.2），所以 #266 的 ≤15 偏高。
   { key: 'plane:roostbot-api->roostbot-market', reason: '行情路由仍在 api（L0.2 只搬 finance pack）', todo: 'L0.2+' },
   { key: 'plane:roostbot-api->roostbot-market-stream', reason: '行情流在 api', todo: 'L0.2+' },
@@ -312,18 +329,27 @@ if (process.env.BOUNDARY_SELFTEST === '1') {
 
 // ──────────────────────────────────────────────────────────── 白名单结算
 const allowed = new Map(WHITELIST.map((w) => [w.key, w]));
+const accepted = new Map(ACCEPTED.map((a) => [a.key, a]));
 const remaining = [];
 const used = new Set();
+const acceptedUsed = new Set();
 for (const f of failures) {
   const w = allowed.get(f.key);
+  const a = accepted.get(f.key);
   if (w) {
     used.add(f.key);
     if (verbose) console.log(`  · 已豁免 [${w.todo}] ${f.msg}\n    ${w.reason}`);
+  } else if (a) {
+    acceptedUsed.add(f.key);
+    if (verbose) console.log(`  · 有意保留 ${f.msg}\n    ${a.reason}\n    决定：${a.decision}`);
   } else {
     remaining.push(f);
   }
 }
-const stale = WHITELIST.filter((w) => !used.has(w.key));
+const stale = [
+  ...WHITELIST.filter((w) => !used.has(w.key)),
+  ...ACCEPTED.filter((a) => !acceptedUsed.has(a.key)),
+];
 
 if (remaining.length > 0) {
   console.error('✗ 分层边界检查失败（新增违规）：');
@@ -347,5 +373,5 @@ const planes = { K: 0, H: 0, C: 0, D: 0, X: 0, apps: 0 };
 for (const name of members) planes[planeOf(name)] = (planes[planeOf(name)] ?? 0) + 1;
 console.log(
   `✓ 分层边界检查通过（K ${planes.K} · H ${planes.H} · C ${planes.C} · D ${planes.D} · 待删 ${planes.X} · apps ${planes.apps}；` +
-    `豁免 ${used.size} 条存量债，见 WHITELIST）`,
+    `豁免 ${used.size} 条存量债 + ${acceptedUsed.size} 条有意保留）`,
 );
