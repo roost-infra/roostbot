@@ -3609,6 +3609,7 @@ dependencies = [
  "roostbot-billing",
  "roostbot-core",
  "roostbot-db",
+ "roostbot-finance-tools",
  "roostbot-store",
  "roostbot-telemetry-otlp",
  "serde_json",

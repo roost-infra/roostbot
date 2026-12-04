@@ -162,6 +162,19 @@ async fn main() -> anyhow::Result<()> {
     // jobs / approvals / inbox / 连接池的 15s 采样（worker 也开：两个进程各报一份，
     // 进程级 gauge 本来就该按实例区分）。
     roostbot_api::telemetry_sampler::spawn(&state);
+    // 领域 pack：worker 也起回合（自动化触发 / 唤醒），所以必须和 `apps/server`
+    // 装一模一样的一套，否则 worker 驱动的回合会静默少掉行情 / SEC 工具。
+    // 网关实现要读 `AppState`，顺序同样是"先建状态、再装 pack"。
+    //
+    // 这两处装配目前是重复的（控制面不能引用具体 pack，才没有共享 helper）：
+    // 改这里请同步改 `apps/server/src/main.rs` 的同名段落。
+    let finance = roostbot_finance_tools::pack::FinanceToolPack::unavailable()
+        .with_sec(roostbot_api::sec_tools::gateway(&state));
+    let finance = match roostbot_api::market_tools::gateway(&state) {
+        Some(gateway) => finance.with_market(gateway),
+        None => finance,
+    };
+    state.install_tool_packs(vec![std::sync::Arc::new(finance)]);
 
     // worker 启动时先结算上一个进程留下的未结算执行（心跳超时 → interrupted），
     // 避免它们永远停在 pending/waiting。
