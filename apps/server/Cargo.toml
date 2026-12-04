@@ -34,6 +34,7 @@ anyhow = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+roostbot-history = { workspace = true }
 # 插件上传契约测试要现场打 zip / 读 export 回来的 zip。
 base64 = { workspace = true }
 zip = { workspace = true }

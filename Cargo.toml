@@ -26,6 +26,7 @@ members = [
     "crates/roostbot-sandbox",
     "crates/roostbot-patch",
     "crates/roostbot-compaction",
+    "crates/roostbot-history",
     "crates/roostbot-frame",
     "crates/roostbot-frame-redis",
     "crates/roostbot-frame-nats",
@@ -73,6 +74,7 @@ roostbot-exec = { path = "crates/roostbot-exec" }
 roostbot-sandbox = { path = "crates/roostbot-sandbox" }
 roostbot-patch = { path = "crates/roostbot-patch" }
 roostbot-compaction = { path = "crates/roostbot-compaction" }
+roostbot-history = { path = "crates/roostbot-history" }
 roostbot-frame = { path = "crates/roostbot-frame" }
 roostbot-frame-redis = { path = "crates/roostbot-frame-redis" }
 roostbot-frame-nats = { path = "crates/roostbot-frame-nats" }

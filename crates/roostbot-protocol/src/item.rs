@@ -59,7 +59,7 @@ pub enum ItemKind {
     ///
     /// 内部事实，不是用户可见的对话内容：
     /// - 前端按未知 item 类型忽略（与 `system_message` / `series_marker` 同类）；
-    /// - `HistoryProjection` 把它挂回紧邻的 assistant 消息，工具循环/审批续跑
+    /// - `roostbot_history::project` 把它挂回紧邻的 assistant 消息，工具循环/审批续跑
     ///   的下一轮请求才能带回签名块。
     ///
     /// 加变体是**兼容**变更；`blocks` 为空时不写这个键。
@@ -190,7 +190,7 @@ pub enum ItemKind {
     /// 上下文压缩留下的摘要（可读的"被压成了什么"）。
     ///
     /// 语义是**历史边界**：投影时，这条 item 之前的消息不再进模型上下文，
-    /// 摘要成为新一轮上下文的第一条消息（见 `HistoryProjection::project`）。
+    /// 摘要成为新一轮上下文的第一条消息（见 `roostbot_history::project`）。
     /// 进 items 而不是只发事件，是因为下一轮 projection 要用它。
     Summary {
         /// 摘要正文（不含给模型的包装前缀）。

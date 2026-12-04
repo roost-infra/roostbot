@@ -2958,8 +2958,8 @@ dependencies = [
  "async-trait",
  "chrono",
  "roostbot-core",
+ "roostbot-history",
  "roostbot-protocol",
- "roostbot-store",
  "roostbot-telemetry",
  "roostbot-wire",
  "schemars",
@@ -3002,6 +3002,7 @@ dependencies = [
  "roostbot-frame-nats",
  "roostbot-frame-redis",
  "roostbot-grant",
+ "roostbot-history",
  "roostbot-identity",
  "roostbot-market",
  "roostbot-market-stream",
@@ -3267,6 +3268,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "roostbot-history"
+version = "0.1.0"
+dependencies = [
+ "roostbot-agent",
+ "roostbot-core",
+ "roostbot-protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "roostbot-identity"
 version = "0.1.0"
 dependencies = [
@@ -3442,6 +3453,7 @@ dependencies = [
  "roostbot-exec",
  "roostbot-finance-tools",
  "roostbot-grant",
+ "roostbot-history",
  "roostbot-market",
  "roostbot-market-stream",
  "roostbot-policy",
@@ -3473,6 +3485,7 @@ dependencies = [
  "roostbot-agent",
  "roostbot-core",
  "roostbot-db",
+ "roostbot-history",
  "roostbot-protocol",
  "serde",
  "serde_json",

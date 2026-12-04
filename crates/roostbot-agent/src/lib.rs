@@ -57,6 +57,6 @@ pub use subagent::{
 };
 pub use tool::{Tool, ToolError, ToolOutput, ToolRegistry, ToolSpec, ToolSurface};
 pub use verify::{
-    CheckReport, EDIT_TOOL_NAMES, ScopedCheckRunner, VerifyConfig, VerifyMiddleware, crate_for_path,
-    edited_paths,
+    CheckReport, EDIT_TOOL_NAMES, ScopedCheckRunner, VerifyConfig, VerifyMiddleware,
+    crate_for_path, edited_paths,
 };

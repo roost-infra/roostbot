@@ -30,9 +30,10 @@ use roostbot_api::AppState;
 use roostbot_api::catalog::{FixedModelFactory, ModelCatalog};
 use roostbot_api::turn::{StartTurn, start_turn};
 use roostbot_core::{Env, Settings, ThreadId, WorkspaceId};
+use roostbot_history::{ProjectionPolicy, project};
 use roostbot_protocol::TurnStatus;
 use roostbot_protocol::item::{Item, ItemKind, ThreadSettings};
-use roostbot_store::{Approval, HistoryProjection, ProjectionPolicy};
+use roostbot_store::Approval;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -409,7 +410,7 @@ fn assert_history_is_self_consistent(messages: &[Message]) {
 }
 
 fn projected(harness_stored: &roostbot_store::StoredThread) -> Vec<Message> {
-    let messages = HistoryProjection::project(&harness_stored.items, &ProjectionPolicy::default());
+    let messages = project(&harness_stored.items, &ProjectionPolicy::default());
     assert_history_is_self_consistent(&messages);
     messages
 }

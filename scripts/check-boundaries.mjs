@@ -48,6 +48,7 @@ const PLANE = {
   'roostbot-agent': 'H',
   'roostbot-wire': 'H',
   'roostbot-compaction': 'H',
+  'roostbot-history': 'H',
 
   // C 控制面（决定 + 记账；唯一的真相表写者）
   'roostbot-api': 'C',
@@ -141,6 +142,8 @@ const WHITELIST = [
   { key: 'closure:H:roostbot-wire:opentelemetry-otlp', reason: '同上（经 telemetry）', todo: 'L7' },
   { key: 'closure:H:roostbot-compaction:axum', reason: '同上（经 telemetry）', todo: 'L7' },
   { key: 'closure:H:roostbot-compaction:opentelemetry-otlp', reason: '同上（经 telemetry）', todo: 'L7' },
+  { key: 'closure:H:roostbot-history:axum', reason: '同上（经 telemetry）', todo: 'L7' },
+  { key: 'closure:H:roostbot-history:opentelemetry-otlp', reason: '同上（经 telemetry）', todo: 'L7' },
   { key: 'closure:K:roostbot-telemetry:axum', reason: 'telemetry 同时是 K 的指标名与 D 的导出器', todo: 'L7' },
   { key: 'closure:K:roostbot-telemetry:opentelemetry-otlp', reason: '同上', todo: 'L7' },
 ];

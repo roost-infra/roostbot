@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# 上下文投影（H 面）：api 只是调用方。
+roostbot-history = { workspace = true }
 roostbot-core = { workspace = true }
 roostbot-api-core = { workspace = true }
 roostbot-identity = { workspace = true }

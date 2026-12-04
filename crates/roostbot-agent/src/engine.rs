@@ -1452,7 +1452,7 @@ impl Engine {
             .iter()
             .map(|resume| resume.call.clone())
             .collect();
-        // 与 `HistoryProjection` 同一条合并规则：紧邻的空 `tool_calls` assistant
+        // 与 `roostbot_history::project` 同一条合并规则：紧邻的空 `tool_calls` assistant
         // 吸收这些调用。否则实时上下文与下一回合的投影会差一条消息（前缀分叉）。
         let merge_into_last = ctx.messages.last().is_some_and(|message| {
             message.role == Role::Assistant && message.tool_calls.is_empty()
@@ -1595,7 +1595,7 @@ impl Engine {
     ///
     /// 不变量：每个 `ToolCallStarted` 最终都要有一条 `ToolCallFinished`（→ 一条
     /// `ItemKind::ToolResult`），取消也不能例外。否则 items 里会留下悬挂的
-    /// `ToolCall`，`HistoryProjection::project` 只能兜底跳过它——投影出来的历史
+    /// `ToolCall`，`roostbot_history::project` 只能兜底跳过它——投影出来的历史
     /// 会"少一次工具调用"，而更旧的悬挂数据则会让请求直接 400。
     ///
     /// `preview` 带上原因（`user` / `timeout` / `shutdown`），让模型下一轮知道

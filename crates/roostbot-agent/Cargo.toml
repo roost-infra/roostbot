@@ -26,8 +26,10 @@ tracing = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-# 配对自洽的端到端测试：引擎事件 → 线上 item（wire）→ 下一回合投影（store）。
+# 配对自洽的端到端测试：引擎事件 → 线上 item（wire）→ 下一回合投影（history）。
 # 只在测试目标里引入，不进入 agent 的运行时依赖图。
+# L4 起不再需要 `roostbot-store`：投影搬到 `roostbot-history` 后，harness 的测试
+# 不用为了断言"模型看到什么"而拖上 sqlx / postgres。
 roostbot-protocol = { workspace = true }
-roostbot-store = { workspace = true }
+roostbot-history = { workspace = true }
 roostbot-wire = { workspace = true }

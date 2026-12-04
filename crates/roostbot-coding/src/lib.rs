@@ -18,9 +18,9 @@
 
 pub mod app;
 pub mod git;
-pub mod verify;
 pub mod github;
 pub mod tool;
+pub mod verify;
 
 use std::fmt;
 

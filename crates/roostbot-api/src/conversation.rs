@@ -21,11 +21,11 @@ use roostbot_agent::sink::AgentSink;
 use roostbot_agent::tool::ToolRegistry;
 use roostbot_compaction::{CompressionHook, ModelCompactor, TokenBudget};
 use roostbot_core::{RunId, ThreadId, TurnId, Usage, WorkspaceId};
+use roostbot_history::ProjectionPolicy;
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
 use roostbot_protocol::{Notification, Turn, TurnStatus};
 use roostbot_store::{
-    Bot, HistoryProjection, NewThreadEvent, ProjectionPolicy, ThreadEvent, ThreadEventKind,
-    ThreadStore, UserCenterStore,
+    Bot, NewThreadEvent, ThreadEvent, ThreadEventKind, ThreadStore, UserCenterStore,
 };
 use roostbot_tools::{
     EXECUTE_CODE_TOOL, ExecuteCode, FileSystem, MAX_TIMEOUT_S as CODE_MAX_TIMEOUT_S, RunCommand,
@@ -653,9 +653,9 @@ pub(crate) async fn load_history(
     let stored = state
         .stores
         .thread
-        .load_tail(thread_id, roostbot_store::PROJECTION_WINDOW_ITEMS)
+        .load_tail(thread_id, roostbot_history::PROJECTION_WINDOW_ITEMS)
         .await?;
-    let mut history = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
+    let mut history = roostbot_history::project(&stored.items, &ProjectionPolicy::default());
     // 图片引用 → data URL：只解析最近 N 张（`images::MAX_CONTEXT_IMAGES`），
     // 老图只留引用（前端仍可显示）。投影层不读文件，这一层负责 IO。
     if let Some(thread) = &stored.thread {
@@ -2923,7 +2923,7 @@ mod tests {
         assert_eq!(session_items(&store, thread_id).await, changed);
 
         // 投影：头部在最前、旧清单位于历史中的追加位置。
-        let projected = HistoryProjection::project(
+        let projected = roostbot_history::project(
             &store.load(thread_id).await.expect("读线程").items,
             &ProjectionPolicy::default(),
         );
@@ -3557,7 +3557,7 @@ mod tests {
         assert!(changed[2].contains("- 风险偏好：激进"), "{}", changed[2]);
 
         // 投影顺序：第一条 system 仍然在最前，模型看到的是追加后的最新偏好。
-        let projected = HistoryProjection::project(
+        let projected = roostbot_history::project(
             &store.load(thread_id).await.expect("读线程").items,
             &ProjectionPolicy::default(),
         );
@@ -3890,7 +3890,7 @@ mod tests {
         assert!(!after[2].contains("先问清仓位"), "旧 persona 不该再出现");
 
         // 5) 头部投影仍然是最早那条无身份的 system：身份以 in-history append 生效。
-        let projected = HistoryProjection::project(
+        let projected = roostbot_history::project(
             &store.load(thread_id).await.expect("读线程").items,
             &ProjectionPolicy::default(),
         );

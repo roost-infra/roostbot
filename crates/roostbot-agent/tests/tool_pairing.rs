@@ -2,7 +2,7 @@
 //!
 //! 端到端口径（与线上同一条链路）：
 //! 引擎事件 → [`WireMapper`]（线上 item，`roostbot-api` 落库用的同一张映射表）
-//! → [`HistoryProjection::project`]（下一回合的模型上下文）。
+//! → [`roostbot_history::project`]（下一回合的模型上下文）。
 //!
 //! **最关键的一条**：取消一个正在 sleep 的工具后，下一回合投影出的消息序列里，
 //! 每个 `assistant.tool_calls[*].id` 都必须能找到对应的 `role=tool` 消息。
@@ -22,9 +22,9 @@ use roostbot_agent::sink::{AgentSink, MemorySink};
 use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 use roostbot_agent::{CancelFlag, Engine, EngineOutcome, Message, Role, ToolCall};
 use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_history::{ProjectionPolicy, project};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
 use roostbot_protocol::notification::Notification;
-use roostbot_store::thread::{HistoryProjection, ProjectionPolicy};
 use roostbot_wire::WireMapper;
 use serde_json::json;
 use tokio::sync::Notify;
@@ -430,7 +430,7 @@ async fn cancel_while_tool_sleeps_still_projects_paired_history() {
         "preview 要带取消原因: {preview}"
     );
 
-    let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    let messages = project(&items, &ProjectionPolicy::default());
     assert_every_call_has_a_paired_result(&messages);
     assert_eq!(
         messages
@@ -465,7 +465,7 @@ fn dangling_tool_call_from_old_data_is_skipped() {
         tool_call_item(turn, "c1"),
         user_item(TurnId::now(), "算了，换个思路"),
     ];
-    let messages = HistoryProjection::project(&with_text, &ProjectionPolicy::default());
+    let messages = project(&with_text, &ProjectionPolicy::default());
     assert_history_is_self_consistent(&messages);
     assert!(
         messages.iter().all(|message| message.tool_calls.is_empty()),
@@ -496,7 +496,7 @@ fn dangling_tool_call_from_old_data_is_skipped() {
         tool_call_item(turn, "c2"),
         user_item(TurnId::now(), "算了"),
     ];
-    let messages = HistoryProjection::project(&bare, &ProjectionPolicy::default());
+    let messages = project(&bare, &ProjectionPolicy::default());
     assert_history_is_self_consistent(&messages);
     assert_eq!(
         messages
@@ -536,7 +536,7 @@ async fn completed_tool_still_projects_call_then_result() {
     let turn = TurnId::now();
     let mut items = vec![user_item(turn, "查一下")];
     items.extend(items_from_events(&sink.events(), turn));
-    let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    let messages = project(&items, &ProjectionPolicy::default());
 
     assert_eq!(
         messages.len(),
@@ -624,7 +624,7 @@ async fn cancelling_one_parallel_tool_keeps_the_other_result() {
         "只给被取消的那个补合成结果: {results:?}"
     );
 
-    let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    let messages = project(&items, &ProjectionPolicy::default());
     assert_every_call_has_a_paired_result(&messages);
 }
 
@@ -648,7 +648,7 @@ fn window_trimming_never_splits_a_tool_pair() {
         sticky: false,
         sticky_block_turns: 25,
     };
-    let messages = HistoryProjection::project(&items, &policy);
+    let messages = project(&items, &policy);
 
     assert_eq!(
         messages.len(),
@@ -712,6 +712,6 @@ async fn tool_timeout_goes_through_the_normal_result_path() {
         result.kind
     );
 
-    let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    let messages = project(&items, &ProjectionPolicy::default());
     assert_every_call_has_a_paired_result(&messages);
 }

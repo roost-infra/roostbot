@@ -30,5 +30,6 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+roostbot-history = { workspace = true }
 tokio = { workspace = true }
 tempfile = { workspace = true }

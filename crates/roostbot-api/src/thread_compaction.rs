@@ -1,7 +1,7 @@
 //! 手动上下文压缩：`POST /threads/{id}/summarize` 与 `…/offload`（issue #203）。
 //!
 //! 两者写的是**同一类事实**：一条 `ItemKind::Summary` 历史边界 + 一条
-//! `ItemKind::Compaction` 账本。下一轮 `HistoryProjection` 会先保留会话级
+//! `ItemKind::Compaction` 账本。下一轮 `roostbot_history::project` 会先保留会话级
 //! system，再用摘要替换更早的消息，只留下最后一个 user 回合的原文——
 //! 这正是自动压缩在内存里做的事，手动入口因此不需要第二套协议。
 //!
@@ -26,8 +26,9 @@
 
 use roostbot_agent::message::{Message, Role, summary_message};
 use roostbot_core::{ItemId, RunId, ThreadId, TurnId};
+use roostbot_history::ProjectionPolicy;
 use roostbot_protocol::item::{Item, ItemKind, ItemStatus};
-use roostbot_store::{HistoryProjection, ProjectionPolicy, StoreError, StoredThread};
+use roostbot_store::{StoreError, StoredThread};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -318,7 +319,7 @@ fn idempotent_result(stored: &StoredThread, kind: CompactionKind) -> Option<Comp
 
 /// 投影整条线程（不做窗口裁剪）。
 fn full_projection(items: &[Item]) -> Vec<Message> {
-    HistoryProjection::project(
+    roostbot_history::project(
         items,
         &ProjectionPolicy {
             max_turns: usize::MAX,

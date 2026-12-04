@@ -47,7 +47,10 @@ impl ScopedCheckRunner for CargoCheckRunner {
         let child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
-                return CheckReport::unavailable(started.elapsed(), format!("无法启动 cargo: {err}"));
+                return CheckReport::unavailable(
+                    started.elapsed(),
+                    format!("无法启动 cargo: {err}"),
+                );
             }
         };
         match tokio::time::timeout(timeout, child.wait_with_output()).await {
