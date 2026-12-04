@@ -129,9 +129,9 @@ const WHITELIST = [
   { key: 'plane:roostbot-models->roostbot-providers', reason: 'models 目录顺手构造 provider', todo: 'L6' },
   { key: 'plane:roostbot-vault->roostbot-tools', reason: 'vault 只用了 tools::code_exec::RUNS_DIR 一个路径常量（vault/src/file.rs:21）', todo: 'L7' },
 
-  // C 组：结构检查
-  { key: 'struct:agent-tokio-process', reason: 'verify 中间件在宿主跑 cargo check', todo: 'L3' },
-  { key: 'struct:agent-src-process', reason: 'CargoCheckRunner 在 harness 里起进程（verify.rs:124-184）', todo: 'L3' },
+  // C 组：结构检查 —— 目前无存量债。
+  // L3 已还清两条（agent 的 tokio/process + verify.rs 的 Command::new）。
+  // 这两条规则仍然生效：谁把起进程的代码写回 harness，CI 立刻红。
   // V9：H 的 4 个 crate 闭包里都出现了 HTTP 栈，**根因是同一个**——telemetry 把"指标名"与
   // "OTLP 导出器"放在一个 crate 里，而 4 个 H crate 都依赖 telemetry。L7 把导出器拆到 D 后，
   // 下面 8 条会同时消失（这也是为什么它值得单独一步：一处修，整族干净）。

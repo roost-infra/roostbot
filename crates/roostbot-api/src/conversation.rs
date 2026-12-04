@@ -88,6 +88,24 @@ impl AgentSink for HubSink {
 }
 
 /// 哪些通知携带"要落库的 item 快照"。
+/// 装配 verify 中间件（L3）：**判断在 harness，执行在数据面**。
+///
+/// `roostbot-agent` 只保留 `ScopedCheckRunner` trait 与中间件，跑 `cargo check` 的实现
+/// 在 `roostbot-coding`（数据面），由这里注入。这样"harness 在宿主上起进程"这件事
+/// 在编译期就不可表达——agent 没有 `tokio/process`。
+fn verify_middleware(root: &std::path::Path) -> Option<Arc<dyn roostbot_agent::Middleware>> {
+    use roostbot_agent::verify::{VerifyConfig, VerifyMiddleware};
+
+    let config = VerifyConfig::from_env(root.to_path_buf());
+    if !config.enabled() {
+        return None;
+    }
+    let runner = Arc::new(roostbot_coding::verify::CargoCheckRunner::new(
+        root.to_path_buf(),
+    ));
+    Some(Arc::new(VerifyMiddleware::with_runner(config, runner)))
+}
+
 fn persistable_item(notification: &Notification) -> Option<Item> {
     match notification {
         Notification::ItemStarted { item }
@@ -1290,7 +1308,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             // 普通工作区（笔记/文档）没有 Cargo.toml：装了也只会把"找不到
             // Cargo.toml"当失败灌给模型，所以只在 Rust 仓库根上装配。
             && root.join("Cargo.toml").is_file()
-            && let Some(verify) = roostbot_agent::from_env_middleware(root)
+            && let Some(verify) = verify_middleware(&root)
         {
             middlewares.push(verify);
         }
