@@ -256,6 +256,15 @@ async fn main() -> anyhow::Result<()> {
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);
+    // 领域 pack：控制面只认 `ToolPack` trait，具体 pack 在这里装配。
+    // 网关实现要读 `AppState`（代理层转发 / SEC 抓取），所以顺序是"先建状态、再装 pack"。
+    let finance = roostbot_finance_tools::pack::FinanceToolPack::unavailable()
+        .with_sec(roostbot_api::sec_tools::gateway(&state));
+    let finance = match roostbot_api::market_tools::gateway(&state) {
+        Some(gateway) => finance.with_market(gateway),
+        None => finance,
+    };
+    state.install_tool_packs(vec![std::sync::Arc::new(finance)]);
     // 指标层在装配根挂：它是 D 面（axum RED 中间件），控制面不该依赖导出器。
     // `Router::layer` 只包已匹配的路由，所以中间件一定拿得到 `MatchedPath`
     // （route 模板）；未匹配的 404 不进这里，不产生 label 基数。

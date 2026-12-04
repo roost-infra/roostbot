@@ -29,7 +29,9 @@ use roostbot_policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod market;
 pub mod sandbox;
+pub mod sec;
 
 pub use sandbox::{
     EnvProvider, EnvUpdate, FileTransferProvider, MetricsProvider, PreviewProvider, PreviewUrl,

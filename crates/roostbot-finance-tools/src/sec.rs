@@ -22,6 +22,7 @@
 //! - 章节正文按 6k 字符截断，全文仍可用 `primary_document_url` 打开；摘要只列
 //!   标题，避免把整份 10-K 塞进上下文。
 
+use roostbot_ports::sec::{SecGateway, SecGatewayError};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -48,57 +49,6 @@ const NON_US_SUFFIXES: &[&str] = &[
     ".KS", ".KQ", ".TW", ".TWO", ".SI", ".NS", ".BO", ".SA", ".MX", ".ST", ".OL", ".HE", ".CO",
     ".VI", ".IR", ".AS", ".BR", ".NZ", ".F",
 ];
-
-/// SEC 抓取端口的错误。
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SecGatewayError {
-    /// 网络 / 5xx / 超时。
-    #[error("SEC 上游暂时不可用：{message}")]
-    Unavailable { message: String },
-    /// 404 / ticker 不在 SEC 名单里。
-    #[error("SEC 上游没有数据：{message}")]
-    NotFound { message: String },
-    /// 429。
-    #[error("SEC 上游限流（429）")]
-    RateLimited { retry_after_secs: u64 },
-    /// 回包无法解析。
-    #[error("SEC 响应无法解析：{message}")]
-    Invalid { message: String },
-}
-
-impl SecGatewayError {
-    /// 翻成模型能读懂的稳定工具错误。
-    #[must_use]
-    pub fn into_tool_error(self) -> ToolError {
-        match self {
-            Self::Unavailable { message } => ToolError::coded(
-                "sec_upstream_unavailable",
-                format!("SEC EDGAR 暂时不可用（{message}）；稍后重试。"),
-            ),
-            Self::NotFound { message } => ToolError::coded(
-                "sec_not_found",
-                format!("SEC EDGAR 没有这条数据：{message}"),
-            ),
-            Self::RateLimited { retry_after_secs } => ToolError::coded(
-                "sec_upstream_rate_limited",
-                format!("SEC EDGAR 正在限流（429），请等待 {retry_after_secs} 秒后再试。"),
-            ),
-            Self::Invalid { message } => ToolError::coded(
-                "sec_upstream_invalid",
-                format!("SEC EDGAR 返回了无法解析的数据（{message}）。"),
-            ),
-        }
-    }
-}
-
-/// SEC 抓取端口。实现方只需要 GET 一个 `sec.gov` URL 并回字节 / JSON。
-#[async_trait]
-pub trait SecGateway: Send + Sync + std::fmt::Debug {
-    /// 抓一个 JSON 文档。
-    async fn fetch_json(&self, url: &str) -> Result<Value, SecGatewayError>;
-    /// 抓一个文本 / HTML 文档。
-    async fn fetch_text(&self, url: &str) -> Result<String, SecGatewayError>;
-}
 
 /// SEC 工具的装配依赖。`gateway = None` 时一个都不注册。
 #[derive(Clone)]
@@ -234,7 +184,7 @@ impl Tool for GetSecFiling {
             .gateway
             .fetch_json("https://www.sec.gov/files/company_tickers.json")
             .await
-            .map_err(SecGatewayError::into_tool_error)?;
+            .map_err(sec_tool_error)?;
         let company = lookup_company(&company, &ticker).ok_or_else(|| {
             ToolError::coded(
                 "sec_ticker_not_found",
@@ -252,7 +202,7 @@ impl Tool for GetSecFiling {
             .gateway
             .fetch_json(&submissions_url)
             .await
-            .map_err(SecGatewayError::into_tool_error)?;
+            .map_err(sec_tool_error)?;
         let filing = select_filing(&submissions, filing_type).ok_or_else(|| {
             ToolError::coded(
                 "sec_filing_not_found",
@@ -276,7 +226,7 @@ impl Tool for GetSecFiling {
             .gateway
             .fetch_text(&primary_document_url)
             .await
-            .map_err(SecGatewayError::into_tool_error)?;
+            .map_err(sec_tool_error)?;
         let text = html_to_text(&html);
         let sections = extract_sections(&text, filing_type);
 
@@ -904,6 +854,29 @@ fn output(summary: &str, artifact: &Value) -> ToolOutput {
         preview,
         events: Vec::new(),
         artifact: None,
+    }
+}
+
+/// 翻成模型能读懂的稳定工具错误（端口层不能做：`ToolError` 是 H 面类型）。
+#[must_use]
+pub fn sec_tool_error(err: SecGatewayError) -> ToolError {
+    match err {
+        SecGatewayError::Unavailable { message } => ToolError::coded(
+            "sec_upstream_unavailable",
+            format!("SEC EDGAR 暂时不可用（{message}）；稍后重试。"),
+        ),
+        SecGatewayError::NotFound { message } => ToolError::coded(
+            "sec_not_found",
+            format!("SEC EDGAR 没有这条数据：{message}"),
+        ),
+        SecGatewayError::RateLimited { retry_after_secs } => ToolError::coded(
+            "sec_upstream_rate_limited",
+            format!("SEC EDGAR 正在限流（429），请等待 {retry_after_secs} 秒后再试。"),
+        ),
+        SecGatewayError::Invalid { message } => ToolError::coded(
+            "sec_upstream_invalid",
+            format!("SEC EDGAR 返回了无法解析的数据（{message}）。"),
+        ),
     }
 }
 

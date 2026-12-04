@@ -1505,14 +1505,35 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             )),
             &research_user,
         );
-        // 行情工具：`market` 能力（`ROOSTBOT_MARKET_BASE_URL`）不可用时不注册任何一条。
-        let registry =
-            roostbot_finance_tools::with_market_tools(registry, crate::market_tools::deps(&state));
+        // 领域 pack 贡献的工具（行情 / SEC / …）。
+        //
+        // 控制面**不认识任何具体 pack**：它只遍历装配根注册进来的
+        // `roostbot_agent::ToolPack`。能力门禁在 pack 内部（网关为 `None` 时整族不注册），
+        // 所以这里不需要知道 `ROOSTBOT_MARKET_BASE_URL` 是否存在。
+        let pack_ctx = roostbot_agent::ToolBuildCtx {
+            user_id: &research_user,
+            workspace_id,
+            workspace_root: &match workspace_id {
+                Some(id) => state.workspace_root_for_id(id).await,
+                None => state.settings.data_dir.clone(),
+            },
+            // 今天没有"按 bot 启停 pack"的设置；空列表 = 不过滤（行为与搬动前一致）。
+            enabled_packs: &[],
+            capabilities: roostbot_agent::Capabilities {
+                exec: state.exec.is_some(),
+                remote_workspace: crate::sandbox::remote_workspace_authority(&state).is_some(),
+                ..roostbot_agent::Capabilities::default()
+            },
+        };
+        let registry = {
+            let mut sink = RegistrySink(registry);
+            for pack in state.tool_packs() {
+                pack.contribute(&pack_ctx, &mut sink);
+            }
+            sink.0
+        };
         // dsalpa 对齐数据源：只有配了 ginlix / FMP 才注册对应工具。
         let registry = crate::market_extra_tools::attach(registry);
-        // SEC filing：抓取层复用 `state.sec_fetcher`（无需 key），与行情能力分开门禁。
-        let registry =
-            roostbot_finance_tools::with_sec_tools(registry, crate::sec_tools::deps(&state));
         // 图表标注：工具自己从 thread 解析工作区；存储恒在（PG / 内存），不做能力门禁。
         let registry =
             roostbot_tools::with_chart_annotation_tools(registry, crate::chart_tools::deps(&state));
@@ -2102,6 +2123,17 @@ async fn turn_workspace_fs(
             tracing::warn!(%thread_id, error = ?err, "组装回合文件系统失败，本回合不注册文件工具");
             None
         }
+    }
+}
+
+/// 把 `ToolRegistry` 包成 pack 能看到的 [`roostbot_agent::ToolSink`]。
+///
+/// pack 只看到"注册一个工具"这一个方法，看不到控制面的注册表类型。
+struct RegistrySink(roostbot_agent::ToolRegistry);
+
+impl roostbot_agent::ToolSink for RegistrySink {
+    fn register(&mut self, tool: Arc<dyn roostbot_agent::Tool>) {
+        self.0.register(tool);
     }
 }
 

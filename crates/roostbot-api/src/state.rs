@@ -336,6 +336,9 @@ pub struct AppState {
     /// `provider.exec_server(handle)`：`ExecRequest` 里没有 workspace 字段，
     /// 一个全局执行器无法在多工作区之间路由。
     pub exec: Option<Arc<dyn ExecServer>>,
+    /// 注册进来的工具 pack（`apps/*` 装配）。控制面只认 `ToolPack` 这个 trait，
+    /// 不认识任何具体 pack 的实现 crate —— 见 `roostbot_agent::tool_pack`。
+    tool_packs: ToolPacks,
     /// 交棒命令账本（`command_jobs`）。
     ///
     /// **故意不进 [`Stores`]**：它是任务账本（批次 11 会和 computers 一起收口），
@@ -1130,6 +1133,7 @@ impl AppStateBuilder {
             ptc_runs,
             failed_models: Arc::new(Mutex::new(HashSet::new())),
             telemetry: self.telemetry,
+            tool_packs: ToolPacks::default(),
         };
         // 浏览器运行时最后挂：先用 `browser: None` 的状态 clone 一份交给运行时的
         // 内层快照，再把运行时挂到外层。反过来会形成 `AppState → runtime → AppState`
@@ -1151,7 +1155,38 @@ impl AppStateBuilder {
     }
 }
 
+/// 注册进来的工具 pack 集合。
+///
+/// 用 `OnceLock` 而不是构造参数：pack 的网关实现要拿到 `AppState`（代理层转发、
+/// SEC 抓取都用它），所以只能**先建状态、再装 pack**。装配根按这个顺序调用即可。
+#[derive(Debug, Clone, Default)]
+pub struct ToolPacks(Arc<std::sync::OnceLock<Vec<Arc<dyn roostbot_agent::ToolPack>>>>);
+
+impl ToolPacks {
+    /// 注册（只允许一次；重复调用保留第一次的内容）。
+    pub fn install(&self, packs: Vec<Arc<dyn roostbot_agent::ToolPack>>) {
+        let _ = self.0.set(packs);
+    }
+
+    /// 本轮要询问的 pack。
+    #[must_use]
+    pub fn all(&self) -> &[Arc<dyn roostbot_agent::ToolPack>] {
+        self.0.get().map_or(&[], Vec::as_slice)
+    }
+}
+
 impl AppState {
+    /// 安装工具 pack（装配根调用；重复调用是 no-op）。
+    pub fn install_tool_packs(&self, packs: Vec<Arc<dyn roostbot_agent::ToolPack>>) {
+        self.tool_packs.install(packs);
+    }
+
+    /// 已安装的工具 pack。
+    #[must_use]
+    pub fn tool_packs(&self) -> &[Arc<dyn roostbot_agent::ToolPack>] {
+        self.tool_packs.all()
+    }
+
     /// 用默认存储、目录、工厂构造（生产入口）。
     #[must_use]
     pub fn new(settings: Settings, db: Option<PgPool>) -> Self {

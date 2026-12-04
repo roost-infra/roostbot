@@ -3178,6 +3178,7 @@ dependencies = [
  "chrono-tz",
  "roostbot-agent",
  "roostbot-core",
+ "roostbot-ports",
  "roostbot-tools",
  "schemars",
  "serde",
@@ -3382,6 +3383,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "roostbot-policy",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror",

@@ -15,6 +15,8 @@ name = "roostbot-server"
 path = "src/main.rs"
 
 [dependencies]
+# 领域 pack 的装配（行情 / SEC 工具）：pack 自己实现 `ToolPack`，这里只负责注入网关。
+roostbot-finance-tools = { workspace = true }
 roostbot-core = { workspace = true }
 roostbot-api = { workspace = true }
 roostbot-billing = { workspace = true }
@@ -45,7 +47,6 @@ http-body-util = { workspace = true }
 serde_json = { workspace = true }
 roostbot-agent = { workspace = true }
 roostbot-tools = { workspace = true }
-roostbot-finance-tools = { workspace = true }
 # coding 契约测试注入假 GitHub 传输（离网）。
 roostbot-coding = { workspace = true }
 roostbot-protocol = { workspace = true }

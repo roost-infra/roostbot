@@ -25,6 +25,7 @@ pub mod sink;
 pub mod skills_read;
 pub mod subagent;
 pub mod tool;
+pub mod tool_pack;
 pub mod verify;
 
 pub use approval::{
@@ -58,6 +59,7 @@ pub use subagent::{
     SubAgentSpec, WaitOutcome,
 };
 pub use tool::{Tool, ToolError, ToolOutput, ToolRegistry, ToolSpec, ToolSurface};
+pub use tool_pack::{Capabilities, ToolBuildCtx, ToolPack, ToolSink};
 pub use verify::{
     CheckReport, EDIT_TOOL_NAMES, ScopedCheckRunner, VerifyConfig, VerifyMiddleware,
     crate_for_path, edited_paths,
