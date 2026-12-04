@@ -134,6 +134,22 @@ const ACCEPTED = [
       '"能铸造 token 的源"注入进数据面（pack），凭据生命周期会从 api 里的几行扩散到 pack 的' +
       '对象图 / 测试夹具 / Debug 面。为 1 条边动凭据面不划算。',
     decision: '07-pack-extension-design.md §为什么 coding 这条边没有直接做（倾向 B）',
+    // 没有触发条件：这是"不该做"，不是"以后做"。
+    trigger: null,
+  },
+  {
+    key: 'plane:roostbot-api->roostbot-market',
+    reason:
+      '行情路由（`api/src/packs/finance/routes/**`，3992 行 / 34 条）仍住在控制面。搬它需要给 pack 一条' +
+      '"窄 state trait + Module 泛型化"的缝（`api-core` 的 `Module<S>` 本来就是为这个设计的，但没用起来）。',
+    decision: '08-pack-routes-design.md（方案 1，已写好分批与停手条件）',
+    trigger: '第二个**带路由**的 pack 落地时（media / coding 路由）。只有工具面的 pack 不触发。',
+  },
+  {
+    key: 'plane:roostbot-api->roostbot-market-stream',
+    reason: '行情流（`market_ws.rs`，3 条路由）与行情路由同批；它不是独立问题，跟着上一条一起走。',
+    decision: '08-pack-routes-design.md §4 的 V8c',
+    trigger: '同上。',
   },
 ];
 
@@ -148,8 +164,6 @@ const WHITELIST = [
   // （`ToolPack` 缝 + 端口化行情/SEC 网关），其余 pack 照同一套复制。
   // `api → exec` 已在 L6a 消失：契约上提到 roostbot-ports，api 只依赖端口。
   // 以下 4 条不在 L6 的账上：随 pack 化迁出 api（见 06 §7.2），所以 #266 的 ≤15 偏高。
-  { key: 'plane:roostbot-api->roostbot-market', reason: '行情路由仍在 api（L0.2 只搬 finance pack）', todo: 'L0.2+' },
-  { key: 'plane:roostbot-api->roostbot-market-stream', reason: '行情流在 api', todo: 'L0.2+' },
   { key: 'plane:roostbot-api->roostbot-mcp-overlay', reason: 'MCP 覆盖层在 api 装配', todo: 'L0.2+ / #77' },
 
   // C 组：结构检查 —— 目前无存量债。
@@ -341,7 +355,10 @@ for (const f of failures) {
     if (verbose) console.log(`  · 已豁免 [${w.todo}] ${f.msg}\n    ${w.reason}`);
   } else if (a) {
     acceptedUsed.add(f.key);
-    if (verbose) console.log(`  · 有意保留 ${f.msg}\n    ${a.reason}\n    决定：${a.decision}`);
+    if (verbose) {
+      console.log(`  · 有意保留 ${f.msg}\n    ${a.reason}\n    决定：${a.decision}`);
+      if (a.trigger) console.log(`    触发条件：${a.trigger}`);
+    }
   } else {
     remaining.push(f);
   }
