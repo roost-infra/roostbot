@@ -131,7 +131,6 @@ const WHITELIST = [
   { key: 'plane:roostbot-api->roostbot-market', reason: '行情路由仍在 api（L0.2 只搬 finance pack）', todo: 'L0.2+' },
   { key: 'plane:roostbot-api->roostbot-market-stream', reason: '行情流在 api', todo: 'L0.2+' },
   { key: 'plane:roostbot-api->roostbot-finance-tools', reason: '金融工具聚合仍在 api', todo: 'L0.2+' },
-  { key: 'plane:roostbot-api->roostbot-telemetry-otlp', reason: 'api 在 router 里挂 axum RED 中间件（`api/src/router.rs:152`）', todo: 'L6' },
   { key: 'plane:roostbot-api->roostbot-mcp-overlay', reason: 'MCP 覆盖层在 api 装配', todo: 'L0.2+ / #77' },
   { key: 'plane:roostbot-models->roostbot-providers', reason: 'models 目录顺手构造 provider', todo: 'L6' },
 

@@ -256,7 +256,14 @@ async fn main() -> anyhow::Result<()> {
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);
-    let app = roostbot_api::router(state);
+    // 指标层在装配根挂：它是 D 面（axum RED 中间件），控制面不该依赖导出器。
+    // `Router::layer` 只包已匹配的路由，所以中间件一定拿得到 `MatchedPath`
+    // （route 模板）；未匹配的 404 不进这里，不产生 label 基数。
+    let telemetry_handle = state.telemetry.clone();
+    let app = roostbot_api::router(state).layer(axum::middleware::from_fn_with_state(
+        telemetry_handle,
+        roostbot_telemetry_otlp::http::track,
+    ));
 
     let addr: SocketAddr = settings
         .addr

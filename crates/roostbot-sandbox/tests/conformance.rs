@@ -19,11 +19,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use roostbot_policy::SandboxPolicy;
 use roostbot_ports::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
     SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState,
 };
-use roostbot_policy::SandboxPolicy;
 use roostbot_sandbox::docker::DockerProvider;
 use roostbot_sandbox::local::LocalProvider;
 use serde_json::Value;

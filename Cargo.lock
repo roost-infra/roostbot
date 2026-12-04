@@ -3014,7 +3014,6 @@ dependencies = [
  "roostbot-sandbox",
  "roostbot-store",
  "roostbot-telemetry",
- "roostbot-telemetry-otlp",
  "roostbot-tools",
  "roostbot-vault",
  "roostbot-wire",
