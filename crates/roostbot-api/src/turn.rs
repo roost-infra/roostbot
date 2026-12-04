@@ -1017,7 +1017,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::catalog::{FixedModelFactory, ModelCatalog, ModelFactory, ProviderModelFactory};
+    use crate::catalog::{FixedModelFactory, ModelCatalog, ModelFactory};
     use crate::demo_model::EchoModel;
     use crate::routes::thread_lifecycle::{PatchThreadBody, patch_thread};
 
@@ -1095,8 +1095,8 @@ mod tests {
             .resolve_for_provider("echo", 0, Some("local"))
             .expect("一致应可解析");
         assert_eq!(resolved.provider, "local");
-        // 真实工厂能构造它（local = 进程内 echo，不需要密钥）。
-        assert!(ProviderModelFactory.build(&resolved).is_ok());
+        // 真实工厂（`apps/assembly::ProviderModelFactory`）能构造它——那条断言跟着
+        // 工厂搬到了装配根的测试里（控制面不该为了跑断言而依赖 providers）。
     }
 
     fn new_bot(user_id: &str) -> NewBot {

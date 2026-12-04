@@ -33,7 +33,6 @@ roostbot-store = { workspace = true }
 roostbot-workflow = { workspace = true }
 roostbot-wire = { workspace = true }
 roostbot-db = { workspace = true }
-roostbot-providers = { workspace = true }
 roostbot-market = { workspace = true }
 # 实时推送：兴趣集合 / 分片 poller / WS 会话逻辑（见 docs/design/market-streaming.md）。
 roostbot-market-stream = { workspace = true }

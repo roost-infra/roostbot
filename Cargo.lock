@@ -3010,7 +3010,6 @@ dependencies = [
  "roostbot-policy",
  "roostbot-ports",
  "roostbot-protocol",
- "roostbot-providers",
  "roostbot-sandbox",
  "roostbot-store",
  "roostbot-telemetry",
@@ -3044,6 +3043,17 @@ name = "roostbot-api-core"
 version = "0.1.0"
 dependencies = [
  "axum",
+]
+
+[[package]]
+name = "roostbot-assembly"
+version = "0.1.0"
+dependencies = [
+ "roostbot-agent",
+ "roostbot-api",
+ "roostbot-finance-tools",
+ "roostbot-models",
+ "roostbot-providers",
 ]
 
 [[package]]
@@ -3459,6 +3469,7 @@ dependencies = [
  "http-body-util",
  "roostbot-agent",
  "roostbot-api",
+ "roostbot-assembly",
  "roostbot-billing",
  "roostbot-coding",
  "roostbot-core",
@@ -3606,10 +3617,10 @@ dependencies = [
  "chrono",
  "dotenvy",
  "roostbot-api",
+ "roostbot-assembly",
  "roostbot-billing",
  "roostbot-core",
  "roostbot-db",
- "roostbot-finance-tools",
  "roostbot-store",
  "roostbot-telemetry-otlp",
  "serde_json",

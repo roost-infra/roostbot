@@ -25,6 +25,7 @@ members = [
     "crates/roostbot-workflow",
     "crates/roostbot-exec",
     "crates/roostbot-sandbox",
+    "apps/assembly",
     "crates/roostbot-compaction",
     "crates/roostbot-config",
     "crates/roostbot-history",
@@ -76,6 +77,7 @@ roostbot-workflow = { path = "crates/roostbot-workflow" }
 roostbot-exec = { path = "crates/roostbot-exec" }
 roostbot-sandbox = { path = "crates/roostbot-sandbox" }
 roostbot-compaction = { path = "crates/roostbot-compaction" }
+roostbot-assembly = { path = "apps/assembly" }
 roostbot-config = { path = "crates/roostbot-config" }
 roostbot-history = { path = "crates/roostbot-history" }
 roostbot-telemetry-otlp = { path = "crates/roostbot-telemetry-otlp" }

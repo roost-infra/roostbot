@@ -84,6 +84,7 @@ const PLANE = {
   'roostbot-patch': 'X',
 
   // apps（唯一的装配根）
+  'roostbot-assembly': 'apps', // 装配根：唯一允许 new 出数据面实现的地方
   'roostbot-server': 'apps',
   'roostbot-gateway': 'apps',
   'roostbot-worker': 'apps',
@@ -158,7 +159,6 @@ const WHITELIST = [
   // 所以它必须自己 new 出数据面；L6 把装配搬回 apps/server 后这些边才会消失。
   { key: 'plane:roostbot-api->roostbot-sandbox', reason: 'api 自己构造 sandbox registry', todo: 'L6' },
   { key: 'plane:roostbot-api->roostbot-tools', reason: 'api 自己装配工具面', todo: 'L6' },
-  { key: 'plane:roostbot-api->roostbot-providers', reason: 'api 自己构造模型 provider', todo: 'L6' },
   // `api → exec`、`vault → tools`、`api → telemetry-otlp`、`models → providers` 已消除。
   // 剩下的是 api 的工具/沙箱/模型工厂装配债。pack 边里 `finance-tools` 已在 V7a 断开
   // （`ToolPack` 缝 + 端口化行情/SEC 网关），其余 pack 照同一套复制。

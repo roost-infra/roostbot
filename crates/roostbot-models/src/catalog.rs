@@ -1035,6 +1035,30 @@ pub trait ModelFactory: Send + Sync + std::fmt::Debug {
 //
 // 本 crate 只保留**注入点**（`ModelFactory` trait）与纯数据目录。
 
+/// 未注入模型工厂时的默认：**只支持进程内的 `local` provider**。
+///
+/// 为什么不是"明确失败"：测试与本地开发用 `dev_echo()` 目录 + `local` provider，
+/// 那是个进程内实现（`EchoModel`），不需要密钥也不联网——把它也挡掉只会让所有
+/// 不注入工厂的测试退化成 500。
+///
+/// 为什么不是"退化成 echo"：`local` 以外一律**明确报错**。真实 provider 必须由
+/// 装配根注入（`apps/assembly::provider_model_factory`），这样漏装配会在第一次
+/// 构造模型时立刻暴露，而不是静默用一个假模型答非所问。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalOnlyModelFactory;
+
+impl ModelFactory for LocalOnlyModelFactory {
+    fn build(&self, resolved: &ResolvedModel) -> Result<Arc<dyn Model>, ModelError> {
+        if resolved.provider == LOCAL_PROVIDER {
+            return Ok(Arc::new(crate::demo_model::EchoModel));
+        }
+        Err(ModelError::Config(format!(
+            "没有注入模型工厂：provider `{}` 需要装配根（apps/*）调用 with_model_factory",
+            resolved.provider
+        )))
+    }
+}
+
 /// 固定返回同一个模型的工厂：给旧的 `AppState::with_components` 与测试用。
 #[derive(Debug)]
 pub struct FixedModelFactory {

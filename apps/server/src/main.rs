@@ -148,7 +148,10 @@ async fn main() -> anyhow::Result<()> {
         .with_frames(frames)
         .with_secret_box(Arc::new(secrets))
         .with_config_integrations(Arc::new(integrations))
-        .with_catalog(catalog);
+        .with_catalog(catalog)
+        // 真实模型工厂由装配根注入：控制面的默认是"明确失败"，
+        // 漏注入会在第一次构造模型时立刻报错，而不是静默退化成某个假模型。
+        .with_model_factory(roostbot_assembly::provider_model_factory());
     if let Some(issuer) = gateway {
         builder = builder.with_grant_issuer(Arc::new(issuer));
     }
@@ -256,15 +259,9 @@ async fn main() -> anyhow::Result<()> {
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);
-    // 领域 pack：控制面只认 `ToolPack` trait，具体 pack 在这里装配。
-    // 网关实现要读 `AppState`（代理层转发 / SEC 抓取），所以顺序是"先建状态、再装 pack"。
-    let finance = roostbot_finance_tools::pack::FinanceToolPack::unavailable()
-        .with_sec(roostbot_api::sec_tools::gateway(&state));
-    let finance = match roostbot_api::market_tools::gateway(&state) {
-        Some(gateway) => finance.with_market(gateway),
-        None => finance,
-    };
-    state.install_tool_packs(vec![std::sync::Arc::new(finance)]);
+    // 领域 pack 与其它数据面实现：装配逻辑在 `roostbot-assembly`（apps 面），
+    // server 与 worker 共用同一份，避免"一边改了另一边漏了"。
+    roostbot_assembly::install_tool_packs(&state);
     // 指标层在装配根挂：它是 D 面（axum RED 中间件），控制面不该依赖导出器。
     // `Router::layer` 只包已匹配的路由，所以中间件一定拿得到 `MatchedPath`
     // （route 模板）；未匹配的 404 不进这里，不产生 label 基数。

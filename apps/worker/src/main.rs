@@ -151,7 +151,9 @@ async fn main() -> anyhow::Result<()> {
     // 自动化触发不能自己复制一份准入 / 落库逻辑。
     let mut builder = AppState::builder(settings.clone(), Some(pool.clone()))
         .with_telemetry(telemetry.telemetry())
-        .with_secret_box(Arc::new(secrets));
+        .with_secret_box(Arc::new(secrets))
+        // 与 server 一致：真实模型工厂由装配根注入（worker 也起回合）。
+        .with_model_factory(roostbot_assembly::provider_model_factory());
     // #231：配置了 Console 才启用 release / 沙箱上报 / charge；未配置保持惰性。
     let billing = ConsoleClient::from_env().context("读取 Console 计费配置失败")?;
     if billing.is_configured() {
@@ -162,19 +164,9 @@ async fn main() -> anyhow::Result<()> {
     // jobs / approvals / inbox / 连接池的 15s 采样（worker 也开：两个进程各报一份，
     // 进程级 gauge 本来就该按实例区分）。
     roostbot_api::telemetry_sampler::spawn(&state);
-    // 领域 pack：worker 也起回合（自动化触发 / 唤醒），所以必须和 `apps/server`
-    // 装一模一样的一套，否则 worker 驱动的回合会静默少掉行情 / SEC 工具。
-    // 网关实现要读 `AppState`，顺序同样是"先建状态、再装 pack"。
-    //
-    // 这两处装配目前是重复的（控制面不能引用具体 pack，才没有共享 helper）：
-    // 改这里请同步改 `apps/server/src/main.rs` 的同名段落。
-    let finance = roostbot_finance_tools::pack::FinanceToolPack::unavailable()
-        .with_sec(roostbot_api::sec_tools::gateway(&state));
-    let finance = match roostbot_api::market_tools::gateway(&state) {
-        Some(gateway) => finance.with_market(gateway),
-        None => finance,
-    };
-    state.install_tool_packs(vec![std::sync::Arc::new(finance)]);
+    // 与 `apps/server` 共用同一份装配（`roostbot-assembly`）：worker 也起回合，
+    // 两边装配不一致就会让 worker 驱动的回合静默少掉行情 / SEC 工具。
+    roostbot_assembly::install_tool_packs(&state);
 
     // worker 启动时先结算上一个进程留下的未结算执行（心跳超时 → interrupted），
     // 避免它们永远停在 pending/waiting。

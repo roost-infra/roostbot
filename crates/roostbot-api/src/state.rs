@@ -43,7 +43,7 @@ use crate::browser_history::BrowserHistory;
 use crate::browser_lease::ControlLease;
 use crate::browser_mcp::BrowserMcpConfig;
 use crate::cancels::Cancels;
-use crate::catalog::{FixedModelFactory, ModelCatalog, ModelFactory, ProviderModelFactory};
+use crate::catalog::{FixedModelFactory, LocalOnlyModelFactory, ModelCatalog, ModelFactory};
 use crate::gateway::GrantIssuer;
 use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
 use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
@@ -1107,9 +1107,11 @@ impl AppStateBuilder {
             mcp_discovery: self
                 .mcp_discovery
                 .unwrap_or_else(|| Arc::new(HttpMcpDiscovery::new())),
+            // 默认只认进程内的 `local` provider（测试与本地开发）；
+            // 真实 provider 必须由装配根注入（`apps/assembly`），否则第一次构造即报错。
             model_factory: self
                 .model_factory
-                .unwrap_or_else(|| Arc::new(ProviderModelFactory)),
+                .unwrap_or_else(|| Arc::new(LocalOnlyModelFactory)),
             artifact_source,
             artifact_blobs: self
                 .artifact_blobs

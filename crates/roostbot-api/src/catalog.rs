@@ -2,5 +2,5 @@
 
 pub use roostbot_models::catalog::*;
 
-// 生产工厂在装配层（见 `api/src/model_factory.rs`），这里保留既有导入路径。
-pub use crate::model_factory::ProviderModelFactory;
+// 生产工厂已搬到装配根（`apps/assembly`）：它要 providers 的构造器，
+// 放在控制面就成了 C → D 违规。

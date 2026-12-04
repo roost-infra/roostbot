@@ -15,8 +15,9 @@ name = "roostbot-server"
 path = "src/main.rs"
 
 [dependencies]
+# 装配根（apps 面）：这里构造数据面实现并注入控制面。
+roostbot-assembly = { workspace = true }
 # 领域 pack 的装配（行情 / SEC 工具）：pack 自己实现 `ToolPack`，这里只负责注入网关。
-roostbot-finance-tools = { workspace = true }
 roostbot-core = { workspace = true }
 roostbot-api = { workspace = true }
 roostbot-billing = { workspace = true }
@@ -36,6 +37,8 @@ anyhow = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# 形状契约测试断言行情/SEC 工具名（生产路径走 roostbot-assembly）。
+roostbot-finance-tools = { workspace = true }
 roostbot-history = { workspace = true }
 # 插件上传契约测试要现场打 zip / 读 export 回来的 zip。
 base64 = { workspace = true }

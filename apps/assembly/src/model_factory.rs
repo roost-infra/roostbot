@@ -68,3 +68,37 @@ impl ModelFactory for ProviderModelFactory {
         Ok(model)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use roostbot_agent::ModelMode;
+    use roostbot_models::catalog::{ModelCatalog, ModelFactory};
+
+    use super::ProviderModelFactory;
+
+    /// 最小模型目录：一个 `local` provider 的 echo 模型。
+    const CATALOG: &str = r#"{
+      "default": "echo",
+      "providers": { "local": {"base_url": "", "api_key_env": "UNUSED"} },
+      "models": [
+        {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]}
+      ]
+    }"#;
+
+    /// 真实工厂能构造 `local` 模型（进程内 echo，不需要密钥）。
+    ///
+    /// 这条断言原来是 `api/src/turn.rs` 里的——它跟着工厂一起搬过来：
+    /// 控制面不该为了跑断言而依赖 `roostbot-providers`。
+    #[test]
+    fn builds_the_local_provider_without_network() {
+        let catalog = ModelCatalog::from_json(CATALOG).expect("目录合法");
+        let resolved = catalog
+            .resolve_for_provider("echo", 0, Some("local"))
+            .expect("catalog 应能解析 echo/local");
+        assert_eq!(resolved.provider, "local");
+        // 进程内实现：任何 mode（含 replay）下都不该联网。
+        assert!(ProviderModelFactory.build(&resolved).is_ok());
+        let _ = ModelMode::from_env();
+    }
+}
