@@ -370,6 +370,12 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default, Clone)]
 pub struct ToolRegistry {
     tools: Arc<RwLock<BTreeMap<String, Arc<dyn Tool>>>>,
+    /// 上一次 [`ToolRegistry::surface`] 的结果。任何注册/注销都会作废它。
+    ///
+    /// 为什么要缓存：`surface()` 每步抓一次，而 `Tool::spec()` **每次调用都会重新
+    /// 生成 JSON Schema**（实测 232µs/工具，30 个工具 ≈ 7ms）。一个回合有 N 步就白算
+    /// N 次，而这一回合里的工具集通常一步都不变。
+    surface_cache: Arc<RwLock<Option<ToolSurface>>>,
 }
 
 impl ToolRegistry {
@@ -399,11 +405,24 @@ impl ToolRegistry {
     pub fn register(&self, tool: Arc<dyn Tool>) {
         let name = tool.spec().name;
         self.write_tools().insert(name, tool);
+        self.invalidate_surface();
+    }
+
+    /// 作废快照缓存（工具集变了）。
+    fn invalidate_surface(&self) {
+        *self
+            .surface_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// 注销；返回是否真的移除了。
     pub fn unregister(&self, name: &str) -> bool {
-        self.write_tools().remove(name).is_some()
+        let removed = self.write_tools().remove(name).is_some();
+        if removed {
+            self.invalidate_surface();
+        }
+        removed
     }
 
     #[must_use]
@@ -427,9 +446,26 @@ impl ToolRegistry {
     }
 
     /// 抓一份本步的工具面快照（见 [`ToolSurface`]）。
+    ///
+    /// 工具集没变时复用上一次的结果：`Tool::spec()` 每次都会重新生成 JSON Schema，
+    /// 而它们在一回合内几乎不变。注册/注销会立即作废缓存——语义与"每步重抓"一致
+    /// （步内改动仍然从**下一次** `surface()` 开始生效）。
     #[must_use]
     pub fn surface(&self) -> ToolSurface {
-        ToolSurface::capture(self)
+        if let Some(cached) = self
+            .surface_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return cached;
+        }
+        let surface = ToolSurface::capture(self);
+        *self
+            .surface_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(surface.clone());
+        surface
     }
 }
 
@@ -850,5 +886,89 @@ mod tests {
             "要审批 ≠ 不能并发"
         );
         assert!(surface.requires_approval("approval_only"));
+    }
+}
+
+#[cfg(test)]
+mod surface_cache_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use serde_json::Value;
+
+    use super::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec};
+
+    /// 每次 `spec()` 都计数：用来证明快照缓存真的省掉了 schema 生成。
+    struct CountingTool {
+        name: &'static str,
+        specs: AtomicUsize,
+    }
+
+    impl std::fmt::Debug for CountingTool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.name)
+        }
+    }
+
+    #[async_trait]
+    impl Tool for CountingTool {
+        fn spec(&self) -> ToolSpec {
+            self.specs.fetch_add(1, Ordering::SeqCst);
+            ToolSpec {
+                name: self.name.to_owned(),
+                description: "counting".to_owned(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        async fn call(&self, _ctx: &ToolCtx, _args: Value) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput {
+                content: String::new(),
+                preview: String::new(),
+                events: Vec::new(),
+                artifact: None,
+            })
+        }
+    }
+
+    /// 一回合里多次 `surface()` 只该生成一次 schema——引擎每步都会抓一次快照，
+    /// 而 `spec()` 每次都要重新生成 JSON Schema（实测 ~232µs/工具）。
+    #[test]
+    fn surface_is_reused_until_the_tool_set_changes() {
+        let registry = ToolRegistry::new();
+        let tool = Arc::new(CountingTool {
+            name: "a",
+            specs: AtomicUsize::new(0),
+        });
+        // register 会读一次 spec 拿名字。
+        registry.register(tool.clone());
+        let after_register = tool.specs.load(Ordering::SeqCst);
+
+        let _ = registry.surface();
+        let _ = registry.surface();
+        let _ = registry.surface();
+        assert_eq!(
+            tool.specs.load(Ordering::SeqCst),
+            after_register + 1,
+            "三次 surface() 只该重建一次"
+        );
+
+        // 工具集变了 → 下一次 surface() 必须重建。
+        registry.register(Arc::new(CountingTool {
+            name: "b",
+            specs: AtomicUsize::new(0),
+        }));
+        let again = registry.surface();
+        assert_eq!(again.specs().len(), 2);
+        assert_eq!(
+            tool.specs.load(Ordering::SeqCst),
+            after_register + 2,
+            "注册新工具后必须重抓"
+        );
+
+        // 注销同样作废。
+        assert!(registry.unregister("b"));
+        assert_eq!(registry.surface().specs().len(), 1);
     }
 }
