@@ -230,8 +230,13 @@ apps/web    ──► the dsalpha web app (unchanged protocol)
 - **Approvals:** only guarded actions ask (`publish_artifact` by default;
   `run_command` / `execute_code` too when execution is local rather than
   sandboxed). Answering is authenticated and scoped to the approval's owner.
-- **Sandbox:** `unsafe_code = "forbid"`, `panic = "abort"` in release, read-only
-  mounts for agent-mounted paths, network off by default in containers.
+- **Sandbox:** `unsafe_code = "forbid"`, `panic = "abort"` in release. A
+  sandboxed container is started with an explicit CPU/memory cap, workspace
+  mounts and a scrubbed environment (`crates/roostbot-sandbox/src/docker.rs`,
+  `create_args`). It is **not** yet hardened: there is no `--network none`,
+  mounts are read-write, and `--cap-drop`, `--pids-limit`,
+  `--security-opt no-new-privileges` and a read-only rootfs are not passed. Use
+  the sandbox as a convenience boundary, not as a hostile-code boundary.
 - **Secrets:** provider keys and MCP OAuth tokens are encrypted at rest; the API
   never returns plaintext and tests assert it.
 - **Honesty:** unconfigured capabilities answer a stable code
