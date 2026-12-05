@@ -419,6 +419,14 @@ impl TimedModel {
                 .model_tokens(&self.model_key, "output", usage.output_tokens);
             self.telemetry
                 .model_tokens(&self.model_key, "cache_read", usage.cache_read_tokens);
+            // 写入缓存的量也要能看见：只有写没有读 = 前缀一直在变（或者根本没复用）。
+            self.telemetry
+                .model_tokens(&self.model_key, "cache_write", usage.cache_write_tokens);
+            // 命中率用单次调用的 usage 算，端口与日志同一口径（`Usage::cache_hit_ratio`）。
+            if let Some(ratio) = usage.cache_hit_ratio() {
+                self.telemetry
+                    .model_prefix_cache_hit_ratio(&self.model_key, ratio);
+            }
         }
     }
 }
