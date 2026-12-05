@@ -35,14 +35,20 @@ def api(method: str, path: str, body: dict | None = None, timeout: int = 120) ->
     return json.loads(raw) if raw else {}
 
 
-def exec_cmd(sid: str, cmd: str, timeout: int = 3600) -> tuple[int, str]:
+def exec_cmd(sid: str, cmd: str, timeout: int = 3600, retries: int = 4) -> tuple[int, str]:
+    """Run one toolbox command.
+
+    响应丢失时重发的是**整个请求**，toolbox 无法区分重试和新调用，所以只有
+    可以安全执行两次的命令才配 retries>1：读取、幂等写文件，以及下面由
+    `/root/ci.lock` 守护的 CI 启动（重发只会恢复已有任务，不会重跑 CI）。
+    """
     req = urllib.request.Request(
         f"{TOOLBOX}/{sid}/process/execute",
         data=json.dumps({"command": cmd, "timeout": timeout}).encode(),
         headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
     )
     last = None
-    for _ in range(4):
+    for attempt in range(retries):
         try:
             with urllib.request.urlopen(req, timeout=timeout + 120) as r:
                 out = json.load(r)
@@ -50,8 +56,9 @@ def exec_cmd(sid: str, cmd: str, timeout: int = 3600) -> tuple[int, str]:
         except Exception as e:  # transient toolbox/proxy errors
             last = e
             print(f"exec retry: {e} state={api('GET', f'/sandbox/{sid}').get('state','?')}", file=sys.stderr)
-            time.sleep(5)
-    raise SystemExit(f"exec failed: {last}")
+            if attempt + 1 < retries:
+                time.sleep(5)
+    raise SystemExit(f"exec failed after {retries} attempts: {last}")
 
 
 def main() -> int:
@@ -92,8 +99,17 @@ git reset -q --hard FETCH_HEAD
 """
         import base64
         b64 = base64.b64encode(script.encode()).decode()
-        exec_cmd(sid, f"echo {b64} | base64 -d > /root/ci.sh; chmod +x /root/ci.sh")
-        exec_cmd(sid, "nohup /root/ci.sh > /root/ci.log 2>&1; echo $? > /root/ci.exit & echo started", 30)
+        exec_cmd(sid, f"echo {b64} | base64 -d > /root/ci.sh; chmod +x /root/ci.sh; rm -f /root/ci.exit /root/ci.lock")
+        # 启动请求必须立刻返回：`ci.sh` 和退出码写入要在**同一个**后台组里，
+        # 否则 `nohup ci.sh` 在前台跑，启动请求会一直等到 CI 结束（30s 就被砍）。
+        # `/root/ci.lock` 是持久状态：响应丢失后重发时只恢复已有任务，不重跑 CI。
+        exec_cmd(
+            sid,
+            "if mkdir /root/ci.lock 2>/dev/null; then "
+            "nohup sh -c '/root/ci.sh; echo $? > /root/ci.exit' > /root/ci.log 2>&1 & "
+            "echo started; else echo already-started; fi",
+            30,
+        )
         rc = None
         for _ in range(240):
             time.sleep(10)
