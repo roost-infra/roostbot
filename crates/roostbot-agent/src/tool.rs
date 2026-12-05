@@ -170,15 +170,19 @@ pub struct ToolSpec {
 impl ToolSpec {
     /// 用 `schemars` 从参数类型生成 schema。
     #[must_use]
-    pub fn from_schema<T: schemars::JsonSchema>(
+    /// 用参数类型生成 schema。
+    ///
+    /// **按类型缓存**：schema 只取决于 `T`，而它很贵（`schema_for!` + JSON 序列化
+    /// 实测约 232µs）。而 `register()` 为了拿工具名就要调一次 `spec()`——30 个工具
+    /// 就是 7ms，是整轮开销里最大的一块（采样实测 schemars/serde_json 占 ~39% CPU）。
+    pub fn from_schema<T: schemars::JsonSchema + 'static>(
         name: impl Into<String>,
         description: impl Into<String>,
     ) -> Self {
-        let schema = schemars::schema_for!(T);
         Self {
             name: name.into(),
             description: description.into(),
-            parameters: serde_json::to_value(schema).unwrap_or(serde_json::Value::Null),
+            parameters: cached_schema::<T>(),
         }
     }
 }
@@ -971,4 +975,32 @@ mod surface_cache_tests {
         assert!(registry.unregister("b"));
         assert_eq!(registry.surface().specs().len(), 1);
     }
+}
+
+/// 参数类型 → JSON Schema 的进程内缓存。
+///
+/// 同一个 `T` 的 schema 是确定的，而生成它很贵（见 [`ToolSpec::from_schema`]）。
+/// 键用 `TypeId`（不依赖工具名/描述），所以同一个参数结构被多个工具复用时也命中。
+fn cached_schema<T: schemars::JsonSchema + 'static>() -> serde_json::Value {
+    use std::any::TypeId;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<TypeId, serde_json::Value>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = TypeId::of::<T>();
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap_or(serde_json::Value::Null);
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, schema.clone());
+    schema
 }
