@@ -54,6 +54,10 @@ impl ModelFactory for ProviderModelFactory {
                     resolved.api_key.clone(),
                     resolved.model_id.clone(),
                 );
+                // 提示词缓存断点：Anthropic 必须显式打点才有缓存（不打 = 一次都不命中）。
+                // 开关读 env 放在装配根，`roostbot-providers` 保持纯。
+                let mut config = config;
+                config.prompt_cache = roostbot_providers::prompt_cache_from_env();
                 build_anthropic_model(&config)?
             }
         };

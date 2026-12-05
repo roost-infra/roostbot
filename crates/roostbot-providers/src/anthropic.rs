@@ -42,6 +42,8 @@ pub struct AnthropicCompatConfig {
     pub extra_headers: Vec<(String, String)>,
     /// 透传的额外顶层字段（`thinking`、`top_k`、`metadata`…）。
     pub extra: Value,
+    /// 是否给请求打 `cache_control` 缓存断点（默认开；见 [`prompt_cache_from_env`]）。
+    pub prompt_cache: bool,
 }
 
 impl AnthropicCompatConfig {
@@ -60,6 +62,7 @@ impl AnthropicCompatConfig {
             max_tokens: 8192,
             extra_headers: Vec::new(),
             extra: Value::Null,
+            prompt_cache: true,
         }
     }
 
@@ -124,6 +127,39 @@ fn messages_endpoint(base_url: &str) -> String {
     }
 }
 
+/// 提示词缓存的开关（`ROOSTBOT_ANTHROPIC_PROMPT_CACHE=0|false|no` 关掉）。
+///
+/// **默认开**：不打点就一次都命中不了（Anthropic 要求显式 `cache_control`），
+/// 而打点的代价只是"缓存写入按 1.25 倍计费"——缓存读则是 0.1 倍。
+/// 低于最小可缓存长度（Sonnet/Opus 1024、Haiku 2048 token）时上游会直接忽略，
+/// 不会报错。
+///
+/// 关掉它的场景：一次性短请求（永远不读缓存，只付写入溢价）。
+#[must_use]
+pub fn prompt_cache_from_env() -> bool {
+    !matches!(
+        std::env::var("ROOSTBOT_ANTHROPIC_PROMPT_CACHE")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+/// 一个可缓存文本块。
+fn text_block(text: &str, cache: bool) -> Value {
+    if cache {
+        json!({ "type": "text", "text": text, "cache_control": ephemeral() })
+    } else {
+        json!({ "type": "text", "text": text })
+    }
+}
+
+/// `cache_control` 的固定形状（5 分钟 TTL）。
+fn ephemeral() -> Value {
+    json!({ "type": "ephemeral" })
+}
+
 pub struct AnthropicCompatModel {
     client: reqwest::Client,
     endpoint: String,
@@ -132,6 +168,9 @@ pub struct AnthropicCompatModel {
     model: String,
     max_tokens: u32,
     extra: Value,
+    /// 打不打 `cache_control` 断点（Anthropic 的提示词缓存必须**显式**声明，
+    /// 不打点则永远不会命中，`cache_read_input_tokens` 恒为 0）。
+    prompt_cache: bool,
 }
 
 impl std::fmt::Debug for AnthropicCompatModel {
@@ -173,6 +212,7 @@ impl AnthropicCompatModel {
             model: config.model.clone(),
             max_tokens: config.max_tokens,
             extra: config.extra.clone(),
+            prompt_cache: config.prompt_cache,
         })
     }
 
@@ -254,23 +294,45 @@ impl AnthropicCompatModel {
             "stream": stream,
         });
         if !system.is_empty() {
-            body["system"] = json!(system);
+            if self.prompt_cache {
+                // 要挂 `cache_control` 就必须用**块数组**形态（字符串形态挂不上）。
+                body["system"] = json!([text_block(&system, true)]);
+            } else {
+                body["system"] = json!(system);
+            }
         }
         if !request.tools.is_empty() {
             // Anthropic 的工具 schema 叫 `input_schema`，没有 `function` 包一层。
-            body["tools"] = Value::Array(
-                request
-                    .tools
-                    .iter()
-                    .map(|spec| {
-                        json!({
-                            "name": spec.name,
-                            "description": spec.description,
-                            "input_schema": spec.parameters,
-                        })
+            let mut tools: Vec<Value> = request
+                .tools
+                .iter()
+                .map(|spec| {
+                    json!({
+                        "name": spec.name,
+                        "description": spec.description,
+                        "input_schema": spec.parameters,
                     })
-                    .collect(),
-            );
+                })
+                .collect();
+            if (self.prompt_cache)
+                && let Some(last) = tools.last_mut()
+            {
+                // 断点打在**最后一个工具**上：缓存前缀到这里为止（工具表 + 之前的全部）。
+                last["cache_control"] = ephemeral();
+            }
+            body["tools"] = Value::Array(tools);
+        }
+        if self.prompt_cache
+            && let Some(last_message) = body["messages"]
+                .as_array_mut()
+                .and_then(|messages| messages.last_mut())
+            && let Some(last_block) = last_message["content"]
+                .as_array_mut()
+                .and_then(|blocks| blocks.last_mut())
+        {
+            // 断点打在**最后一条消息的最后一个块**：整段会话前缀命中。
+            // 下一回合这轮变成"中间"，前缀仍然可读——这是增量缓存的关键。
+            last_block["cache_control"] = ephemeral();
         }
         if let Some(temperature) = request.temperature {
             body["temperature"] = json!(temperature);
@@ -507,7 +569,13 @@ fn usage_from(dto: Option<&AnthropicUsage>) -> Usage {
             ..Usage::default()
         },
         |usage| Usage {
-            input_tokens: usage.input_tokens,
+            // **口径统一**：Anthropic 的 `input_tokens` **不含**缓存命中/写入部分，
+            // 而 OpenAI 兼容家的 `prompt_tokens` 含。上层（命中率、总量、计费）只认
+            // 后者，所以这里把三段合成"总输入"。
+            input_tokens: usage
+                .input_tokens
+                .saturating_add(usage.cache_read_input_tokens)
+                .saturating_add(usage.cache_creation_input_tokens),
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_input_tokens,
             // `cache_creation_input_tokens` 就是"写进缓存"的输入量。
@@ -989,7 +1057,12 @@ impl StreamAccumulator {
 
     fn usage(&self) -> Usage {
         Usage {
-            input_tokens: self.input_tokens,
+            // 与 `parse_completion` 同一口径：上游 `input_tokens` 不含缓存，
+            // 上层要"输入含命中"，所以三段合成总输入（否则命中率会 >100%）。
+            input_tokens: self
+                .input_tokens
+                .saturating_add(self.cache_read_tokens)
+                .saturating_add(self.cache_write_tokens),
             output_tokens: self.output_tokens,
             cache_read_tokens: self.cache_read_tokens,
             cache_write_tokens: self.cache_write_tokens,
@@ -1242,6 +1315,95 @@ mod tests {
         AnthropicCompatModel::new(&config()).expect("构造模型")
     }
 
+    fn model_with_cache(prompt_cache: bool) -> AnthropicCompatModel {
+        let mut config = config();
+        config.prompt_cache = prompt_cache;
+        AnthropicCompatModel::new(&config).expect("构造模型")
+    }
+
+    /// 数请求体里出现了几个 `cache_control`（Anthropic 上限是 4 个断点）。
+    fn count_breakpoints(value: &Value) -> usize {
+        fn walk(value: &Value) -> usize {
+            match value {
+                Value::Object(map) => {
+                    usize::from(map.contains_key("cache_control"))
+                        + map.values().map(walk).sum::<usize>()
+                }
+                Value::Array(items) => items.iter().map(walk).sum(),
+                _ => 0,
+            }
+        }
+        walk(value)
+    }
+
+    /// 打点位置：system + 最后一个工具 + 最后一条消息的最后一个块。
+    ///
+    /// 这三处正好是"工具表 / 会话头 / 当前尾部"，增量缓存靠它们逐层命中。
+    #[test]
+    fn prompt_cache_marks_system_last_tool_and_tail() {
+        let model = model_with_cache(true);
+        let body = model.body(&sample_request(), true);
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        let tools = body["tools"].as_array().expect("有工具");
+        assert_eq!(
+            tools.last().expect("有工具")["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        let messages = body["messages"].as_array().expect("messages");
+        let tail = messages.last().expect("有消息");
+        assert_eq!(
+            tail["content"]
+                .as_array()
+                .expect("blocks")
+                .last()
+                .expect("块")["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(
+            count_breakpoints(&body) <= 4,
+            "Anthropic 最多 4 个断点，实际 {}: {body}",
+            count_breakpoints(&body)
+        );
+    }
+
+    /// 关掉时不发任何 `cache_control`，system 回到字符串形态（老报文形状）。
+    #[test]
+    fn prompt_cache_disabled_sends_no_breakpoints() {
+        let model = model_with_cache(false);
+        let body = model.body(&sample_request(), true);
+        assert_eq!(count_breakpoints(&body), 0, "关掉后不该有断点");
+        assert!(body["system"].is_string(), "system 回到字符串形态");
+    }
+
+    /// 断点必须落在**最后一个**工具上：放错位置会让缓存前缀变短。
+    #[test]
+    fn prompt_cache_breakpoint_is_only_on_the_last_tool() {
+        let model = model_with_cache(true);
+        let mut request = sample_request();
+        request.tools = vec![
+            ToolSpec {
+                name: "a".to_owned(),
+                description: "a".to_owned(),
+                parameters: json!({"type": "object"}),
+            },
+            ToolSpec {
+                name: "b".to_owned(),
+                description: "b".to_owned(),
+                parameters: json!({"type": "object"}),
+            },
+        ];
+        let body = model.body(&request, true);
+        let tools = body["tools"].as_array().expect("tools");
+        assert!(
+            tools[0].get("cache_control").is_none(),
+            "第一个工具不该有断点"
+        );
+        assert_eq!(tools[1]["cache_control"], json!({"type": "ephemeral"}));
+    }
+
     fn signed_thinking(text: &str) -> ProviderOpaqueBlock {
         ProviderOpaqueBlock::Thinking {
             index: 0,
@@ -1433,11 +1595,13 @@ mod tests {
             ],
         );
         let usage = acc.finish().usage;
-        assert_eq!(usage.input_tokens, 200);
+        // 上游 `input_tokens` 200 **不含**缓存；上层口径是"输入含命中" → 200+150+30。
+        assert_eq!(usage.input_tokens, 380);
         assert_eq!(usage.output_tokens, 20);
         assert_eq!(usage.cache_read_tokens, 150);
         assert_eq!(usage.cache_write_tokens, 30);
         assert!(!usage.estimated, "provider 上报的用量不是估算");
+        // 可计费 = 总输入 + 输出；cache 已含在输入里，不能再加一遍。
         assert_eq!(usage.billable(), 400);
 
         // 非流式：一次给全。
@@ -1449,7 +1613,7 @@ mod tests {
                          "cache_read_input_tokens":64,"cache_creation_input_tokens":8}}"#,
         )
         .expect("响应应可解析");
-        assert_eq!(response.usage.input_tokens, 100);
+        assert_eq!(response.usage.input_tokens, 172, "100 + 64 + 8");
         assert_eq!(response.usage.output_tokens, 50);
         assert_eq!(response.usage.cache_read_tokens, 64);
         assert_eq!(response.usage.cache_write_tokens, 8);
@@ -1600,7 +1764,15 @@ mod tests {
         // 上层给了 max_output_tokens 就以它为准（覆盖 config 的默认值）。
         assert_eq!(body["max_tokens"], 512);
         // request.system 与消息流里的 system 合并到顶层，且不再出现在 messages 里。
-        assert_eq!(body["system"], "你是交易助理\n\n额外规则：先确认行情");
+        // 打缓存断点时 system 必须是**块数组**形态（字符串形态挂不上 `cache_control`）。
+        assert_eq!(
+            body["system"],
+            json!([{
+                "type": "text",
+                "text": "你是交易助理\n\n额外规则：先确认行情",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
         let messages = body["messages"].as_array().expect("messages 是数组");
         assert_eq!(messages.len(), 3, "system 不该占一条 message: {messages:?}");
         for message in messages {
@@ -1619,11 +1791,12 @@ mod tests {
                  "input": {"path": "a.rs"}},
             ]})
         );
-        // 工具结果是 user 回合里的 tool_result block。
+        // 工具结果是 user 回合里的 tool_result block（最后一条消息的最后一个块带缓存断点）。
         assert_eq!(
             messages[2],
             json!({"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "开盘 10.5"},
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "开盘 10.5",
+                 "cache_control": {"type": "ephemeral"}},
             ]})
         );
         // 工具 schema 用 input_schema，没有 OpenAI 的 function 包层。
@@ -1680,7 +1853,7 @@ mod tests {
                 {"type": "text", "text": "看图"},
                 {"type": "image", "source": {
                     "type": "base64", "media_type": "image/png", "data": "AAAA",
-                }},
+                }, "cache_control": {"type": "ephemeral"}},
             ])
         );
     }
