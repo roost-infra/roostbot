@@ -106,7 +106,7 @@ schemars = "1"
 # `schemars` 只生成 schema；这个才是"按 schema 拒绝模型参数"的执行者。
 # 关掉 default features：不需要 resolve-http（远端 `$ref`）与 TLS，
 # 校验只发生在内存里的 schema + args。
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 uuid = { version = "1", features = ["v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
