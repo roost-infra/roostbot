@@ -50,7 +50,7 @@ use roostbot_agent::model::{Model, ModelError};
 
 pub use anthropic::{AnthropicCompatConfig, AnthropicCompatModel, prompt_cache_from_env};
 
-pub use openai::{OpenAiCompatConfig, OpenAiCompatModel};
+pub use openai::{OpenAiCompatConfig, OpenAiCompatModel, prompt_cache_key_from_env};
 
 pub use replay::ReplayModel;
 

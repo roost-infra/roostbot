@@ -46,6 +46,9 @@ impl ModelFactory for ProviderModelFactory {
                     resolved.api_key.clone(),
                     resolved.model_id.clone(),
                 );
+                // 前缀缓存路由键：同一段 system+tools 的请求要落在同一台机器上。
+                let mut config = config;
+                config.prompt_cache_key = roostbot_providers::prompt_cache_key_from_env();
                 build_model(&config)?
             }
             ProviderKind::AnthropicCompat => {
