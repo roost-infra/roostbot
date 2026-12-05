@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Run a Rust CI command in an ephemeral Daytona sandbox (plan B).
+
+Creates a sandbox from a snapshot that already has Rust 1.92, clones the repo
+at the requested commit, runs the command, and deletes the sandbox. GitHub
+Actions calls this so the job's conclusion is the CI status while the compute
+runs on Daytona.
+
+Usage:
+  DAYTONA_TOKEN=... python3 scripts/daytona_ci.py \
+    --repo roost-infra/roostbot --ref <sha|branch> \
+    --command "cargo test --workspace"
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.request
+
+TOKEN = os.environ["DAYTONA_TOKEN"]
+APP = "https://app.daytona.io/api"
+TOOLBOX = "https://proxy.app.daytona.io/toolbox"
+SNAPSHOT = os.environ.get("DAYTONA_SNAPSHOT", "roostbot-rust-4c8g-v2")
+REPO = os.environ.get("REPO", "roost-infra/roostbot")
+
+
+def api(method: str, path: str, body: dict | None = None, timeout: int = 120) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"{APP}{path}", data=data, method=method,
+                                 headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw) if raw else {}
+
+
+def exec_cmd(sid: str, cmd: str, timeout: int = 3600) -> tuple[int, str]:
+    req = urllib.request.Request(
+        f"{TOOLBOX}/{sid}/process/execute",
+        data=json.dumps({"command": cmd, "timeout": timeout}).encode(),
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+    )
+    last = None
+    for _ in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout + 120) as r:
+                out = json.load(r)
+            return int(out.get("exitCode", 1)), out.get("result", "")
+        except Exception as e:  # transient toolbox/proxy errors
+            last = e
+            print(f"exec retry: {e} state={api('GET', f'/sandbox/{sid}').get('state','?')}", file=sys.stderr)
+            time.sleep(5)
+    raise SystemExit(f"exec failed: {last}")
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    repo = REPO
+    ref, command = "main", "cargo test --workspace"
+    for i, a in enumerate(args):
+        if a == "--ref":
+            ref = args[i + 1]
+        elif a == "--command":
+            command = args[i + 1]
+        elif a == "--repo":
+            repo = args[i + 1]
+    name = f"ci-{int(time.time())}"
+    print(f"creating sandbox {name} from {SNAPSHOT}", file=sys.stderr)
+    box = api("POST", "/sandbox", {"name": name, "snapshot": SNAPSHOT, "autoStopInterval": 60,
+                                   "labels": {"purpose": "github-ci"}})
+    sid = box["id"]
+    print(f"sandbox {sid} state={box.get('state')} err={box.get('errorReason')}", file=sys.stderr)
+    try:
+        for _ in range(120):
+            if api("GET", f"/sandbox/{sid}").get("state") == "started":
+                break
+            time.sleep(5)
+        else:
+            raise SystemExit("sandbox did not start")
+        time.sleep(15)
+        script = f"""#!/bin/sh
+set -eu
+export PATH=/root/.cargo/bin:$PATH
+cd /opt
+rm -rf repo
+git clone --filter=blob:none https://github.com/{repo}.git repo
+cd repo
+git fetch -q origin {ref}
+git reset -q --hard FETCH_HEAD
+{command}
+"""
+        import base64
+        b64 = base64.b64encode(script.encode()).decode()
+        exec_cmd(sid, f"echo {b64} | base64 -d > /root/ci.sh; chmod +x /root/ci.sh")
+        exec_cmd(sid, "nohup /root/ci.sh > /root/ci.log 2>&1; echo $? > /root/ci.exit & echo started", 30)
+        rc = None
+        for _ in range(240):
+            time.sleep(10)
+            _, out = exec_cmd(sid, "cat /root/ci.exit 2>/dev/null || true", 30)
+            if out.strip():
+                rc = int(out.strip())
+                break
+        _, log = exec_cmd(sid, "tail -100 /root/ci.log 2>/dev/null", 60)
+        print(log)
+        print(f"exit={rc}", file=sys.stderr)
+        return 0 if rc == 0 else 1
+    finally:
+        api("DELETE", f"/sandbox/{sid}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
