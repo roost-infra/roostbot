@@ -11,12 +11,12 @@
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use roostbot_exec::{
+use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, PreviewProvider, PreviewUrl,
     SandboxFailureKind, SandboxHandle, SandboxProvider, SandboxProviderKind, SandboxSpec,
     SandboxState, classify_exec_error,
 };
-use roostbot_policy::SandboxPolicy;
 use serde_json::Value;
 
 /// 容器名前缀。名字必须能由 `workspace_id` 稳定派生，`create` 才能幂等。

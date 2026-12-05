@@ -14,15 +14,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use roostbot_agent::ModelMode;
 use roostbot_agent::model::{Model, ModelError};
-use roostbot_providers::{
-    AnthropicCompatConfig, ModelMode, OpenAiCompatConfig, RecordingModel, TranscriptModel,
-    build_anthropic_model, build_model, transcript_name, transcript_path,
-};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
-use crate::demo_model::EchoModel;
 
 /// 进程内 provider 的名字。它由 [`EchoModel`] 实现，不读取密钥。
 pub const LOCAL_PROVIDER: &str = "local";
@@ -1034,57 +1029,33 @@ pub trait ModelFactory: Send + Sync + std::fmt::Debug {
     fn build(&self, resolved: &ResolvedModel) -> Result<Arc<dyn Model>, ModelError>;
 }
 
-/// 生产实现：`local` → [`EchoModel`]，其余走 OpenAI 兼容适配器。
-///
-/// `ROOSTBOT_MODEL_MODE=record|replay`（见 [`ModelMode`]）在这里生效：
-/// - `record`：真实调用照常发生，每次调用追加进 `contract/transcripts/<name>.json`；
-/// - `replay`：只读 transcript，**不构造真实 client**；缺失即失败，不会联网。
-///
-/// transcript 名默认是模型 key，可用 `ROOSTBOT_TRANSCRIPT` 覆盖（一条链路一个文件）。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ProviderModelFactory;
+// 生产实现 `ProviderModelFactory` 已移到 `roostbot-api` 的装配层
+// （`api/src/model_factory.rs`）：它要 `build_model` / transcript 这些数据面板东西，
+// 放在目录策略里会让 models 依赖 providers（C → D）。
+//
+// 本 crate 只保留**注入点**（`ModelFactory` trait）与纯数据目录。
 
-impl ModelFactory for ProviderModelFactory {
+/// 未注入模型工厂时的默认：**只支持进程内的 `local` provider**。
+///
+/// 为什么不是"明确失败"：测试与本地开发用 `dev_echo()` 目录 + `local` provider，
+/// 那是个进程内实现（`EchoModel`），不需要密钥也不联网——把它也挡掉只会让所有
+/// 不注入工厂的测试退化成 500。
+///
+/// 为什么不是"退化成 echo"：`local` 以外一律**明确报错**。真实 provider 必须由
+/// 装配根注入（`apps/assembly::provider_model_factory`），这样漏装配会在第一次
+/// 构造模型时立刻暴露，而不是静默用一个假模型答非所问。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalOnlyModelFactory;
+
+impl ModelFactory for LocalOnlyModelFactory {
     fn build(&self, resolved: &ResolvedModel) -> Result<Arc<dyn Model>, ModelError> {
-        let mode = ModelMode::from_env()?;
-        if mode == ModelMode::Replay {
-            let name = transcript_name(&resolved.key);
-            return Ok(Arc::new(TranscriptModel::from_name(&name)?));
-        }
         if resolved.provider == LOCAL_PROVIDER {
-            return Ok(Arc::new(EchoModel));
+            return Ok(Arc::new(crate::demo_model::EchoModel));
         }
-        // issue #187：按 provider 家族分派到各自的适配器。
-        //
-        // 两家协议形状不同（Anthropic 的 `system` 是顶层字段、思维链是独立的
-        // `thinking` block），共用一层"字段转换"只会在最难定位的地方藏差异。
-        let model = match resolved.kind {
-            ProviderKind::OpenAiCompat => {
-                let config = OpenAiCompatConfig::new(
-                    resolved.base_url.clone(),
-                    resolved.api_key.clone(),
-                    resolved.model_id.clone(),
-                );
-                build_model(&config)?
-            }
-            ProviderKind::AnthropicCompat => {
-                let config = AnthropicCompatConfig::new(
-                    resolved.base_url.clone(),
-                    resolved.api_key.clone(),
-                    resolved.model_id.clone(),
-                );
-                build_anthropic_model(&config)?
-            }
-        };
-        if mode == ModelMode::Record {
-            let name = transcript_name(&resolved.key);
-            return Ok(Arc::new(RecordingModel::from_path(
-                model,
-                &name,
-                transcript_path(&name),
-            )?));
-        }
-        Ok(model)
+        Err(ModelError::Config(format!(
+            "没有注入模型工厂：provider `{}` 需要装配根（apps/*）调用 with_model_factory",
+            resolved.provider
+        )))
     }
 }
 

@@ -3,7 +3,7 @@
 //! 三条纪律（见 `docs/design/observability.md`）：
 //!
 //! 1. 未配置 = no-op：`OTEL_EXPORTER_OTLP_ENDPOINT` 与 `ROOSTBOT_METRICS_ADDR`
-//!    都没设时，[`crate::init`] 不装 exporter、不绑端口、不 panic；
+//!    都没设时，`roostbot-telemetry-otlp::init` 不装 exporter、不绑端口、不 panic；
 //! 2. 采样率默认 10%（`ROOSTBOT_OTEL_SAMPLE`），错误/慢请求靠 collector 补采；
 //! 3. 服务身份（service.name / instance.id / env / version）写进 OTel `Resource`，
 //!    Prometheus 的 `target_info` 会带出来，Grafana 按 `service=~"roostbot.*"` 过滤。
@@ -247,7 +247,7 @@ fn parse_socket_addr(value: &str) -> Result<SocketAddr, TelemetryError> {
 }
 
 /// 指标端点：环境显式开启时才返回地址（默认端口按 service 取）。
-pub(crate) fn metrics_addr_from_env(service: &str) -> Result<Option<SocketAddr>, TelemetryError> {
+pub fn metrics_addr_from_env(service: &str) -> Result<Option<SocketAddr>, TelemetryError> {
     parse_metrics_addr(env::var(METRICS_ADDR_ENV).ok().as_deref(), service)
 }
 

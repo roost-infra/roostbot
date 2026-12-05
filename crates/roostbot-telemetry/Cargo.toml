@@ -1,41 +1,22 @@
 [package]
 name = "roostbot-telemetry"
-description = "可观测：OTLP trace 导出 + Prometheus 文本指标（未配置时 no-op）。"
+description = "可观测的契约侧（K）：指标名/label/桶、Telemetry 句柄、SSE 守卫、配置类型。零 IO。"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-authors.workspace = true
 publish.workspace = true
-repository.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-# trace：OTLP/HTTP（http-proto），**不引入 tonic/gRPC**。
+# 只有 otel 的 **API** crate（抽象层，无网络）；provider/exporter 在 telemetry-otlp（D 面）。
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = [
-    "http-proto", "reqwest-blocking-client", "trace",
-] }
-opentelemetry-prometheus = { version = "0.33", default-features = false }
-prometheus = { version = "0.14", default-features = false }
-tracing-opentelemetry = "0.34"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-# `/metrics` 的极简服务器。
-axum = "0.8"
-http-body = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util"] }
-# 进程指标（CPU/RSS/FD/线程）：metrics-process 写 `metrics` facade。
-metrics = "0.24"
-metrics-process = "2.4"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
 thiserror = "2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "io-util"] }
-tower = { version = "0.5", features = ["util"] }
-# 日志格式测试要解析 JSON 行；生产代码不用它（注入 id 是纯字符串插入）。
-serde_json = { workspace = true }
+# 单测要真跑一遍 meter → prometheus exporter，验证打出来的文本。
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-prometheus = { version = "0.33", default-features = false }
+prometheus = { version = "0.14", default-features = false }

@@ -1,0 +1,20 @@
+[package]
+name = "roostbot-history"
+description = "模型上下文投影：items → 发给模型的消息（窗口策略 + 会话级 system 头部不变量）。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# 输入是 protocol 的 Item，输出是 agent 的 Message：两端都是契约，本 crate 不碰 IO。
+roostbot-agent = { workspace = true }
+roostbot-protocol = { workspace = true }
+
+[dev-dependencies]
+roostbot-core = { workspace = true }
+serde_json = { workspace = true }

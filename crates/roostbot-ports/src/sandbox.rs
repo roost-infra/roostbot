@@ -655,3 +655,109 @@ mod tests {
         );
     }
 }
+
+/// 资源档位。hosted Daytona 的 CPU/内存只能在 snapshot 里定，所以一档一份快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxTier {
+    /// 默认：适合大多数 PTC / 文件任务。
+    #[default]
+    Standard,
+    /// 性能档：更大的数据栈 / 浏览器并发。
+    Performance,
+    /// 最大档：重计算或桌面。
+    Max,
+}
+
+/// 一档的默认资源。`disk_gb` 用于 snapshot recipe 的磁盘配额；create 请求不传
+/// disk（Daytona hosted 的 create body 没有这个字段，见 `create_body`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierResources {
+    pub cpu: u16,
+    pub memory_mb: u32,
+    pub disk_gb: u32,
+}
+
+impl SandboxTier {
+    /// 全部档位（UI / 文档用）。
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Performance, Self::Max];
+
+    /// 稳定字符串（env / snapshot 名 / JSON）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Performance => "performance",
+            Self::Max => "max",
+        }
+    }
+
+    /// 这一档的默认资源。
+    #[must_use]
+    pub const fn resources(self) -> TierResources {
+        match self {
+            Self::Standard => TierResources {
+                cpu: 2,
+                memory_mb: 4096,
+                disk_gb: 10,
+            },
+            Self::Performance => TierResources {
+                cpu: 4,
+                memory_mb: 8192,
+                disk_gb: 20,
+            },
+            Self::Max => TierResources {
+                cpu: 8,
+                memory_mb: 16384,
+                disk_gb: 40,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SandboxTier {
+    type Err = ();
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" => Ok(Self::Standard),
+            "performance" => Ok(Self::Performance),
+            "max" => Ok(Self::Max),
+            _ => Err(()),
+        }
+    }
+}
+
+/// 宿主工作区根在沙箱里的路径：`<root>/<目录名>`。
+///
+/// 一个工作区一台沙箱（`roostbot-ws-<id>`），所以目录名不会在沙箱里撞车。
+/// 目录名只保留可安全放进路径的字符，其余替换成 `_`。
+#[must_use]
+pub fn sandbox_workspace_path(root: &str, host_root: &Path) -> String {
+    let raw = host_root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = if dir.is_empty() || dir == "." || dir == ".." {
+        "workspace".to_owned()
+    } else {
+        dir
+    };
+    sandbox_join(root, &dir)
+}

@@ -34,10 +34,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::http::Method;
-use roostbot_finance_tools::{
-    MarketGateway, MarketGatewayError, MarketKind, MarketReply, MarketRequest, MarketToolsDeps,
-};
 use roostbot_market::{InstrumentKind, SnapshotKind};
+use roostbot_ports::market::{
+    MarketGateway, MarketGatewayError, MarketKind, MarketReply, MarketRequest,
+};
 use serde_json::Value;
 
 use crate::error::market::MarketError;
@@ -65,18 +65,17 @@ const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 /// 2. 没配且原生 provider 可用 → [`NativeGateway`]（东方财富，无需 key）；
 /// 3. 两者都没有（`ROOSTBOT_MARKET_DISABLED=1`）→ 不注册任何行情工具。
 #[must_use]
-pub fn deps(state: &AppState) -> MarketToolsDeps {
+pub fn gateway(state: &AppState) -> Option<Arc<dyn MarketGateway>> {
     if state.settings.market_base_url.is_some() {
-        return MarketToolsDeps::enabled(Arc::new(ProxyGateway {
+        return Some(Arc::new(ProxyGateway {
             state: state.clone(),
         }));
     }
-    if let Some(provider) = state.market_provider.as_ref() {
-        return MarketToolsDeps::enabled(Arc::new(NativeGateway {
+    state.market_provider.as_ref().map(|provider| {
+        Arc::new(NativeGateway {
             provider: Arc::clone(provider),
-        }));
-    }
-    MarketToolsDeps::unavailable()
+        }) as Arc<dyn MarketGateway>
+    })
 }
 
 /// 把工具层的"要什么"接到代理层的一次 `forward`。
@@ -455,7 +454,13 @@ mod tests {
     }
 
     fn registry_for(state: &AppState) -> ToolRegistry {
-        roostbot_finance_tools::with_market_tools(ToolRegistry::new(), deps(state))
+        roostbot_finance_tools::with_market_tools(
+            ToolRegistry::new(),
+            gateway(state).map_or_else(
+                roostbot_finance_tools::MarketToolsDeps::unavailable,
+                roostbot_finance_tools::MarketToolsDeps::enabled,
+            ),
+        )
     }
 
     fn content(output: &ToolOutput) -> Value {
@@ -502,7 +507,7 @@ mod tests {
     #[test]
     fn market_tools_are_absent_when_both_sources_are_unavailable() {
         let state = test_state_disabled();
-        assert!(!deps(&state).is_available());
+        assert!(gateway(&state).is_none());
         let registry = registry_for(&state);
         assert!(registry.is_empty(), "{:?}", registry.specs());
         for name in roostbot_finance_tools::MARKET_TOOL_NAMES {
@@ -514,7 +519,7 @@ mod tests {
     #[test]
     fn market_tools_are_registered_by_the_native_source() {
         let state = test_state(None);
-        assert!(deps(&state).is_available(), "原生数据源默认启用");
+        assert!(gateway(&state).is_some(), "原生数据源默认启用");
         let registry = registry_for(&state);
         assert_eq!(
             registry.len(),

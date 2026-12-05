@@ -138,11 +138,12 @@ pub use subagent::{
     MAX_NAME_LEN, MemorySubAgentStore, NewSubAgent, PgSubAgentStore, SubAgentRecord,
     SubAgentStatus, SubAgentStore, SubAgentStoreError,
 };
+// `HistoryProjection` / `ProjectionPolicy` / `PROJECTION_WINDOW_ITEMS` 已搬到
+// `roostbot-history`（H 面）：上下文投影是 harness 的判断，不是存储的职责。
 pub use thread::{
-    DeleteOutcome, ForkOutcome, HistoryProjection, INTERRUPTED_ITEM_MESSAGE, LatestRun,
-    MemoryThreadStore, NewRunWait, PROJECTION_WINDOW_ITEMS, PgThreadStore, ProjectionPolicy,
-    ReapedRun, RetentionPolicy, RewindOutcome, RunWait, RunWaitStatus, ThreadCursor, ThreadEvent,
-    ThreadStats, ThreadStore, ThreadSummary, TurnRun, TurnView, history_fingerprint,
+    DeleteOutcome, ForkOutcome, INTERRUPTED_ITEM_MESSAGE, LatestRun, MemoryThreadStore, NewRunWait,
+    PgThreadStore, ReapedRun, RetentionPolicy, RewindOutcome, RunWait, RunWaitStatus, ThreadCursor,
+    ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, TurnRun, TurnView, history_fingerprint,
 };
 pub use thread_meta::{
     Feedback, MemoryThreadMetaStore, NewFeedback, NewWakeup, PgThreadMetaStore, ThreadMetaStore,

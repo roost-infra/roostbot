@@ -620,9 +620,10 @@ mod tests {
     use chrono::TimeDelta;
     use roostbot_agent::model::{Model, ModelResponse};
     use roostbot_core::{Env, Settings, Usage};
+    use roostbot_history::ProjectionPolicy;
     use roostbot_protocol::Thread;
     use roostbot_protocol::item::ThreadSettings;
-    use roostbot_store::{HistoryProjection, NewApproval, ProjectionPolicy};
+    use roostbot_store::NewApproval;
     use serde_json::json;
     use uuid::Uuid;
 
@@ -832,7 +833,7 @@ mod tests {
         );
         // 历史不变量：每个 tool_call 都有同 id 的 tool_result。
         let stored = state.stores.thread.load(thread_id).await.unwrap();
-        let projected = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
+        let projected = roostbot_history::project(&stored.items, &ProjectionPolicy::default());
         let call_ids: Vec<&str> = projected
             .iter()
             .flat_map(|message| message.tool_calls.iter())
@@ -1188,7 +1189,7 @@ mod tests {
         assert_eq!(result, Some((true, "User skipped".to_owned())));
         // 历史不变量：这一对存在，且投影不出现悬挂的 tool_call。
         let loaded = state.stores.thread.load(thread_id).await.unwrap();
-        let projected = HistoryProjection::project(&loaded.items, &ProjectionPolicy::default());
+        let projected = roostbot_history::project(&loaded.items, &ProjectionPolicy::default());
         for call_id in projected
             .iter()
             .flat_map(|message| message.tool_calls.iter())

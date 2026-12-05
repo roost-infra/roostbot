@@ -76,6 +76,16 @@ impl Drop for SseGuard {
     }
 }
 
+/// 是否是 SSE 长连接路由（与 `roostbot-api::router::is_timeout_excluded` 同一条规则）。
+///
+/// 放在 K 面是因为调用方是控制面（`roostbot-api::router`）而判定本身是纯字符串逻辑；
+/// 留在 D 面的 `http` 模块会让 api 为了一个字符串判断去依赖整个导出器。
+#[must_use]
+pub fn is_sse_route(route: &str) -> bool {
+    let route = route.trim_end_matches('/');
+    route.ends_with("/events") || route.ends_with("/stream") || route.ends_with("/watch")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

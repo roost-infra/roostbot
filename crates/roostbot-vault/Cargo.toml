@@ -15,7 +15,6 @@ roostbot-core = { workspace = true }
 # vault 快照来自 MCP 存储（`user_vault_snapshot` / `user_vault_fingerprint`）。
 roostbot-store = { workspace = true }
 # run 目录与 PTC 目录同根（`roostbot_tools::code_exec::RUNS_DIR`）。
-roostbot-tools = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }

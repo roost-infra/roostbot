@@ -14,11 +14,11 @@ pub const VAULT_FILE_NAME: &str = "mcp_vault_secrets.json";
 
 /// 一个 run 的私有目录：`<workspace_root>/.roostbot/runs/<run_id>`。
 ///
-/// 与 `roostbot_tools::code_exec` 的 PTC 目录同根；vault 文件与 `code.py` 并列，
+/// 与 PTC 的 `code.py` 同根（[`roostbot_core::paths::RUNS_DIR`]）；vault 文件与它并列，
 /// 都随 run 生命周期存在。
 #[must_use]
 pub fn run_dir(root: &Path, run_id: RunId) -> PathBuf {
-    root.join(roostbot_tools::code_exec::RUNS_DIR)
+    root.join(roostbot_core::paths::RUNS_DIR)
         .join(run_id.to_string())
 }
 

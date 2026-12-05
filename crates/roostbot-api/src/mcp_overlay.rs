@@ -14,11 +14,11 @@
 //! 收口。这是刻意的取舍，不是遗漏。
 
 use roostbot_core::WorkspaceId;
-use roostbot_exec::SandboxProviderKind;
 use roostbot_mcp_overlay::install::{InstallOutcome, OverlayError, OverlayTarget, install};
 use roostbot_mcp_overlay::layout::OverlayLayout;
 use roostbot_mcp_overlay::spec::{ExcludedTools, McpServerSpec, McpToolSpec, Transport};
 use roostbot_policy::SandboxPolicy;
+use roostbot_ports::SandboxProviderKind;
 use roostbot_store::{McpServerKey, McpTransport, SnapshotTool, ToolSnapshot, split_tools};
 use std::collections::HashSet;
 use tracing::Instrument;

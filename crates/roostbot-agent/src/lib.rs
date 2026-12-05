@@ -17,6 +17,7 @@ pub mod inbox;
 pub mod message;
 pub mod middleware;
 pub mod model;
+pub mod model_mode;
 pub mod plan;
 pub mod prefix_diag;
 pub mod provenance;
@@ -24,6 +25,7 @@ pub mod sink;
 pub mod skills_read;
 pub mod subagent;
 pub mod tool;
+pub mod tool_pack;
 pub mod verify;
 
 pub use approval::{
@@ -46,6 +48,7 @@ pub use model::{
     Model, ModelError, ModelRequest, ModelResponse, PieceSink, RetryReason, ScriptedModel,
     StreamPiece, Usage,
 };
+pub use model_mode::{MODEL_MODE_ENV, ModelMode};
 pub use sink::{AgentSink, FanoutSink, MemorySink, NullSink};
 pub use skills_read::{
     READ_FILE_TOOL, SkillLoadedRecorder, SkillToolGate, SkillsReadMiddleware,
@@ -56,7 +59,8 @@ pub use subagent::{
     SubAgentSpec, WaitOutcome,
 };
 pub use tool::{Tool, ToolError, ToolOutput, ToolRegistry, ToolSpec, ToolSurface};
+pub use tool_pack::{Capabilities, ToolBuildCtx, ToolPack, ToolSink};
 pub use verify::{
-    CargoCheckRunner, CheckReport, EDIT_TOOL_NAMES, ScopedCheckRunner, VerifyConfig,
-    VerifyMiddleware, crate_for_path, edited_paths, from_env_middleware,
+    CheckReport, EDIT_TOOL_NAMES, ScopedCheckRunner, VerifyConfig, VerifyMiddleware,
+    crate_for_path, edited_paths,
 };

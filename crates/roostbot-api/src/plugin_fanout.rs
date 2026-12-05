@@ -28,7 +28,7 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use roostbot_core::WorkspaceId;
-use roostbot_exec::{ExecServer, SandboxProviderKind};
+use roostbot_ports::{ExecServer, SandboxProviderKind};
 use roostbot_store::{
     ComponentKind, DiscoveryErrorKind, DiscoveryRecord, MAX_PLUGINS_PER_USER, MAX_SKILL_BYTES,
     MAX_SKILL_NAME_CHARS, McpServer, McpServerDraft, McpServerKey, McpStoreError, McpTransport,

@@ -141,16 +141,10 @@ pub fn router(state: AppState) -> Router {
     )));
     let sse = harden(sse);
 
-    // 指标层：`Router::layer` 只包已匹配的路由，所以中间件一定能拿到
-    // `MatchedPath`（route 模板）；未匹配的 404 不进这里（不产生 label 基数）。
-    let telemetry = state.telemetry.clone();
-    plain
-        .merge(sse)
-        .with_state(state)
-        .layer(axum::middleware::from_fn_with_state(
-            telemetry,
-            roostbot_telemetry::http::track,
-        ))
+    // 指标层**不在这里挂**：它属于 D 面（axum RED 中间件在
+    // `roostbot-telemetry-otlp`），由装配根（`apps/*`）在最外层 `.layer()`。
+    // 控制面因此不必依赖导出器——与 gateway 的做法一致。
+    plain.merge(sse).with_state(state)
 }
 
 /// 请求级档位刷新（#234，逻辑在 [`crate::tier::refresh_request`]）。
@@ -240,14 +234,14 @@ mod tests {
             if route.path.starts_with("/ws/") {
                 assert!(is_timeout_excluded(route.path), "{}", route.path);
                 assert!(
-                    !roostbot_telemetry::http::is_sse_route(route.path),
+                    !roostbot_telemetry::is_sse_route(route.path),
                     "WS 不是 SSE: {}",
                     route.path
                 );
                 continue;
             }
             assert_eq!(
-                roostbot_telemetry::http::is_sse_route(route.path),
+                roostbot_telemetry::is_sse_route(route.path),
                 is_timeout_excluded(route.path),
                 "SSE 判定不一致: {}",
                 route.path

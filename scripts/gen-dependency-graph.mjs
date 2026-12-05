@@ -25,6 +25,10 @@ const layers = {
     'roostbot-compaction',
     'roostbot-wire',
     'roostbot-client',
+    // 上下文投影（L4 从 store 搬出来）：判断，不碰 IO。
+    'roostbot-history',
+    // 编排原语：零依赖，工具运行时与 API 都用它。
+    'roostbot-workflow',
   ]),
   platform: new Set([
     'roostbot-identity',
@@ -35,6 +39,8 @@ const layers = {
     'roostbot-vault',
   ]),
   domain: new Set([
+    // Coding 是一个领域包（ADR 0045）。
+    'roostbot-coding',
     'roostbot-market',
     'roostbot-market-stream',
     'roostbot-finance-tools',
@@ -52,8 +58,17 @@ const layers = {
     'roostbot-mcp-overlay',
     'roostbot-providers',
     'roostbot-patch',
+    // 可观测的部署侧（L7 拆出来）：导出器/`/metrics`/axum 中间件。
+    'roostbot-telemetry-otlp',
   ]),
-  app: new Set(['roostbot-server', 'roostbot-worker', 'roostbot-gateway', 'roostbot-api']),
+  app: new Set([
+    'roostbot-server',
+    'roostbot-worker',
+    'roostbot-gateway',
+    'roostbot-api',
+    // API 的 HTTP 契约层（Route/Module）。
+    'roostbot-api-core',
+  ]),
 };
 
 function layerOf(name) {

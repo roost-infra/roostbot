@@ -2958,8 +2958,8 @@ dependencies = [
  "async-trait",
  "chrono",
  "roostbot-core",
+ "roostbot-history",
  "roostbot-protocol",
- "roostbot-store",
  "roostbot-telemetry",
  "roostbot-wire",
  "schemars",
@@ -2996,20 +2996,20 @@ dependencies = [
  "roostbot-compaction",
  "roostbot-core",
  "roostbot-db",
- "roostbot-exec",
  "roostbot-finance-tools",
  "roostbot-frame",
  "roostbot-frame-nats",
  "roostbot-frame-redis",
  "roostbot-grant",
+ "roostbot-history",
  "roostbot-identity",
  "roostbot-market",
  "roostbot-market-stream",
  "roostbot-mcp-overlay",
  "roostbot-models",
  "roostbot-policy",
+ "roostbot-ports",
  "roostbot-protocol",
- "roostbot-providers",
  "roostbot-sandbox",
  "roostbot-store",
  "roostbot-telemetry",
@@ -3043,6 +3043,20 @@ name = "roostbot-api-core"
 version = "0.1.0"
 dependencies = [
  "axum",
+]
+
+[[package]]
+name = "roostbot-assembly"
+version = "0.1.0"
+dependencies = [
+ "roostbot-agent",
+ "roostbot-api",
+ "roostbot-finance-tools",
+ "roostbot-models",
+ "roostbot-ports",
+ "roostbot-providers",
+ "roostbot-sandbox",
+ "tracing",
 ]
 
 [[package]]
@@ -3161,6 +3175,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "roostbot-policy",
+ "roostbot-ports",
  "serde",
  "serde_json",
  "thiserror",
@@ -3176,6 +3191,7 @@ dependencies = [
  "chrono-tz",
  "roostbot-agent",
  "roostbot-core",
+ "roostbot-ports",
  "roostbot-tools",
  "schemars",
  "serde",
@@ -3237,7 +3253,7 @@ dependencies = [
  "roostbot-policy",
  "roostbot-protocol",
  "roostbot-store",
- "roostbot-telemetry",
+ "roostbot-telemetry-otlp",
  "roostbot-vault",
  "serde",
  "serde_json",
@@ -3264,6 +3280,16 @@ dependencies = [
  "thiserror",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "roostbot-history"
+version = "0.1.0"
+dependencies = [
+ "roostbot-agent",
+ "roostbot-core",
+ "roostbot-protocol",
+ "serde_json",
 ]
 
 [[package]]
@@ -3338,7 +3364,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "roostbot-agent",
- "roostbot-providers",
  "serde",
  "serde_json",
  "thiserror",
@@ -3363,6 +3388,18 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "roostbot-ports"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "roostbot-policy",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -3407,8 +3444,9 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "reqwest",
- "roostbot-exec",
+ "roostbot-core",
  "roostbot-policy",
+ "roostbot-ports",
  "roostbot-telemetry",
  "serde",
  "serde_json",
@@ -3435,6 +3473,7 @@ dependencies = [
  "http-body-util",
  "roostbot-agent",
  "roostbot-api",
+ "roostbot-assembly",
  "roostbot-billing",
  "roostbot-coding",
  "roostbot-core",
@@ -3442,13 +3481,14 @@ dependencies = [
  "roostbot-exec",
  "roostbot-finance-tools",
  "roostbot-grant",
+ "roostbot-history",
  "roostbot-market",
  "roostbot-market-stream",
  "roostbot-policy",
  "roostbot-protocol",
  "roostbot-sandbox",
  "roostbot-store",
- "roostbot-telemetry",
+ "roostbot-telemetry-otlp",
  "roostbot-tools",
  "serde_json",
  "sha2 0.11.3",
@@ -3473,6 +3513,7 @@ dependencies = [
  "roostbot-agent",
  "roostbot-core",
  "roostbot-db",
+ "roostbot-history",
  "roostbot-protocol",
  "serde",
  "serde_json",
@@ -3489,6 +3530,17 @@ dependencies = [
 name = "roostbot-telemetry"
 version = "0.1.0"
 dependencies = [
+ "opentelemetry",
+ "opentelemetry-prometheus",
+ "opentelemetry_sdk",
+ "prometheus",
+ "thiserror",
+]
+
+[[package]]
+name = "roostbot-telemetry-otlp"
+version = "0.1.0"
+dependencies = [
  "axum",
  "http-body",
  "metrics",
@@ -3499,6 +3551,7 @@ dependencies = [
  "opentelemetry-prometheus",
  "opentelemetry_sdk",
  "prometheus",
+ "roostbot-telemetry",
  "serde_json",
  "thiserror",
  "tokio",
@@ -3542,7 +3595,6 @@ dependencies = [
  "ring",
  "roostbot-core",
  "roostbot-store",
- "roostbot-tools",
  "serde_json",
  "sha2 0.11.3",
  "thiserror",
@@ -3569,11 +3621,12 @@ dependencies = [
  "chrono",
  "dotenvy",
  "roostbot-api",
+ "roostbot-assembly",
  "roostbot-billing",
  "roostbot-core",
  "roostbot-db",
  "roostbot-store",
- "roostbot-telemetry",
+ "roostbot-telemetry-otlp",
  "serde_json",
  "sqlx",
  "tokio",

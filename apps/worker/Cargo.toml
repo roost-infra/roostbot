@@ -15,12 +15,15 @@ name = "roostbot-worker"
 path = "src/main.rs"
 
 [dependencies]
+# 装配根（apps 面）：这里构造数据面实现并注入控制面。
+roostbot-assembly = { workspace = true }
+# 领域 pack 的装配（与 apps/server 同一套）。
 roostbot-core = { workspace = true }
 roostbot-api = { workspace = true }
 roostbot-billing = { workspace = true }
 roostbot-db = { workspace = true }
 # 可观测：OTLP trace + Prometheus 指标（未配置时 no-op）。
-roostbot-telemetry = { workspace = true }
+roostbot-telemetry-otlp = { workspace = true }
 roostbot-store = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true }

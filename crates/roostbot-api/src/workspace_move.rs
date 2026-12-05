@@ -26,8 +26,8 @@
 //! lease 过期会被重新认领，`claim_move` 的 stale 判定保证不并发搬同一份目录。
 
 use roostbot_core::ComputerId;
-use roostbot_exec::{ExecRequest, ExecResult, ExecServer};
 use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{ExecRequest, ExecResult, ExecServer};
 use roostbot_protocol::Workspace;
 use roostbot_store::{ComputerRecord, ComputerStatus, WorkspaceMove, WorkspaceMovePhase};
 use serde_json::{Value, json};

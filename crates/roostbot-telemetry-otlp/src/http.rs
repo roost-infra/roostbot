@@ -12,7 +12,7 @@
 //!
 //! 以 `/events` 结尾的路由是长连接（可能几小时），**不计入
 //! `http_request_duration_seconds`**，否则 p95/p99 会被长连接拉爆。它们仍然计
-//! `http_requests_total` 与 in-flight；连接本身的指标在 [`crate::sse`] 里。
+//! `http_requests_total` 与 in-flight；连接本身的指标在 [`roostbot_telemetry::sse`] 里。
 //!
 //! # 层位置
 //!
@@ -27,17 +27,11 @@ use axum::middleware::Next;
 use axum::response::Response;
 use http_body::Body;
 
-use crate::metrics::Telemetry;
+use roostbot_telemetry::Telemetry;
+use roostbot_telemetry::is_sse_route;
 
 /// 拿不到 `MatchedPath` 时的兜底 route（固定字符串，不是原始 URI）。
 pub const UNMATCHED_ROUTE: &str = "unmatched";
-
-/// 是否是 SSE 长连接路由（与 `roostbot-api::router::is_timeout_excluded` 同一条规则）。
-#[must_use]
-pub fn is_sse_route(route: &str) -> bool {
-    let route = route.trim_end_matches('/');
-    route.ends_with("/events") || route.ends_with("/stream") || route.ends_with("/watch")
-}
 
 /// `axum` 中间件：记录 HTTP RED 指标。
 ///
@@ -88,7 +82,41 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::metrics::tests::{render, test_telemetry};
+    /// 测试脚手架：真实 OTel meter → Prometheus exporter → 独立 registry。
+    ///
+    /// K 面的同名 helper 是 crate 私有的（跨 crate 不可见），这里按需复制——
+    /// 测试脚手架复制比给 K 面开公共 API 更划算。
+    mod test_support {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::SdkMeterProvider;
+        use prometheus::Encoder;
+        use roostbot_telemetry::Telemetry;
+
+        pub fn test_telemetry() -> (Telemetry, prometheus::Registry, SdkMeterProvider) {
+            let registry = prometheus::Registry::new();
+            let exporter = opentelemetry_prometheus::exporter()
+                .with_registry(registry.clone())
+                .without_units()
+                .without_counter_suffixes()
+                .scope_info_enabled(false)
+                .without_target_info()
+                .build()
+                .expect("prometheus exporter 构造");
+            let provider = SdkMeterProvider::builder().with_reader(exporter).build();
+            let meter = provider.meter("roostbot-test");
+            (Telemetry::from_meter(&meter), registry, provider)
+        }
+
+        pub fn render(registry: &prometheus::Registry) -> String {
+            let mut buffer = Vec::new();
+            prometheus::TextEncoder::new()
+                .encode(&registry.gather(), &mut buffer)
+                .expect("编码");
+            String::from_utf8(buffer).expect("UTF-8")
+        }
+    }
+
+    use test_support::{render, test_telemetry};
 
     fn app(telemetry: Telemetry) -> Router {
         Router::new()

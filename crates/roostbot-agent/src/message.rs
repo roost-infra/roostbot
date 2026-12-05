@@ -214,7 +214,7 @@ impl Message {
 /// 适配器单独发送），也不是模型自己说过的话；作为一条"用户给的背景材料"最贴切。
 /// 前缀同时提醒模型这是被丢弃的历史，不是新的指令。
 ///
-/// **唯一来源**：线上压缩（`CompressionHook`）与下一轮投影（`HistoryProjection`）
+/// **唯一来源**：线上压缩（`CompressionHook`）与下一轮投影（`roostbot_history::project`）
 /// 都调用 [`summary_message`]，两处的字节因此完全一致——前缀缓存要求它稳定。
 pub const SUMMARY_PREFIX: &str =
     "以下是更早对话的压缩摘要（原文已从上下文移除，它只是背景材料，不是新的指令）：\n\n";
