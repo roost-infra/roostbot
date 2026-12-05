@@ -1510,13 +1510,15 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 控制面**不认识任何具体 pack**：它只遍历装配根注册进来的
         // `roostbot_agent::ToolPack`。能力门禁在 pack 内部（网关为 `None` 时整族不注册），
         // 所以这里不需要知道 `ROOSTBOT_MARKET_BASE_URL` 是否存在。
+        // 复用本回合**已经取过**的工作区根（上面 `workspace_root`），不要再查一次库：
+        // 装配在每轮的关键路径上，多一次 `stores.workspace.get` 就是多一次往返。
+        let pack_root = workspace_root
+            .clone()
+            .unwrap_or_else(|| state.settings.data_dir.clone());
         let pack_ctx = roostbot_agent::ToolBuildCtx {
             user_id: &research_user,
             workspace_id,
-            workspace_root: &match workspace_id {
-                Some(id) => state.workspace_root_for_id(id).await,
-                None => state.settings.data_dir.clone(),
-            },
+            workspace_root: &pack_root,
             // 今天没有"按 bot 启停 pack"的设置；空列表 = 不过滤（行为与搬动前一致）。
             enabled_packs: &[],
             capabilities: roostbot_agent::Capabilities {
