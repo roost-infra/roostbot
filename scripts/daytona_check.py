@@ -8,6 +8,10 @@ This is a pre-CI filter, not a replacement for GitHub CI.
 Usage:
   DAYTONA_TOKEN=... DAYTONA_SANDBOX_ID=... \
   python3 scripts/daytona_check.py [--ref main | --pr 182] [--cmd "cargo check -p roostbot-agent"]
+
+`--ref` 是**远端 ref 名**（`main`、`release`、`refs/pull/182/head`），原样交给
+`git fetch origin`。本地远端跟踪引用（`origin/main`）不是远端 ref 名，不要传：
+远端可以同时有 `origin/release` 和 `release` 两条分支，任何前缀改写都会指错。
 """
 from __future__ import annotations
 
@@ -32,22 +36,6 @@ def api(method: str, path: str, body: dict | None = None, timeout: int = 60) -> 
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read()
     return json.loads(raw) if raw else {}
-
-
-def fetch_ref(ref: str) -> str:
-    """把本地引用写法规范成远端可解析的 fetch 引用。
-
-    `git fetch origin origin/main` 会在**远端**找 `origin/main`；普通远端只有
-    `main` 时直接 128，后面的检查就不会执行。`--pr` 生成的
-    `refs/pull/<n>/head` 原样保留。
-    """
-    for prefix, repl in (
-        ("refs/remotes/origin/", "refs/heads/"),
-        ("origin/", ""),
-    ):
-        if ref.startswith(prefix):
-            return repl + ref[len(prefix):]
-    return ref
 
 
 def exec_cmd(cmd: str, timeout: int = 900) -> str:
@@ -95,7 +83,7 @@ export PATH=/home/ubuntu/.cargo/bin:$PATH
 export CARGO_TARGET_DIR={TARGET}
 export CARGO_BUILD_JOBS=4
 cd {REPO_DIR}
-git fetch -q origin "{fetch_ref(ref)}"
+git fetch -q origin "{ref}"
 git reset -q --hard FETCH_HEAD
 cargo fmt --check
 {cmd}
