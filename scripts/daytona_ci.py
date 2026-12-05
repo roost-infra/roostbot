@@ -102,12 +102,14 @@ git reset -q --hard FETCH_HEAD
         exec_cmd(sid, f"echo {b64} | base64 -d > /root/ci.sh; chmod +x /root/ci.sh; rm -f /root/ci.exit /root/ci.lock")
         # 启动请求必须立刻返回：`ci.sh` 和退出码写入要在**同一个**后台组里，
         # 否则 `nohup ci.sh` 在前台跑，启动请求会一直等到 CI 结束（30s 就被砍）。
-        # `/root/ci.lock` 是持久状态：响应丢失后重发时只恢复已有任务，不重跑 CI。
+        # `/root/ci.lock` 由后台 worker 自己抢：响应丢失后重发时，先到的 worker
+        # 已占锁，后到的直接退出——恢复已有任务而不是重跑 CI；启动请求本身也
+        # 不会在“已占锁、还没起 worker”的窗口里中断而留下无人执行的任务。
         exec_cmd(
             sid,
-            "if mkdir /root/ci.lock 2>/dev/null; then "
-            "nohup sh -c '/root/ci.sh; echo $? > /root/ci.exit' > /root/ci.log 2>&1 & "
-            "echo started; else echo already-started; fi",
+            "nohup sh -c 'mkdir /root/ci.lock 2>/dev/null && "
+            "{ /root/ci.sh; echo $? > /root/ci.exit; }' "
+            "> /root/ci.log 2>&1 & echo started",
             30,
         )
         rc = None
