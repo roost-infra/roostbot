@@ -295,7 +295,7 @@ pub(crate) fn ensure_dir(path: &Path) -> Result<(), ApiError> {
 fn access_policy(access: WorkspaceAccess, writable_root: String) -> SandboxPolicy {
     // 本地开发逃生门：显式 `ROOSTBOT_UNSAFE_FULL_ACCESS=1` 时忽略 access。
     // 生产不得设置；名字里的 UNSAFE 是字面意思。
-    if roostbot_sandbox::unsafe_full_access_from_env() {
+    if roostbot_core::flags::unsafe_full_access_from_env() {
         return SandboxPolicy::DangerFullAccess;
     }
     match access {
@@ -334,7 +334,7 @@ pub(crate) fn workspace_backend(
 ///
 /// 这是 HTTP 文件面与回合内文件工具**共用的唯一入口**（issue #174）：
 /// - 远端 provider（daytona）→ [`roostbot_tools::SandboxFs`]，相对路径先做与
-///   `cwd` 同一套映射，再经 [`roostbot_exec::ExecServer`] 读写。`create` 时的
+///   `cwd` 同一套映射，再经 [`roostbot_ports::ExecServer`] 读写。`create` 时的
 ///   上行同步只是冷启动种子，之后沙箱才是真相；
 /// - local / docker / 注入执行器 → `host`（宿主目录；docker 是 bind mount，
 ///   两者本来就是同一份文件）。
@@ -455,7 +455,7 @@ pub(crate) fn workspace_composite_fs_in(
 ) -> Result<Arc<dyn FileSystem>, ApiError> {
     let backend = workspace_backend(state, workspace)?;
     // `.agents/**` 的写权限跟工作区 `access` 一致：只读工作区里连记忆也不能写。
-    let writable = roostbot_sandbox::unsafe_full_access_from_env()
+    let writable = roostbot_core::flags::unsafe_full_access_from_env()
         || !matches!(workspace.access, WorkspaceAccess::ReadOnly);
 
     // 用户记忆（跨工作区）：根由服务端按 principal 决定，不接受客户端传。

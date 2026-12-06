@@ -1,0 +1,23 @@
+[package]
+name = "roostbot-assembly"
+description = "装配根（apps 面）：在这里构造数据面实现并注入控制面。控制面只认 trait。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# 只有 apps 面可以同时依赖控制面（C）、数据面（D）与契约（K/H）——
+# 装配的本质就是把它们接起来。放在 api 里做这件事，就是 C → D 违规。
+roostbot-api = { workspace = true }
+roostbot-agent = { workspace = true }
+roostbot-models = { workspace = true }
+roostbot-providers = { workspace = true }
+roostbot-finance-tools = { workspace = true }
+roostbot-ports = { workspace = true }
+roostbot-sandbox = { workspace = true }
+tracing = { workspace = true }

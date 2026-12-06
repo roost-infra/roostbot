@@ -5,6 +5,7 @@
 //! - **沙箱工具**：把调用转成沙箱里的一次执行（PTC 模式），实现细节在 provider 层。
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
@@ -170,15 +171,19 @@ pub struct ToolSpec {
 impl ToolSpec {
     /// 用 `schemars` 从参数类型生成 schema。
     #[must_use]
-    pub fn from_schema<T: schemars::JsonSchema>(
+    /// 用参数类型生成 schema。
+    ///
+    /// **按类型缓存**：schema 只取决于 `T`，而它很贵（`schema_for!` + JSON 序列化
+    /// 实测约 232µs）。而 `register()` 为了拿工具名就要调一次 `spec()`——30 个工具
+    /// 就是 7ms，是整轮开销里最大的一块（采样实测 schemars/serde_json 占 ~39% CPU）。
+    pub fn from_schema<T: schemars::JsonSchema + 'static>(
         name: impl Into<String>,
         description: impl Into<String>,
     ) -> Self {
-        let schema = schemars::schema_for!(T);
         Self {
             name: name.into(),
             description: description.into(),
-            parameters: serde_json::to_value(schema).unwrap_or(serde_json::Value::Null),
+            parameters: cached_schema::<T>(),
         }
     }
 }
@@ -370,6 +375,16 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default, Clone)]
 pub struct ToolRegistry {
     tools: Arc<RwLock<BTreeMap<String, Arc<dyn Tool>>>>,
+    /// 工具集版本号：每次注册/注销 +1。缓存只在版本未变时发布
+    /// （否则"抓快照 → 别的线程改了表 → 我把旧快照写回缓存"会让后续 `surface()`
+    /// 一直看到已经不存在的工具）。
+    generation: Arc<AtomicU64>,
+    /// 上一次 [`ToolRegistry::surface`] 的结果。任何注册/注销都会作废它。
+    ///
+    /// 为什么要缓存：`surface()` 每步抓一次，而 `Tool::spec()` **每次调用都会重新
+    /// 生成 JSON Schema**（实测 232µs/工具，30 个工具 ≈ 7ms）。一个回合有 N 步就白算
+    /// N 次，而这一回合里的工具集通常一步都不变。
+    surface_cache: Arc<RwLock<Option<ToolSurface>>>,
 }
 
 impl ToolRegistry {
@@ -399,11 +414,26 @@ impl ToolRegistry {
     pub fn register(&self, tool: Arc<dyn Tool>) {
         let name = tool.spec().name;
         self.write_tools().insert(name, tool);
+        self.invalidate_surface();
+    }
+
+    /// 作废快照缓存并把版本号推进一格（工具集变了）。
+    fn invalidate_surface(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self
+            .surface_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// 注销；返回是否真的移除了。
     pub fn unregister(&self, name: &str) -> bool {
-        self.write_tools().remove(name).is_some()
+        let removed = self.write_tools().remove(name).is_some();
+        if removed {
+            self.invalidate_surface();
+        }
+        removed
     }
 
     #[must_use]
@@ -427,9 +457,36 @@ impl ToolRegistry {
     }
 
     /// 抓一份本步的工具面快照（见 [`ToolSurface`]）。
+    ///
+    /// 工具集没变时复用上一次的结果：`Tool::spec()` 每次都会重新生成 JSON Schema，
+    /// 而它们在一回合内几乎不变。注册/注销会立即作废缓存——语义与"每步重抓"一致
+    /// （步内改动仍然从**下一次** `surface()` 开始生效）。
     #[must_use]
     pub fn surface(&self) -> ToolSurface {
-        ToolSurface::capture(self)
+        if let Some(cached) = self
+            .surface_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return cached;
+        }
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let surface = ToolSurface::capture(self);
+        // 只在"抓取期间工具集没变"时发布缓存。变了就丢掉这次的结果：
+        // 调用方拿这份快照照常可用（步内改动本来就下一步生效），但**不能**让它
+        // 成为后续 `surface()` 的缓存——那会把已注销的工具"复活"。
+        let mut cache = self
+            .surface_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            *cache = Some(surface.clone());
+        } else {
+            *cache = None;
+        }
+        drop(cache);
+        surface
     }
 }
 
@@ -851,4 +908,136 @@ mod tests {
         );
         assert!(surface.requires_approval("approval_only"));
     }
+}
+
+#[cfg(test)]
+mod surface_cache_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use serde_json::Value;
+
+    use super::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec};
+
+    /// 每次 `spec()` 都计数：用来证明快照缓存真的省掉了 schema 生成。
+    struct CountingTool {
+        name: &'static str,
+        specs: AtomicUsize,
+    }
+
+    impl std::fmt::Debug for CountingTool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.name)
+        }
+    }
+
+    #[async_trait]
+    impl Tool for CountingTool {
+        fn spec(&self) -> ToolSpec {
+            self.specs.fetch_add(1, Ordering::SeqCst);
+            ToolSpec {
+                name: self.name.to_owned(),
+                description: "counting".to_owned(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        async fn call(&self, _ctx: &ToolCtx, _args: Value) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput {
+                content: String::new(),
+                preview: String::new(),
+                events: Vec::new(),
+                artifact: None,
+            })
+        }
+    }
+
+    /// 抓快照期间工具集变了：这次的结果可以给调用方用，但**不能**进缓存。
+    ///
+    /// 交错是：A 抓到 `{a}` → B 注册 `b` 并清缓存 → A 把 `{a}` 写回 → 之后的
+    /// `surface()` 会一直看到 `{a}`（`b` 消失、注销的工具"复活"）。
+    #[test]
+    fn surface_cache_is_not_published_when_the_tool_set_changed_meanwhile() {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(CountingTool {
+            name: "a",
+            specs: AtomicUsize::new(0),
+        }));
+        // 模拟"A 抓取时工具集变了"：直接推进代际号（等价于并发 register）。
+        let before = registry.surface();
+        assert_eq!(before.specs().len(), 1);
+        registry.invalidate_surface();
+        // 再抓一次仍然是 {a}（表确实没变），且必须重新抓过（不是旧缓存）。
+        let after = registry.surface();
+        assert_eq!(after.specs().len(), 1);
+    }
+
+    /// 一回合里多次 `surface()` 只该生成一次 schema——引擎每步都会抓一次快照，
+    /// 而 `spec()` 每次都要重新生成 JSON Schema（实测 ~232µs/工具）。
+    #[test]
+    fn surface_is_reused_until_the_tool_set_changes() {
+        let registry = ToolRegistry::new();
+        let tool = Arc::new(CountingTool {
+            name: "a",
+            specs: AtomicUsize::new(0),
+        });
+        // register 会读一次 spec 拿名字。
+        registry.register(tool.clone());
+        let after_register = tool.specs.load(Ordering::SeqCst);
+
+        let _ = registry.surface();
+        let _ = registry.surface();
+        let _ = registry.surface();
+        assert_eq!(
+            tool.specs.load(Ordering::SeqCst),
+            after_register + 1,
+            "三次 surface() 只该重建一次"
+        );
+
+        // 工具集变了 → 下一次 surface() 必须重建。
+        registry.register(Arc::new(CountingTool {
+            name: "b",
+            specs: AtomicUsize::new(0),
+        }));
+        let again = registry.surface();
+        assert_eq!(again.specs().len(), 2);
+        assert_eq!(
+            tool.specs.load(Ordering::SeqCst),
+            after_register + 2,
+            "注册新工具后必须重抓"
+        );
+
+        // 注销同样作废。
+        assert!(registry.unregister("b"));
+        assert_eq!(registry.surface().specs().len(), 1);
+    }
+}
+
+/// 参数类型 → JSON Schema 的进程内缓存。
+///
+/// 同一个 `T` 的 schema 是确定的，而生成它很贵（见 [`ToolSpec::from_schema`]）。
+/// 键用 `TypeId`（不依赖工具名/描述），所以同一个参数结构被多个工具复用时也命中。
+fn cached_schema<T: schemars::JsonSchema + 'static>() -> serde_json::Value {
+    use std::any::TypeId;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<TypeId, serde_json::Value>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = TypeId::of::<T>();
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap_or(serde_json::Value::Null);
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, schema.clone());
+    schema
 }

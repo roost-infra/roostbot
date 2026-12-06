@@ -1,0 +1,39 @@
+[package]
+name = "roostbot-telemetry-otlp"
+description = "可观测的部署侧（D）：provider、OTLP/HTTP 导出、/metrics 服务器、tracing JSON 层、axum 中间件。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# K 面：指标名 / 句柄 / 配置类型（零 IO）。
+roostbot-telemetry = { workspace = true }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+# trace：OTLP/HTTP（http-proto），**不引入 tonic/gRPC**。
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
+    "http-proto", "reqwest-blocking-client", "trace",
+] }
+opentelemetry-prometheus = { version = "0.33", default-features = false }
+prometheus = { version = "0.14", default-features = false }
+tracing-opentelemetry = "0.34"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# `/metrics` 的极简服务器。
+axum = "0.8"
+http-body = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util"] }
+# 进程指标（CPU/RSS/FD/线程）：metrics-process 写 `metrics` facade。
+metrics = "0.24"
+metrics-process = "2.4"
+metrics-exporter-prometheus = { version = "0.18", default-features = false }
+thiserror = "2"
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }

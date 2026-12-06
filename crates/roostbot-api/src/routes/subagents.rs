@@ -31,10 +31,10 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{Method, StatusCode};
 use axum::routing::{delete, get, put};
 use roostbot_core::ThreadId;
+use roostbot_history::ProjectionPolicy;
 use roostbot_protocol::Thread;
 use roostbot_store::{
-    HistoryProjection, ProjectionPolicy, StoredThread, SubAgentRecord, UserSubAgent,
-    UserSubAgentKind, UserSubAgentWrite,
+    StoredThread, SubAgentRecord, UserSubAgent, UserSubAgentKind, UserSubAgentWrite,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -143,7 +143,7 @@ pub async fn get_subagent(
     }
     let (_, stored, record) = owned_child(&state, &principal, &name).await?;
     let thread = stored.thread.as_ref().ok_or_else(subagent_not_found)?;
-    let model_messages = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
+    let model_messages = roostbot_history::project(&stored.items, &ProjectionPolicy::default());
     Ok(Json(json!({
         "subagent": child_thread_view(thread, record.as_ref()),
         "turns": turns_of(&stored).len(),

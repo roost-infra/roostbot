@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolSpec};
-use roostbot_exec::{ExecError, ExecRequest, ExecServer};
 use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{ExecError, ExecRequest, ExecServer};
 use roostbot_store::SnapshotToolDraft;
 use serde_json::{Map, Value, json};
 use thiserror::Error;

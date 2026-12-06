@@ -310,7 +310,7 @@ impl SandboxBrowserRuntime {
         if let Some(proxy) = self.state.browser_egress.sandbox_proxy_url() {
             env.push(("BROWSER_MCP_PROXY".to_owned(), proxy.to_owned()));
         }
-        let request = roostbot_exec::ExecRequest {
+        let request = roostbot_ports::ExecRequest {
             command: vec!["sh".to_owned(), "-c".to_owned(), command],
             cwd: Some(cwd),
             env,

@@ -130,7 +130,7 @@ async fn fixture() -> Fixture {
             egress: EgressClaim::default(),
         }),
         // 契约测试不需要 collector：disabled 句柄让 RED 中间件彻底 no-op。
-        telemetry: roostbot_telemetry::Telemetry::disabled(),
+        telemetry: roostbot_telemetry_otlp::Telemetry::disabled(),
     };
     Fixture {
         state,

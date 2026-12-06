@@ -372,7 +372,7 @@ impl WireMapper {
                 step,
             } => {
                 // 前缀缓存归因：新序列起点落一条内部 item（不进模型上下文，
-                // 见 `HistoryProjection`）。它在模型调用之前发出，回放顺序正确。
+                // 见 `roostbot_history::project`）。它在模型调用之前发出，回放顺序正确。
                 out.push(self.frame(Notification::ItemCompleted {
                     item: self.item(
                         ItemId::now(),

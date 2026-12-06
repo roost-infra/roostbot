@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 roostbot-agent = { workspace = true }
 roostbot-core = { workspace = true }
+roostbot-ports = { workspace = true }
 roostbot-tools = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

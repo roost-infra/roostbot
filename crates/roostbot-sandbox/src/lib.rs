@@ -40,37 +40,10 @@ pub use desktop::{
     DEFAULT_DESKTOP_PORT, DESKTOP_PORT_ENV, DesktopError, DesktopInput, DesktopRegistry,
     DesktopRuntime, DesktopStatus, MouseButton, desktop_runtime_from_env,
 };
-pub use local::allow_local_exec_from_env;
 
-/// 本地开发逃生门：**完全放开沙箱**（文件、命令、审批）。
-///
-/// 只在 `ROOSTBOT_ENV=dev|local|test` 且显式设置
-/// `ROOSTBOT_UNSAFE_FULL_ACCESS=1` 时生效。它会：
-/// - 把工作区 `access` 映射成 `DangerFullAccess`（可读写宿主任意路径、可出网）；
-/// - 让 local provider 跳过 `ExecPolicy`（连 shell 元字符也放行）；
-/// - 清空审批守卫（工具与动作都不再问人）。
-///
-/// **生产禁止设置**；名字里的 `UNSAFE` 是字面意思。
-#[must_use]
-pub fn unsafe_full_access_from_env() -> bool {
-    let enabled = matches!(
-        std::env::var("ROOSTBOT_UNSAFE_FULL_ACCESS")
-            .ok()
-            .map(|value| value.trim().to_ascii_lowercase()),
-        Some(ref value) if matches!(value.as_str(), "1" | "true" | "yes")
-    );
-    if !enabled {
-        return false;
-    }
-    matches!(
-        std::env::var("ROOSTBOT_ENV")
-            .ok()
-            .map(|value| value.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("dev" | "local" | "test")
-    )
-}
-pub use roostbot_exec::{
+// 部署开关在 `roostbot-core::flags`（控制面也要问同一个问题）。
+pub use roostbot_core::flags::{allow_local_exec_from_env, unsafe_full_access_from_env};
+pub use roostbot_ports::{
     EnvProvider, EnvUpdate, ExecError, ExecRequest, ExecResult, ExecServer, FileInfo,
     FileTransferProvider, MetricsProvider, PreviewProvider, PreviewUrl, RecoveryProvider,
     SandboxFailureKind, SandboxHandle, SandboxMetrics, SandboxProvider, SandboxProviderKind,
@@ -84,13 +57,8 @@ pub use ssh::{SshProvider, SshSettings};
 /// 默认镜像。真部署要换成带 runner 的工作区镜像（见 `docs/design/sandbox-providers.md`）。
 pub const DEFAULT_IMAGE: &str = "debian:bookworm-slim";
 
-/// 当前配置的 Daytona 沙箱工作区根（`ROOSTBOT_DAYTONA_ROOT`，默认 `/home/workspace`）。
-///
-/// 控制面算 `default_cwd` 时用它；与 [`SandboxSettings::from_env`] 读同一个变量。
-#[must_use]
-pub fn daytona_root_from_env() -> String {
-    non_empty(ROOT_ENV).unwrap_or_else(|| DEFAULT_SANDBOX_ROOT.to_owned())
-}
+// Daytona 工作区根在 `roostbot-core::flags`（控制面算 default_cwd 也要用）。
+pub use roostbot_core::flags::{DAYTONA_ROOT_ENV, DEFAULT_DAYTONA_ROOT, daytona_root_from_env};
 
 /// Daytona 控制面默认地址（`daytona/_sync/daytona.py:142`，`DAYTONA_API_URL` 的默认值）。
 pub const DEFAULT_DAYTONA_BASE_URL: &str = "https://app.daytona.io/api";
@@ -522,27 +490,27 @@ impl SandboxProvider for ProviderRegistry {
         self.default.handle_for(workspace_id)
     }
 
-    fn preview(&self) -> Option<Arc<dyn roostbot_exec::sandbox::PreviewProvider>> {
+    fn preview(&self) -> Option<Arc<dyn roostbot_ports::sandbox::PreviewProvider>> {
         self.default.preview()
     }
 
-    fn file_transfer(&self) -> Option<Arc<dyn roostbot_exec::FileTransferProvider>> {
+    fn file_transfer(&self) -> Option<Arc<dyn roostbot_ports::FileTransferProvider>> {
         self.default.file_transfer()
     }
 
-    fn sessions(&self) -> Option<Arc<dyn roostbot_exec::SessionProvider>> {
+    fn sessions(&self) -> Option<Arc<dyn roostbot_ports::SessionProvider>> {
         self.default.sessions()
     }
 
-    fn env_update(&self) -> Option<Arc<dyn roostbot_exec::EnvProvider>> {
+    fn env_update(&self) -> Option<Arc<dyn roostbot_ports::EnvProvider>> {
         self.default.env_update()
     }
 
-    fn metrics(&self) -> Option<Arc<dyn roostbot_exec::MetricsProvider>> {
+    fn metrics(&self) -> Option<Arc<dyn roostbot_ports::MetricsProvider>> {
         self.default.metrics()
     }
 
-    fn recovery(&self) -> Option<Arc<dyn roostbot_exec::RecoveryProvider>> {
+    fn recovery(&self) -> Option<Arc<dyn roostbot_ports::RecoveryProvider>> {
         self.default.recovery()
     }
 

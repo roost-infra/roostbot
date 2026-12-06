@@ -30,6 +30,8 @@ pub struct OpenAiCompatConfig {
     pub extra_headers: Vec<(String, String)>,
     /// 透传给 provider 的额外顶层字段（`reasoning_effort`、`parallel_tool_calls`…）。
     pub extra: Value,
+    /// 是否带 `prompt_cache_key`（前缀指纹，改善缓存路由亲和；默认开）。
+    pub prompt_cache_key: bool,
 }
 
 impl OpenAiCompatConfig {
@@ -45,6 +47,7 @@ impl OpenAiCompatConfig {
             model: model.into(),
             extra_headers: Vec::new(),
             extra: Value::Null,
+            prompt_cache_key: true,
         }
     }
 
@@ -106,6 +109,14 @@ pub struct OpenAiCompatModel {
     client: Client<OpenAIConfig>,
     model: String,
     extra: Value,
+    /// 带不带 `prompt_cache_key`（见 [`prompt_cache_key_from_env`]）。
+    prompt_cache_key: bool,
+    /// 运行时探测：这个网关明确拒绝过 `prompt_cache_key`（400）。一旦置位就不再发。
+    ///
+    /// 为什么需要：该字段是 OpenAI 的新增字段，严格网关会 400。默认开是为了命中率，
+    /// 但不能因为一个可选字段让整个部署不可用——所以第一次被拒就永久降级，
+    /// 并且**这一回合的那次调用本身**也要能成功（下面重试一次）。
+    cache_key_rejected: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for OpenAiCompatModel {
@@ -128,10 +139,13 @@ impl OpenAiCompatModel {
                 .with_http_client(crate::http_client()?),
             model: config.model.clone(),
             extra: config.extra.clone(),
+            prompt_cache_key: config.prompt_cache_key,
+            cache_key_rejected: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    fn body(&self, request: &ModelRequest, stream: bool) -> Value {
+    /// 请求体。`without_cache_key`：重试路径用（网关刚拒过这个字段）。
+    fn body_ex(&self, request: &ModelRequest, stream: bool, without_cache_key: bool) -> Value {
         let mut body = json!({
             "model": self.model,
             "messages": request.messages.iter().map(to_sdk_message).collect::<Vec<_>>(),
@@ -171,6 +185,12 @@ impl OpenAiCompatModel {
         if stream {
             // 不声明这个，多数 provider 不会在流末尾给 usage。
             body["stream_options"] = json!({"include_usage": true});
+        }
+        if self.should_send_cache_key() && !without_cache_key {
+            // 缓存键标识**前缀**而不是会话：同一段 system+tools 的请求必须落在同一台
+            // 机器上才能命中同一份前缀缓存。所以用它们（+ 模型名）的指纹，而不是
+            // thread/run id —— 那样同一前缀的不同线程会被打散到不同机器。
+            body["prompt_cache_key"] = json!(prefix_fingerprint(&self.model, request));
         }
         if let Value::Object(extra) = &self.extra {
             for (key, value) in extra {
@@ -304,6 +324,49 @@ struct PromptDetails {
     cached_tokens: u64,
 }
 
+/// 提示词缓存路由键的开关（`ROOSTBOT_OPENAI_PROMPT_CACHE_KEY=0|false|no|off` 关掉）。
+///
+/// **默认开**：`prompt_cache_key` 是 OpenAI 兼容层的标准字段，作用是"把前缀相同的
+/// 请求路由到同一台机器"，直接影响前缀缓存的命中率。不认识这个字段的实现通常会
+/// 忽略它；遇到会 400 的严格网关时用这个开关关掉。
+#[must_use]
+pub fn prompt_cache_key_from_env() -> bool {
+    !matches!(
+        std::env::var("ROOSTBOT_OPENAI_PROMPT_CACHE_KEY")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+/// 前缀指纹：`model` + `system` + `tools` 的稳定哈希（前 16 个 hex 字符）。
+///
+/// 只覆盖**跨回合不变**的部分：消息历史每回合都在长，把它算进去等于每回合换一个键，
+/// 路由亲和就没了。
+fn prefix_fingerprint(model: &str, request: &ModelRequest) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(model.as_bytes());
+    hasher.update([0u8]);
+    if let Some(system) = &request.system {
+        hasher.update(system.as_bytes());
+    }
+    hasher.update([0u8]);
+    // `ToolSpec` 的字段顺序固定，序列化结果稳定；工具表在回合内也不变。
+    if let Ok(tools) = serde_json::to_vec(&request.tools) {
+        hasher.update(&tools);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 fn usage_from(dto: Option<&UsageDto>) -> Usage {
     dto.map_or_else(
         || Usage {
@@ -421,7 +484,74 @@ impl Model for OpenAiCompatModel {
     }
 
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
-        let body = self.body(request, false);
+        match self.complete_once(request, false).await {
+            Err(err) if self.is_rejected_cache_key(&err) => {
+                self.note_cache_key_rejected();
+                self.complete_once(request, true).await
+            }
+            other => other,
+        }
+    }
+
+    async fn stream(
+        &self,
+        request: &ModelRequest,
+        sink: PieceSink<'_>,
+    ) -> Result<ModelResponse, ModelError> {
+        match self.stream_once(request, sink, false).await {
+            Err(err) if self.is_rejected_cache_key(&err) => {
+                self.note_cache_key_rejected();
+                self.stream_once(request, sink, true).await
+            }
+            other => other,
+        }
+    }
+}
+
+impl OpenAiCompatModel {
+    /// 请求体（测试用；正式路径走 `body_ex`，以便重试时不带缓存键）。
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn body(&self, request: &ModelRequest, stream: bool) -> Value {
+        self.body_ex(request, stream, false)
+    }
+
+    /// 这次要不要带 `prompt_cache_key`：开关开着、且没被这个网关拒过。
+    fn should_send_cache_key(&self) -> bool {
+        self.prompt_cache_key
+            && !self
+                .cache_key_rejected
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 400 且正文点名这个字段：说明网关不认识它（而不是我们的请求有别的毛病）。
+    fn is_rejected_cache_key(&self, err: &ModelError) -> bool {
+        if !self.prompt_cache_key || !self.should_send_cache_key() {
+            return false;
+        }
+        let text = err.to_string();
+        text.contains("prompt_cache_key") || (text.contains("unknown") && text.contains("field"))
+    }
+
+    fn note_cache_key_rejected(&self) {
+        if !self
+            .cache_key_rejected
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(
+                model = %self.model,
+                "网关拒绝 prompt_cache_key（400）：本进程后续请求不再带该字段\
+                 （命中率略低，但请求可用）"
+            );
+        }
+    }
+
+    async fn complete_once(
+        &self,
+        request: &ModelRequest,
+        without_cache_key: bool,
+    ) -> Result<ModelResponse, ModelError> {
+        let body = self.body_ex(request, false, without_cache_key);
         let response: ChatResponse = self
             .client
             .chat()
@@ -457,12 +587,13 @@ impl Model for OpenAiCompatModel {
         })
     }
 
-    async fn stream(
+    async fn stream_once(
         &self,
         request: &ModelRequest,
         sink: PieceSink<'_>,
+        without_cache_key: bool,
     ) -> Result<ModelResponse, ModelError> {
-        let body = self.body(request, true);
+        let body = self.body_ex(request, true, without_cache_key);
         let mut stream = self
             .client
             .chat()
@@ -557,6 +688,27 @@ mod tests {
             "sk-secret-value",
             "deepseek-chat",
         )
+    }
+
+    fn model_with_cache_key(prompt_cache_key: bool) -> OpenAiCompatModel {
+        let mut config = config();
+        config.prompt_cache_key = prompt_cache_key;
+        OpenAiCompatModel::new(&config).expect("构造模型")
+    }
+
+    /// 带 system + 一个工具的最小请求（前缀键的测试用它）。
+    fn sample_request() -> ModelRequest {
+        ModelRequest {
+            system: Some("你是交易助理".to_owned()),
+            messages: vec![roostbot_agent::message::Message::user("现在能不能买")],
+            tools: vec![ToolSpec {
+                name: "read_file".to_owned(),
+                description: "读文件".to_owned(),
+                parameters: json!({"type": "object"}),
+            }],
+            temperature: None,
+            max_output_tokens: None,
+        }
     }
 
     fn model() -> OpenAiCompatModel {
@@ -673,9 +825,76 @@ mod tests {
     ///
     /// 这是"图片是加性能力"的硬约束：老的文本请求不能因为 message 上多了
     /// `images` 字段而出现 `content: []` / 空数组之类的形状漂移。
+    /// 缓存键：同一段前缀 → 同一个键；system 变了 → 键也变。
+    #[test]
+    fn prompt_cache_key_is_the_prefix_fingerprint() {
+        let model = model_with_cache_key(true);
+        let request = sample_request();
+        let first = model.body(&request, false)["prompt_cache_key"]
+            .as_str()
+            .expect("有键")
+            .to_owned();
+        assert_eq!(first.len(), 16, "8 字节 hex");
+
+        // 同一前缀（消息历史长度不同也算同一前缀）→ 同一个键。
+        let mut longer = sample_request();
+        longer
+            .messages
+            .push(roostbot_agent::message::Message::user("再加一句"));
+        assert_eq!(
+            model.body(&longer, false)["prompt_cache_key"]
+                .as_str()
+                .expect("有键"),
+            first,
+            "消息历史不该影响前缀键（否则每回合都在换键，路由亲和就没了）"
+        );
+
+        // system 变了 → 键必须变（那是另一段前缀）。
+        let mut other_system = sample_request();
+        other_system.system = Some("换一个 system".to_owned());
+        assert_ne!(
+            model.body(&other_system, false)["prompt_cache_key"]
+                .as_str()
+                .expect("有键"),
+            first
+        );
+
+        // tools 变了 → 键必须变。
+        let mut other_tools = sample_request();
+        other_tools.tools.push(ToolSpec {
+            name: "extra".to_owned(),
+            description: "x".to_owned(),
+            parameters: json!({"type": "object"}),
+        });
+        assert_ne!(
+            model.body(&other_tools, false)["prompt_cache_key"]
+                .as_str()
+                .expect("有键"),
+            first
+        );
+    }
+
+    /// 关掉时不发这个字段（严格网关会 400）。
+    #[test]
+    fn prompt_cache_key_can_be_disabled() {
+        let model = model_with_cache_key(false);
+        assert!(
+            model
+                .body(&sample_request(), false)
+                .get("prompt_cache_key")
+                .is_none()
+        );
+    }
+
+    /// 无图请求体**逐字节不变**：整个对象做快照（多/少一个字段都会失败）。
+    ///
+    /// 这是"图片是加性能力"的硬约束：老的文本请求不能因为 message 上多了
+    /// `images` 字段而出现 `content: []` / 空数组之类的形状漂移。
     #[test]
     fn body_without_images_is_byte_identical_to_the_old_shape() {
-        let model = model();
+        // 这条测的是"图片是加性能力"（多/少 `images` 不该改变文本请求形状）。
+        // 缓存键是另一件事，且有自己的一组测试，这里关掉以免快照混入无关字段。
+        let model = model_with_cache_key(false);
         let request = ModelRequest {
             system: Some("你是助理".to_owned()),
             messages: vec![Message::user("下单")],

@@ -1524,9 +1524,9 @@ mod tests {
     use roostbot_agent::middleware::TurnCtx;
     use roostbot_agent::{AgentEvent, Flow, MemorySink, Middleware};
     use roostbot_core::{Env, RunId, Settings, ThreadId, WorkspaceId};
-    use roostbot_exec::ExecServer;
     use roostbot_mcp_overlay::layout::OverlayLayout;
     use roostbot_policy::ExecPolicy;
+    use roostbot_ports::ExecServer;
     use roostbot_sandbox::local::LocalExecServer;
     use roostbot_store::{
         BindingSettings, Bot, BotStatus, McpServerDraft, ROLE_ANALYST, SnapshotToolDraft,

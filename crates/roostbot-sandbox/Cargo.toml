@@ -15,7 +15,9 @@ workspace = true
 tempfile = { workspace = true }
 
 [dependencies]
-roostbot-exec = { workspace = true }
+# 部署开关（全权 / 本地执行）在 core::flags：控制面也要问同一个问题。
+roostbot-core = { workspace = true }
+roostbot-ports = { workspace = true }
 roostbot-telemetry = { workspace = true }
 roostbot-policy = { workspace = true }
 async-trait = { workspace = true }

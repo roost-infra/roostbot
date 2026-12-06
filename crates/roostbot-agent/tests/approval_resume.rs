@@ -1,7 +1,7 @@
 //! 审批的**终态中断 + 续跑**（替代"阻塞等待 300s"）。
 //!
 //! 端到端口径与线上一致：引擎事件 → [`WireMapper`]（线上 item）→
-//! [`HistoryProjection::project`]（下一回合的模型上下文）。
+//! [`roostbot_history::project`]（下一回合的模型上下文）。
 //!
 //! 三条不变量：
 //! 1. 需要审批时回合**立刻**以 `Interrupted` 收尾，不执行工具、不产生 `ToolCall` item；
@@ -27,9 +27,9 @@ use roostbot_agent::model::{ModelResponse, ScriptedModel, Usage};
 use roostbot_agent::sink::MemorySink;
 use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_history::{ProjectionPolicy, project};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
 use roostbot_protocol::notification::Notification;
-use roostbot_store::thread::{HistoryProjection, ProjectionPolicy};
 use roostbot_wire::WireMapper;
 use serde_json::json;
 
@@ -319,7 +319,7 @@ async fn approval_interrupt_is_terminal_and_records_nothing_dangling() {
             .any(|item| matches!(&item.kind, ItemKind::ToolCall { .. })),
         "中断发生在任何 ToolCallStarted 之前，不能留悬挂的 tool_call"
     );
-    let projected = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    let projected = project(&items, &ProjectionPolicy::default());
     assert_history_is_self_consistent(&projected);
 }
 
@@ -435,7 +435,7 @@ async fn approved_call_resumes_with_paired_history() {
     )
     .with_resume_calls(vec![ResumeCall::approve(resume_call)]);
 
-    let history = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    let history = project(&items, &ProjectionPolicy::default());
     let (outcome, events, messages) = run_engine(&resumed, history).await;
     let EngineOutcome::Completed { text: answer, .. } = outcome else {
         panic!("续跑应正常完成，得到 {outcome:?}");
@@ -457,7 +457,7 @@ async fn approved_call_resumes_with_paired_history() {
     // 落库：tool_call + tool_result 成对，且没有 user 消息被伪造。
     let turn_two = TurnId::now();
     items.extend(items_from_events(&events, turn_two));
-    let projected = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    let projected = project(&items, &ProjectionPolicy::default());
     assert_history_is_self_consistent(&projected);
     assert_eq!(
         projected
@@ -527,7 +527,7 @@ async fn denied_call_resumes_with_a_failure_result_and_no_execution() {
     )
     .with_resume_calls(vec![ResumeCall::deny(resume_call, reason)]);
 
-    let history = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    let history = project(&items, &ProjectionPolicy::default());
     let (outcome, events, messages) = run_engine(&resumed, history).await;
     let EngineOutcome::Completed { text: answer, .. } = outcome else {
         panic!("拒绝后续跑应正常完成，得到 {outcome:?}");
@@ -558,7 +558,7 @@ async fn denied_call_resumes_with_a_failure_result_and_no_execution() {
         .expect("拒绝也要落一条 tool_result");
     assert!(!result.0);
     assert_eq!(result.1, reason);
-    let projected = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    let projected = project(&items, &ProjectionPolicy::default());
     assert_history_is_self_consistent(&projected);
 }
 
@@ -742,7 +742,7 @@ async fn park_is_terminal_and_executes_nothing() {
             .any(|item| matches!(&item.kind, ItemKind::ToolCall { .. })),
         "park 前没有 ToolCallStarted，历史里不能有 tool_call"
     );
-    let projected = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    let projected = project(&items, &ProjectionPolicy::default());
     assert_history_is_self_consistent(&projected);
 }
 
@@ -788,7 +788,7 @@ async fn completed_resume_injects_the_result_without_executing_the_tool() {
     let mut items = items_from_events(&events, turn);
     let mut all = vec![user_item(turn, "等子代理")];
     all.append(&mut items);
-    let projected = HistoryProjection::project(&all, &ProjectionPolicy::default());
+    let projected = project(&all, &ProjectionPolicy::default());
     assert_history_is_self_consistent(&projected);
     assert!(
         projected.iter().any(|message| message.role == Role::Tool

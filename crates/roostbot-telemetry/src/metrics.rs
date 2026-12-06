@@ -363,6 +363,24 @@ impl Telemetry {
         }
     }
 
+    /// `model_prefix_cache_hit_ratio{model}`：这次调用的前缀缓存命中率（0..1）。
+    ///
+    /// 为什么要一个专门的 gauge，而不是让人用 PromQL 算比值：
+    /// - 计数器比值是**累计**口径，掩盖"最近掉下来了"；
+    /// - 这个值来自**单次调用**的 usage，天然是"此刻"的命中率，适合直接告警。
+    ///
+    /// 分子是 `cache_read_tokens`，分母是 `input_tokens`——两者的口径已经在
+    /// provider 适配层统一过（输入**含**命中部分），所以比值天然 ≤ 1。
+    pub fn model_prefix_cache_hit_ratio(&self, model: &str, ratio: f64) {
+        if let Some(inner) = &self.inner
+            && ratio.is_finite()
+        {
+            inner
+                .model_prefix_cache_hit_ratio
+                .record(ratio.clamp(0.0, 1.0), &[kv("model", model)]);
+        }
+    }
+
     /// `model_chars_total{model}`：流式正文增量累计字符数（成本口径的旁证）。
     pub fn model_chars(&self, model: &str, chars: u64) {
         if let Some(inner) = &self.inner {
@@ -672,6 +690,8 @@ struct Instruments {
     mcp_overlay_installs: Counter<u64>,
     mcp_discovery_failures: Counter<u64>,
     db_pool_connections: Gauge<u64>,
+    /// 前缀缓存命中率（每次模型调用一条，标签只有 model，基数有限）。
+    model_prefix_cache_hit_ratio: Gauge<f64>,
     db_pool_max_connections: Gauge<u64>,
     items_persist_batch_size: Histogram<u64>,
     items_persist_duration: Histogram<f64>,
@@ -807,7 +827,7 @@ impl Instruments {
                 .build(),
             model_tokens: meter
                 .u64_counter("model_tokens_total")
-                .with_description("模型 token 用量（input/output/cache_read）")
+                .with_description("模型 token 用量（input/output/cache_read/cache_write）")
                 .build(),
             model_chars: meter
                 .u64_counter("model_chars_total")
@@ -862,6 +882,11 @@ impl Instruments {
             mcp_discovery_failures: meter
                 .u64_counter("mcp_discovery_failures_total")
                 .with_description("MCP 工具发现失败次数（server）")
+                .build(),
+            model_prefix_cache_hit_ratio: meter
+                .f64_gauge("model_prefix_cache_hit_ratio")
+                .with_description("前缀缓存命中率 = 命中 token / 输入 token（每次模型调用）")
+                .with_unit("1")
                 .build(),
             db_pool_connections: meter
                 .u64_gauge("db_pool_connections")
@@ -1294,5 +1319,41 @@ pub(crate) mod tests {
         for leaked in ["run_id", "thread_id=", "user_id"] {
             assert!(!text.contains(leaked), "指标里不该出现 {leaked}: {text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod prefix_cache_metric_tests {
+    use super::tests::{render, test_telemetry};
+
+    /// 命中率指标必须出现在 `/metrics` 文本里，且被夹在 0..1。
+    #[test]
+    fn prefix_cache_hit_ratio_is_exported_and_clamped() {
+        let (telemetry, registry, _provider) = test_telemetry();
+        telemetry.model_prefix_cache_hit_ratio("deepseek-chat", 0.87);
+        // 坏数据（比值 > 1）不该把指标打歪：口径统一后它只可能是 bug，
+        // 夹到 1 至少让告警不误报。
+        telemetry.model_prefix_cache_hit_ratio("deepseek-chat", 1832.57);
+        telemetry.model_prefix_cache_hit_ratio("claude-opus-5-5", 0.0);
+        // NaN / 无穷不记。
+        telemetry.model_prefix_cache_hit_ratio("broken", f64::NAN);
+
+        let text = render(&registry);
+        assert!(
+            text.contains("model_prefix_cache_hit_ratio"),
+            "指标没导出: {text}"
+        );
+        assert!(
+            text.contains("model=\"deepseek-chat\""),
+            "缺 model 标签: {text}"
+        );
+        assert!(text.contains("model=\"claude-opus-5-5\""));
+        assert!(!text.contains("model=\"broken\""), "NaN 不该被记录");
+        // 最后一次写入生效（gauge 语义）：1832 被夹成 1。
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("model_prefix_cache_hit_ratio{model=\"deepseek-chat\"} 1")),
+            "应为夹到 1 的值: {text}"
+        );
     }
 }

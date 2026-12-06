@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -37,7 +37,7 @@ pub const VERIFY_ENV: &str = "ROOSTBOT_VERIFY";
 /// 单次 `cargo check` 的超时（秒），默认 [`DEFAULT_TIMEOUT`]。
 pub const VERIFY_TIMEOUT_ENV: &str = "ROOSTBOT_VERIFY_TIMEOUT_SECS";
 /// 模型模式；`replay` 下 verify 强制关闭。
-pub const MODEL_MODE_ENV: &str = "ROOSTBOT_MODEL_MODE";
+pub use crate::model_mode::MODEL_MODE_ENV;
 
 /// 默认检查超时。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -70,7 +70,7 @@ pub struct CheckReport {
 }
 
 impl CheckReport {
-    fn ok(elapsed: Duration) -> Self {
+    pub fn ok(elapsed: Duration) -> Self {
         Self {
             ok: true,
             timed_out: false,
@@ -80,7 +80,7 @@ impl CheckReport {
         }
     }
 
-    fn failed(elapsed: Duration, output: impl Into<String>) -> Self {
+    pub fn failed(elapsed: Duration, output: impl Into<String>) -> Self {
         Self {
             ok: false,
             timed_out: false,
@@ -90,7 +90,7 @@ impl CheckReport {
         }
     }
 
-    fn timed_out(elapsed: Duration) -> Self {
+    pub fn timed_out(elapsed: Duration) -> Self {
         Self {
             ok: false,
             timed_out: true,
@@ -100,7 +100,7 @@ impl CheckReport {
         }
     }
 
-    fn unavailable(elapsed: Duration, message: impl Into<String>) -> Self {
+    pub fn unavailable(elapsed: Duration, message: impl Into<String>) -> Self {
         Self {
             ok: false,
             timed_out: false,
@@ -117,70 +117,6 @@ impl CheckReport {
 pub trait ScopedCheckRunner: Send + Sync + std::fmt::Debug {
     /// 在仓库根目录跑 `cargo check -p <crate_name>`。
     async fn check(&self, crate_name: &str, timeout: Duration) -> CheckReport;
-}
-
-/// 宿主 `cargo check` 实现：在 `root` 下跑，超时即 kill。
-#[derive(Debug, Clone)]
-pub struct CargoCheckRunner {
-    root: PathBuf,
-}
-
-impl CargoCheckRunner {
-    #[must_use]
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-}
-
-#[async_trait]
-impl ScopedCheckRunner for CargoCheckRunner {
-    async fn check(&self, crate_name: &str, timeout: Duration) -> CheckReport {
-        let started = Instant::now();
-        let mut command = tokio::process::Command::new("cargo");
-        command
-            .arg("check")
-            .arg("-p")
-            .arg(crate_name)
-            .current_dir(&self.root)
-            // 颜色转义会污染回给模型的文本。
-            .env("CARGO_TERM_COLOR", "never")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // 超时后 drop future 时把子进程一起带走，不留孤儿 cargo。
-            .kill_on_drop(true);
-        let child = match command.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                return CheckReport::unavailable(
-                    started.elapsed(),
-                    format!("无法启动 cargo: {err}"),
-                );
-            }
-        };
-        match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Err(_) => CheckReport::timed_out(started.elapsed()),
-            Ok(Err(err)) => {
-                CheckReport::failed(started.elapsed(), format!("等待 cargo 失败: {err}"))
-            }
-            Ok(Ok(output)) => {
-                let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if !stdout.trim().is_empty() {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(&stdout);
-                }
-                let elapsed = started.elapsed();
-                if output.status.success() {
-                    CheckReport::ok(elapsed)
-                } else {
-                    CheckReport::failed(elapsed, text)
-                }
-            }
-        }
-    }
 }
 
 /// verify 的配置。
@@ -313,13 +249,6 @@ struct CachedCheck {
 }
 
 impl VerifyMiddleware {
-    /// 用宿主 `cargo check` 作为执行方。
-    #[must_use]
-    pub fn new(config: VerifyConfig) -> Self {
-        let runner = Arc::new(CargoCheckRunner::new(config.root().to_path_buf()));
-        Self::with_runner(config, runner)
-    }
-
     /// 注入执行方（单测 / 将来的沙箱检查）。
     #[must_use]
     pub fn with_runner(config: VerifyConfig, runner: Arc<dyn ScopedCheckRunner>) -> Self {
@@ -690,20 +619,6 @@ fn append_note(output: &mut ToolOutput, note: &str) {
     if output.preview.chars().count() > MAX_PREVIEW_CHARS {
         output.preview = output.preview.chars().take(MAX_PREVIEW_CHARS).collect();
         output.preview.push('…');
-    }
-}
-
-/// 装配 helper：按环境变量构造中间件；关闭时返回 `None`。
-///
-/// `root` 是仓库根（装配方传工作区宿主目录）。replay / `ROOSTBOT_VERIFY=0`
-/// 时这里就不装，连 `after_tool` 都不会被调用。
-#[must_use]
-pub fn from_env_middleware(root: impl Into<PathBuf>) -> Option<Arc<dyn Middleware>> {
-    let config = VerifyConfig::from_env(root);
-    if config.enabled() {
-        Some(Arc::new(VerifyMiddleware::new(config)))
-    } else {
-        None
     }
 }
 

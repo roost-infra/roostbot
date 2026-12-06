@@ -18,12 +18,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use roostbot_core::{ThreadId, WorkspaceId};
-use roostbot_exec::{
+use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxHandle, SandboxProvider,
     SandboxProviderKind, SandboxSpec,
 };
-use roostbot_policy::SandboxPolicy;
-use roostbot_sandbox::{ProviderRegistry, SandboxSettings};
 use serde_json::json;
 
 use crate::error::ApiError;
@@ -53,7 +52,7 @@ pub fn is_local_exec_surface(state: &AppState) -> bool {
         .sandbox
         .as_ref()
         .is_some_and(|provider| provider.kind() == SandboxProviderKind::Local)
-        && roostbot_sandbox::allow_local_exec_from_env()
+        && roostbot_core::flags::allow_local_exec_from_env()
 }
 
 /// PTC 控制面 RPC 的传输方式（issue #105）。
@@ -131,29 +130,9 @@ async fn workspace_parts(state: &AppState, workspace_id: WorkspaceId) -> Option<
     }
 }
 
-/// 按环境变量构造 provider。`None` = 未配置（或配置无效）。
-///
-/// 配置无效时**不**静默回退到 docker：一个拼错的名字应该表现为"执行面关闭 +
-/// error 日志"，而不是悄悄用了另一台机器。
-#[must_use]
-pub fn provider_from_env() -> Option<Arc<dyn SandboxProvider>> {
-    let configured = std::env::var(PROVIDER_ENV)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())?;
-    let settings = SandboxSettings::from_env();
-    match ProviderRegistry::from_settings(&settings) {
-        Ok(registry) => Some(Arc::clone(registry.default_provider())),
-        Err(err) => {
-            tracing::error!(
-                provider = %configured,
-                error = %err,
-                "沙箱 provider 配置无效，执行面关闭（6 条 sandbox 接口将返回 503）"
-            );
-            None
-        }
-    }
-}
+// provider 的**构造**在装配根（`apps/assembly::sandbox_provider`）：它要
+// `roostbot_sandbox` 的 `ProviderRegistry` / `SandboxSettings`，而控制面只该依赖
+// `SandboxProvider` 接口。控制面这里只保留"取"与"拒绝"。
 
 /// 取 provider；未配置 → 503 `sandbox_not_configured`。
 pub fn require(state: &AppState) -> Result<&Arc<dyn SandboxProvider>, ApiError> {
@@ -224,8 +203,8 @@ pub fn default_cwd(provider: SandboxProviderKind, host_root: &Path) -> String {
     match provider {
         // 宿主路径：local 直接在宿主上跑。
         SandboxProviderKind::Local => host_root.to_string_lossy().into_owned(),
-        SandboxProviderKind::Daytona => roostbot_sandbox::sandbox_workspace_path(
-            &roostbot_sandbox::daytona_root_from_env(),
+        SandboxProviderKind::Daytona => roostbot_ports::sandbox::sandbox_workspace_path(
+            &roostbot_core::flags::daytona_root_from_env(),
             host_root,
         ),
         // docker 的 bind mount 与（未实现的）e2b/ssh 都按远端语义用挂载点。
@@ -503,11 +482,11 @@ mod tests {
 
     use async_trait::async_trait;
     use roostbot_core::{Env, Settings, ThreadId, WorkspaceId};
-    use roostbot_exec::{
+    use roostbot_policy::SandboxPolicy;
+    use roostbot_ports::{
         ExecError, ExecRequest, ExecResult, FileInfo, SandboxFailureKind, SandboxHandle,
         SandboxProviderKind, SandboxState,
     };
-    use roostbot_policy::SandboxPolicy;
     use roostbot_protocol::Thread;
     use roostbot_protocol::item::ThreadSettings;
 
@@ -628,7 +607,7 @@ mod tests {
         }
 
         fn classify_error(&self, err: &ExecError) -> SandboxFailureKind {
-            roostbot_exec::classify_exec_error(err)
+            roostbot_ports::classify_exec_error(err)
         }
 
         async fn exec_server(
@@ -780,7 +759,7 @@ mod tests {
         }
 
         fn classify_error(&self, err: &ExecError) -> SandboxFailureKind {
-            roostbot_exec::classify_exec_error(err)
+            roostbot_ports::classify_exec_error(err)
         }
 
         async fn exec_server(

@@ -21,11 +21,11 @@ use roostbot_agent::sink::AgentSink;
 use roostbot_agent::tool::ToolRegistry;
 use roostbot_compaction::{CompressionHook, ModelCompactor, TokenBudget};
 use roostbot_core::{RunId, ThreadId, TurnId, Usage, WorkspaceId};
+use roostbot_history::ProjectionPolicy;
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
 use roostbot_protocol::{Notification, Turn, TurnStatus};
 use roostbot_store::{
-    Bot, HistoryProjection, NewThreadEvent, ProjectionPolicy, ThreadEvent, ThreadEventKind,
-    ThreadStore, UserCenterStore,
+    Bot, NewThreadEvent, ThreadEvent, ThreadEventKind, ThreadStore, UserCenterStore,
 };
 use roostbot_tools::{
     EXECUTE_CODE_TOOL, ExecuteCode, FileSystem, MAX_TIMEOUT_S as CODE_MAX_TIMEOUT_S, RunCommand,
@@ -88,6 +88,24 @@ impl AgentSink for HubSink {
 }
 
 /// 哪些通知携带"要落库的 item 快照"。
+/// 装配 verify 中间件（L3）：**判断在 harness，执行在数据面**。
+///
+/// `roostbot-agent` 只保留 `ScopedCheckRunner` trait 与中间件，跑 `cargo check` 的实现
+/// 在 `roostbot-coding`（数据面），由这里注入。这样"harness 在宿主上起进程"这件事
+/// 在编译期就不可表达——agent 没有 `tokio/process`。
+fn verify_middleware(root: &std::path::Path) -> Option<Arc<dyn roostbot_agent::Middleware>> {
+    use roostbot_agent::verify::{VerifyConfig, VerifyMiddleware};
+
+    let config = VerifyConfig::from_env(root.to_path_buf());
+    if !config.enabled() {
+        return None;
+    }
+    let runner = Arc::new(roostbot_coding::verify::CargoCheckRunner::new(
+        root.to_path_buf(),
+    ));
+    Some(Arc::new(VerifyMiddleware::with_runner(config, runner)))
+}
+
 fn persistable_item(notification: &Notification) -> Option<Item> {
     match notification {
         Notification::ItemStarted { item }
@@ -635,9 +653,9 @@ pub(crate) async fn load_history(
     let stored = state
         .stores
         .thread
-        .load_tail(thread_id, roostbot_store::PROJECTION_WINDOW_ITEMS)
+        .load_tail(thread_id, roostbot_history::PROJECTION_WINDOW_ITEMS)
         .await?;
-    let mut history = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
+    let mut history = roostbot_history::project(&stored.items, &ProjectionPolicy::default());
     // 图片引用 → data URL：只解析最近 N 张（`images::MAX_CONTEXT_IMAGES`），
     // 老图只留引用（前端仍可显示）。投影层不读文件，这一层负责 IO。
     if let Some(thread) = &stored.thread {
@@ -1290,7 +1308,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             // 普通工作区（笔记/文档）没有 Cargo.toml：装了也只会把"找不到
             // Cargo.toml"当失败灌给模型，所以只在 Rust 仓库根上装配。
             && root.join("Cargo.toml").is_file()
-            && let Some(verify) = roostbot_agent::from_env_middleware(root)
+            && let Some(verify) = verify_middleware(&root)
         {
             middlewares.push(verify);
         }
@@ -1376,7 +1394,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         let mut engine_tool_timeout = None;
         // 二次装配用的执行器信息（`narrow_tools` 之后才能生成 SDK）。
         let mut ptc_exec: Option<(
-            Arc<dyn roostbot_exec::ExecServer>,
+            Arc<dyn roostbot_ports::ExecServer>,
             std::path::PathBuf,
             String,
         )> = None;
@@ -1397,7 +1415,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                 code_cwd.clone(),
             ));
 
-            let exec_policy = if roostbot_sandbox::unsafe_full_access_from_env() {
+            let exec_policy = if roostbot_core::flags::unsafe_full_access_from_env() {
                 roostbot_policy::ExecPolicy::allow_all()
             } else {
                 roostbot_policy::ExecPolicy::default()
@@ -1487,14 +1505,37 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             )),
             &research_user,
         );
-        // 行情工具：`market` 能力（`ROOSTBOT_MARKET_BASE_URL`）不可用时不注册任何一条。
-        let registry =
-            roostbot_finance_tools::with_market_tools(registry, crate::market_tools::deps(&state));
+        // 领域 pack 贡献的工具（行情 / SEC / …）。
+        //
+        // 控制面**不认识任何具体 pack**：它只遍历装配根注册进来的
+        // `roostbot_agent::ToolPack`。能力门禁在 pack 内部（网关为 `None` 时整族不注册），
+        // 所以这里不需要知道 `ROOSTBOT_MARKET_BASE_URL` 是否存在。
+        // 复用本回合**已经取过**的工作区根（上面 `workspace_root`），不要再查一次库：
+        // 装配在每轮的关键路径上，多一次 `stores.workspace.get` 就是多一次往返。
+        let pack_root = workspace_root
+            .clone()
+            .unwrap_or_else(|| state.settings.data_dir.clone());
+        let pack_ctx = roostbot_agent::ToolBuildCtx {
+            user_id: &research_user,
+            workspace_id,
+            workspace_root: &pack_root,
+            // 今天没有"按 bot 启停 pack"的设置；空列表 = 不过滤（行为与搬动前一致）。
+            enabled_packs: &[],
+            capabilities: roostbot_agent::Capabilities {
+                exec: state.exec.is_some(),
+                remote_workspace: crate::sandbox::remote_workspace_authority(&state).is_some(),
+                ..roostbot_agent::Capabilities::default()
+            },
+        };
+        let registry = {
+            let mut sink = RegistrySink(registry);
+            for pack in state.tool_packs() {
+                pack.contribute(&pack_ctx, &mut sink);
+            }
+            sink.0
+        };
         // dsalpa 对齐数据源：只有配了 ginlix / FMP 才注册对应工具。
         let registry = crate::market_extra_tools::attach(registry);
-        // SEC filing：抓取层复用 `state.sec_fetcher`（无需 key），与行情能力分开门禁。
-        let registry =
-            roostbot_finance_tools::with_sec_tools(registry, crate::sec_tools::deps(&state));
         // 图表标注：工具自己从 thread 解析工作区；存储恒在（PG / 内存），不做能力门禁。
         let registry =
             roostbot_tools::with_chart_annotation_tools(registry, crate::chart_tools::deps(&state));
@@ -2084,6 +2125,17 @@ async fn turn_workspace_fs(
             tracing::warn!(%thread_id, error = ?err, "组装回合文件系统失败，本回合不注册文件工具");
             None
         }
+    }
+}
+
+/// 把 `ToolRegistry` 包成 pack 能看到的 [`roostbot_agent::ToolSink`]。
+///
+/// pack 只看到"注册一个工具"这一个方法，看不到控制面的注册表类型。
+struct RegistrySink(roostbot_agent::ToolRegistry);
+
+impl roostbot_agent::ToolSink for RegistrySink {
+    fn register(&mut self, tool: Arc<dyn roostbot_agent::Tool>) {
+        self.0.register(tool);
     }
 }
 
@@ -2905,7 +2957,7 @@ mod tests {
         assert_eq!(session_items(&store, thread_id).await, changed);
 
         // 投影：头部在最前、旧清单位于历史中的追加位置。
-        let projected = HistoryProjection::project(
+        let projected = roostbot_history::project(
             &store.load(thread_id).await.expect("读线程").items,
             &ProjectionPolicy::default(),
         );
@@ -3539,7 +3591,7 @@ mod tests {
         assert!(changed[2].contains("- 风险偏好：激进"), "{}", changed[2]);
 
         // 投影顺序：第一条 system 仍然在最前，模型看到的是追加后的最新偏好。
-        let projected = HistoryProjection::project(
+        let projected = roostbot_history::project(
             &store.load(thread_id).await.expect("读线程").items,
             &ProjectionPolicy::default(),
         );
@@ -3872,7 +3924,7 @@ mod tests {
         assert!(!after[2].contains("先问清仓位"), "旧 persona 不该再出现");
 
         // 5) 头部投影仍然是最早那条无身份的 system：身份以 in-history append 生效。
-        let projected = HistoryProjection::project(
+        let projected = roostbot_history::project(
             &store.load(thread_id).await.expect("读线程").items,
             &ProjectionPolicy::default(),
         );
@@ -4409,7 +4461,7 @@ mod tests {
             self.writes.lock().expect("锁未被毒化").clone()
         }
 
-        fn children(&self, dir: &str) -> Vec<roostbot_exec::FileInfo> {
+        fn children(&self, dir: &str) -> Vec<roostbot_ports::FileInfo> {
             let prefix = format!("{}/", dir.trim_end_matches('/'));
             self.files
                 .lock()
@@ -4420,7 +4472,7 @@ mod tests {
                     if rest.contains('/') {
                         return None;
                     }
-                    Some(roostbot_exec::FileInfo {
+                    Some(roostbot_ports::FileInfo {
                         path: path.clone(),
                         size: 0,
                         is_dir: false,
@@ -4431,12 +4483,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl roostbot_exec::ExecServer for RecordingSandboxExec {
+    impl roostbot_ports::ExecServer for RecordingSandboxExec {
         async fn exec(
             &self,
-            _request: roostbot_exec::ExecRequest,
-        ) -> Result<roostbot_exec::ExecResult, roostbot_exec::ExecError> {
-            Err(roostbot_exec::ExecError::Unavailable(
+            _request: roostbot_ports::ExecRequest,
+        ) -> Result<roostbot_ports::ExecResult, roostbot_ports::ExecError> {
+            Err(roostbot_ports::ExecError::Unavailable(
                 "测试不执行命令".to_owned(),
             ))
         }
@@ -4445,13 +4497,13 @@ mod tests {
             &self,
             path: &str,
             _policy: &roostbot_policy::SandboxPolicy,
-        ) -> Result<String, roostbot_exec::ExecError> {
+        ) -> Result<String, roostbot_ports::ExecError> {
             self.files
                 .lock()
                 .expect("锁未被毒化")
                 .get(path)
                 .cloned()
-                .ok_or_else(|| roostbot_exec::ExecError::Unavailable(format!("沙箱里没有 {path}")))
+                .ok_or_else(|| roostbot_ports::ExecError::Unavailable(format!("沙箱里没有 {path}")))
         }
 
         async fn write_file(
@@ -4459,7 +4511,7 @@ mod tests {
             path: &str,
             contents: &str,
             _policy: &roostbot_policy::SandboxPolicy,
-        ) -> Result<(), roostbot_exec::ExecError> {
+        ) -> Result<(), roostbot_ports::ExecError> {
             self.writes
                 .lock()
                 .expect("锁未被毒化")
@@ -4474,7 +4526,7 @@ mod tests {
         async fn list(
             &self,
             path: &str,
-        ) -> Result<Vec<roostbot_exec::FileInfo>, roostbot_exec::ExecError> {
+        ) -> Result<Vec<roostbot_ports::FileInfo>, roostbot_ports::ExecError> {
             Ok(self.children(path))
         }
     }
@@ -4486,81 +4538,81 @@ mod tests {
     }
 
     #[async_trait]
-    impl roostbot_exec::SandboxProvider for DaytonaTestProvider {
-        fn kind(&self) -> roostbot_exec::SandboxProviderKind {
-            roostbot_exec::SandboxProviderKind::Daytona
+    impl roostbot_ports::SandboxProvider for DaytonaTestProvider {
+        fn kind(&self) -> roostbot_ports::SandboxProviderKind {
+            roostbot_ports::SandboxProviderKind::Daytona
         }
 
-        fn handle_for(&self, workspace_id: &str) -> roostbot_exec::SandboxHandle {
-            roostbot_exec::SandboxHandle::new(format!("fake-daytona-{workspace_id}"), self.kind())
+        fn handle_for(&self, workspace_id: &str) -> roostbot_ports::SandboxHandle {
+            roostbot_ports::SandboxHandle::new(format!("fake-daytona-{workspace_id}"), self.kind())
         }
 
         async fn create(
             &self,
-            spec: roostbot_exec::SandboxSpec,
-        ) -> Result<roostbot_exec::SandboxHandle, roostbot_exec::ExecError> {
+            spec: roostbot_ports::SandboxSpec,
+        ) -> Result<roostbot_ports::SandboxHandle, roostbot_ports::ExecError> {
             Ok(self.handle_for(&spec.workspace_id))
         }
 
         async fn state(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<roostbot_exec::SandboxState, roostbot_exec::ExecError> {
-            Ok(roostbot_exec::SandboxState::Ready)
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<roostbot_ports::SandboxState, roostbot_ports::ExecError> {
+            Ok(roostbot_ports::SandboxState::Ready)
         }
 
         async fn stop(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<(), roostbot_exec::ExecError> {
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<(), roostbot_ports::ExecError> {
             Ok(())
         }
 
         async fn archive(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<(), roostbot_exec::ExecError> {
-            Err(roostbot_exec::ExecError::Unavailable(
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<(), roostbot_ports::ExecError> {
+            Err(roostbot_ports::ExecError::Unavailable(
                 "测试不归档".to_owned(),
             ))
         }
 
         async fn remove(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<(), roostbot_exec::ExecError> {
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<(), roostbot_ports::ExecError> {
             Ok(())
         }
 
         async fn set_auto_stop(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
+            _handle: &roostbot_ports::SandboxHandle,
             _minutes: u32,
-        ) -> Result<(), roostbot_exec::ExecError> {
-            Err(roostbot_exec::ExecError::Unavailable(
+        ) -> Result<(), roostbot_ports::ExecError> {
+            Err(roostbot_ports::ExecError::Unavailable(
                 "测试不设 idle".to_owned(),
             ))
         }
 
         async fn metadata(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<serde_json::Value, roostbot_exec::ExecError> {
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<serde_json::Value, roostbot_ports::ExecError> {
             Ok(serde_json::json!({ "provider": "fake-daytona" }))
         }
 
         fn classify_error(
             &self,
-            err: &roostbot_exec::ExecError,
-        ) -> roostbot_exec::SandboxFailureKind {
-            roostbot_exec::classify_exec_error(err)
+            err: &roostbot_ports::ExecError,
+        ) -> roostbot_ports::SandboxFailureKind {
+            roostbot_ports::classify_exec_error(err)
         }
 
         async fn exec_server(
             &self,
-            _handle: &roostbot_exec::SandboxHandle,
-        ) -> Result<Arc<dyn roostbot_exec::ExecServer>, roostbot_exec::ExecError> {
-            Ok(Arc::clone(&self.exec) as Arc<dyn roostbot_exec::ExecServer>)
+            _handle: &roostbot_ports::SandboxHandle,
+        ) -> Result<Arc<dyn roostbot_ports::ExecServer>, roostbot_ports::ExecError> {
+            Ok(Arc::clone(&self.exec) as Arc<dyn roostbot_ports::ExecServer>)
         }
     }
 

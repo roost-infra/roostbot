@@ -11,18 +11,20 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use roostbot_finance_tools::{SecGateway, SecGatewayError, SecToolsDeps};
+use roostbot_ports::sec::{SecGateway, SecGatewayError};
 use serde_json::Value;
 
 use crate::sec_fetch::{SecFetchError, SecFetcher};
 use crate::state::AppState;
 
-/// 装配依赖：始终有 SEC 抓取能力。
+/// SEC 端口实现：始终有抓取能力（`state.sec_fetcher` 恒存在）。
+///
+/// 装配根用它构造 `roostbot_finance_tools::pack::FinanceToolPack`。
 #[must_use]
-pub fn deps(state: &AppState) -> SecToolsDeps {
-    SecToolsDeps::enabled(Arc::new(FetcherSecGateway {
+pub fn gateway(state: &AppState) -> Arc<dyn SecGateway> {
+    Arc::new(FetcherSecGateway {
         fetcher: Arc::clone(&state.sec_fetcher),
-    }))
+    })
 }
 
 /// 用既有 [`SecFetcher`] 实现工具层的窄端口。

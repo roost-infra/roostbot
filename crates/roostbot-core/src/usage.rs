@@ -131,10 +131,9 @@ impl ModelUsage {
 
     #[must_use]
     pub const fn total(&self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.output_tokens)
-            .saturating_add(self.cache_read_tokens)
-            .saturating_add(self.cache_write_tokens)
+        // `input_tokens` **已含**命中/写入缓存的输入（见 [`Usage::cache_hit_ratio`] 的口径），
+        // 所以这里只能加 output——再加 cache 就是把同一批 token 数两遍。
+        self.input_tokens.saturating_add(self.output_tokens)
     }
 
     /// 可计费 token：估算值不参与计费。
@@ -153,10 +152,9 @@ fn is_zero<T: PartialEq + Default>(value: &T) -> bool {
 impl Usage {
     #[must_use]
     pub const fn total(&self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.output_tokens)
-            .saturating_add(self.cache_read_tokens)
-            .saturating_add(self.cache_write_tokens)
+        // `input_tokens` **已含**命中/写入缓存的输入（见 [`Usage::cache_hit_ratio`] 的口径），
+        // 所以这里只能加 output——再加 cache 就是把同一批 token 数两遍。
+        self.input_tokens.saturating_add(self.output_tokens)
     }
 
     /// 可计费 token：估算值不参与计费。

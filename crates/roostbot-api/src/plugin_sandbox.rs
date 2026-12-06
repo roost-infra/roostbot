@@ -21,8 +21,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use roostbot_exec::{ExecError, ExecRequest, ExecResult, ExecServer};
 use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{ExecError, ExecRequest, ExecResult, ExecServer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1677,7 +1677,7 @@ sys.stdout.write("\n__ROOSTBOT_TOOLS__" + json.dumps(payload, ensure_ascii=False
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roostbot_exec::{ExecError, ExecResult, FileInfo};
+    use roostbot_ports::{ExecError, ExecResult, FileInfo};
     use std::sync::Mutex;
 
     /// 假沙箱：记录每条命令，按"命令里出现的关键字"给出预设结果。

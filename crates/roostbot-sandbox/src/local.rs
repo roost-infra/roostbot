@@ -12,11 +12,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use roostbot_exec::{
+use roostbot_policy::{Decision, ExecPolicy, SandboxPolicy};
+use roostbot_ports::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
     SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
 };
-use roostbot_policy::{Decision, ExecPolicy, SandboxPolicy};
 use serde_json::Value;
 
 /// 没有显式 `PATH` 时给子进程的兜底值。
@@ -39,20 +39,9 @@ fn default_path() -> String {
     format!("{}:{DEFAULT_PATH}", user_bin.display())
 }
 
-/// `ROOSTBOT_ALLOW_LOCAL_EXEC=1` 是否生效。
-///
-/// 这是**本地执行面**的唯一开关（`LocalProvider::from_env` 与审批层共用同一份
-/// 判定）：只有显式打开时，本地执行才算"配置好的执行面"；审批层据此决定要不要
-/// 把 `run_command` / `execute_code` 加回守卫名单（本地命令没有隔离边界）。
-#[must_use]
-pub fn allow_local_exec_from_env() -> bool {
-    matches!(
-        std::env::var("ROOSTBOT_ALLOW_LOCAL_EXEC")
-            .ok()
-            .map(|value| value.trim().to_ascii_lowercase()),
-        Some(ref value) if matches!(value.as_str(), "1" | "true" | "yes")
-    )
-}
+// 保留 `roostbot_sandbox::local::allow_local_exec_from_env` 这个旧路径：
+// 实现搬到了 core（控制面也要问同一个问题），但模块路径是既有调用方可见的 API。
+pub use roostbot_core::flags::allow_local_exec_from_env;
 
 fn denied(message: impl Into<String>) -> ExecError {
     ExecError::Denied(message.into())
@@ -131,7 +120,7 @@ impl SandboxProvider for LocalProvider {
 
     /// 预览：宿主上没有端口映射，`http://127.0.0.1:<port>` 是**用户自己的**进程，
     /// 不是沙箱的。显式返回 `None` → HTTP 501。
-    fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_exec::PreviewProvider>> {
+    fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_ports::PreviewProvider>> {
         None
     }
 

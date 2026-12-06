@@ -6,12 +6,14 @@
 pub mod action;
 pub mod clock;
 pub mod error;
+pub mod flags;
 pub mod hash;
 pub mod id;
 pub mod integrations;
 pub mod mcp;
 pub mod opaque;
 pub mod page;
+pub mod paths;
 pub mod settings;
 pub mod subagent;
 pub mod text;

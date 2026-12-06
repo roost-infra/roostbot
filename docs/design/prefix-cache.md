@@ -37,12 +37,46 @@
 | 无 system prompt 抖动 | ✅ `request.system` 恒为 `None`；技能清单作为**一条消息**追加 | 稳定 |
 | 消息只追加 | ✅ 回合内 `ctx.messages` 只 push | 稳定 |
 | 技能清单不含时间戳 | ✅ T7a 明确要求 | 稳定 |
-| **每步重新抓工具表** | ⚠️ engine 每步 `self.tools.surface()` | 回合内若注册表变动 → 该步起全部失效 |
+| 每步工具表快照 | ✅ `ToolRegistry::surface()` 缓存 + 代际号校验（注册/注销才失效） | 回合内工具集不变时零成本；并发改动不会把旧表写回缓存 |
 | **`run_command` 依赖沙箱"活着"** | ⚠️ 回合开始按 `turn_exec` 可用性决定注册 | 沙箱状态翻转 → 跨回合工具表变化 |
 | **工作区级工具面裁剪 / `compact`** | ✅ 回合装配时读一次配置（`tool_surface::apply`，ADR 0032） | 改配置 = 下一回合起新 prefix；回合内不变 |
 | **压缩每步都可能跑** | ⚠️ engine 每步 `compression.compress()` | 回合中途压缩 = 头被改写，后续步骤全冷 |
-| **命中率只有回合级汇总** | ⚠️ 只有 `Usage.cache_read_tokens` 的总和 | 无法定位"哪一步掉了" |
+| 命中率观测 | ✅ 每次调用一条 `model step` 日志 + `model_prefix_cache_hit_ratio{model}` 指标 | 能定位"哪一步掉的"，也能进 Grafana 告警 |
 | **没有 series 概念** | ❌ | 无法解释"为什么这回合掉到 40%" |
+
+## provider 侧：缓存到底怎么开
+
+前缀稳定性只是**前提**，provider 那边还得有缓存可用。两条路径的机制不同：
+
+| provider | 机制 | 我们的动作 | 开关 |
+|---|---|---|---|
+| OpenAI 兼容（含 DeepSeek） | 服务端**自动**按前缀命中 | 额外带 `prompt_cache_key`（改善**路由亲和**：同前缀 → 同机器） | `ROOSTBOT_OPENAI_PROMPT_CACHE_KEY`（默认开） |
+| Anthropic | **必须显式** `cache_control` 断点，不打点永不命中 | 打 3 个断点：system（块数组）/ 最后一个工具 / 消息尾；合并 `extra` 后裁到 ≤4 | `ROOSTBOT_ANTHROPIC_PROMPT_CACHE`（默认开） |
+
+`prompt_cache_key` 的值是**前缀指纹**而不是会话 id：
+
+```
+sha256(model \0 system \0 tools)[..8]   // 16 个 hex
+```
+
+理由：缓存命中的是同一段前缀。用 thread_id 会把"同 system+tools 的不同线程"打散到
+不同机器上，反而降低命中率；把消息历史算进去则每回合换键，亲和直接失效。
+
+**严格网关兼容**：个别网关拒绝未知字段（400）。适配器在**首次被拒**时去掉该字段重试
+一次并永久降级（本进程不再发），日志里会有一条 WARN——不需要人工介入，代价只是那一
+次的路由亲和。
+
+## 实测基线（2026-12-06，DeepSeek `deepseek-chat`）
+
+system + 工具表约 18k token：
+
+| 回合 | input | cache_read | 命中率 |
+|---|---|---|---|
+| 1（新前缀） | 18,099 | 896 | 4.95% |
+| 2 | 18,099 | 17,920 | **99.01%** |
+| 3 | 18,099 | 17,920 | **99.01%** |
+
+新前缀第一回合就有零星命中：DeepSeek 的缓存是**内容寻址、跨线程**的。
 
 ## 要做的五件事（T8）
 

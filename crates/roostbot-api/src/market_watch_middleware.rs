@@ -14,7 +14,7 @@ use roostbot_agent::message::Message;
 use roostbot_agent::middleware::{Flow, Middleware, TurnCtx};
 use roostbot_agent::model::ModelRequest;
 use roostbot_core::ThreadId;
-use roostbot_finance_tools::{MarketKind, MarketRequest};
+use roostbot_ports::market::{MarketKind, MarketRequest};
 
 use crate::state::AppState;
 
@@ -67,7 +67,7 @@ impl Middleware for MarketWatchMiddleware {
             Ok(symbols) if !symbols.is_empty() => symbols,
             _ => return Flow::Continue,
         };
-        let Some(gateway) = crate::market_tools::deps(&self.state).gateway() else {
+        let Some(gateway) = crate::market_tools::gateway(&self.state) else {
             return Flow::Continue;
         };
         let Ok(reply) = gateway

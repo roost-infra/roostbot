@@ -33,11 +33,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use roostbot_exec::{
+use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
     SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
 };
-use roostbot_policy::SandboxPolicy;
 use roostbot_telemetry::Telemetry;
 use tracing::Instrument;
 
@@ -139,27 +139,27 @@ impl SandboxProvider for ObservedProvider {
         self.inner.handle_for(workspace_id)
     }
 
-    fn preview(&self) -> Option<Arc<dyn roostbot_exec::PreviewProvider>> {
+    fn preview(&self) -> Option<Arc<dyn roostbot_ports::PreviewProvider>> {
         self.inner.preview()
     }
 
-    fn file_transfer(&self) -> Option<Arc<dyn roostbot_exec::FileTransferProvider>> {
+    fn file_transfer(&self) -> Option<Arc<dyn roostbot_ports::FileTransferProvider>> {
         self.inner.file_transfer()
     }
 
-    fn sessions(&self) -> Option<Arc<dyn roostbot_exec::SessionProvider>> {
+    fn sessions(&self) -> Option<Arc<dyn roostbot_ports::SessionProvider>> {
         self.inner.sessions()
     }
 
-    fn env_update(&self) -> Option<Arc<dyn roostbot_exec::EnvProvider>> {
+    fn env_update(&self) -> Option<Arc<dyn roostbot_ports::EnvProvider>> {
         self.inner.env_update()
     }
 
-    fn metrics(&self) -> Option<Arc<dyn roostbot_exec::MetricsProvider>> {
+    fn metrics(&self) -> Option<Arc<dyn roostbot_ports::MetricsProvider>> {
         self.inner.metrics()
     }
 
-    fn recovery(&self) -> Option<Arc<dyn roostbot_exec::RecoveryProvider>> {
+    fn recovery(&self) -> Option<Arc<dyn roostbot_ports::RecoveryProvider>> {
         self.inner.recovery()
     }
 

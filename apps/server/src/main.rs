@@ -10,7 +10,7 @@ use anyhow::Context;
 use roostbot_api::{AppState, V2SecretBox};
 use roostbot_core::{Integrations, Settings};
 use roostbot_sandbox::{ProviderRegistry, SandboxSettings};
-use roostbot_telemetry::{TelemetryConfig, TelemetryGuard};
+use roostbot_telemetry_otlp::{TelemetryConfig, TelemetryGuard};
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -75,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // telemetry 必须在任何指标打点与 subscribers 之前初始化：
     // 未配置（两个出口都没设）时是 no-op，不会绑端口、也不会 panic。
-    let telemetry = roostbot_telemetry::init(&TelemetryConfig::from_env("roostbot-api"))
+    let telemetry = roostbot_telemetry_otlp::init(&TelemetryConfig::from_env("roostbot-api"))
         .context("初始化 telemetry 失败")?;
     init_tracing(&settings.log_filter, &telemetry);
 
@@ -148,7 +148,10 @@ async fn main() -> anyhow::Result<()> {
         .with_frames(frames)
         .with_secret_box(Arc::new(secrets))
         .with_config_integrations(Arc::new(integrations))
-        .with_catalog(catalog);
+        .with_catalog(catalog)
+        // 真实模型工厂由装配根注入：控制面的默认是"明确失败"，
+        // 漏注入会在第一次构造模型时立刻报错，而不是静默退化成某个假模型。
+        .with_model_factory(roostbot_assembly::provider_model_factory());
     if let Some(issuer) = gateway {
         builder = builder.with_grant_issuer(Arc::new(issuer));
     }
@@ -206,6 +209,9 @@ async fn main() -> anyhow::Result<()> {
         stream.start();
     }
     state.market_stream = market_stream;
+    // 领域 pack 必须在**任何可能起回合的启动逻辑之前**装配（下面的崩溃恢复与
+    // `wake_ready_now` 都会为续跑起回合，它们建工具面时读 `state.tool_packs()`）。
+    roostbot_assembly::install_tool_packs(&state);
     // 崩溃恢复（issue #55）：进程在回合中途死掉留下的 `running` 行，靠租约判定
     // 谁有资格收口。启动时先扫一次，让"重启后线程立刻能起回合"；之后由 worker 的
     // `run_reaper` 每 60 秒扫一次（数据库是唯一调度器，多副本重复扫是幂等的）。
@@ -256,7 +262,14 @@ async fn main() -> anyhow::Result<()> {
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);
-    let app = roostbot_api::router(state);
+    // 指标层在装配根挂：它是 D 面（axum RED 中间件），控制面不该依赖导出器。
+    // `Router::layer` 只包已匹配的路由，所以中间件一定拿得到 `MatchedPath`
+    // （route 模板）；未匹配的 404 不进这里，不产生 label 基数。
+    let telemetry_handle = state.telemetry.clone();
+    let app = roostbot_api::router(state).layer(axum::middleware::from_fn_with_state(
+        telemetry_handle,
+        roostbot_telemetry_otlp::http::track,
+    ));
 
     let addr: SocketAddr = settings
         .addr
@@ -285,7 +298,7 @@ async fn main() -> anyhow::Result<()> {
 ///
 /// 实现在 `roostbot-telemetry`：未配置 trace 时与原来的 `fmt().json()` 等价。
 fn init_tracing(filter: &str, telemetry: &TelemetryGuard) {
-    roostbot_telemetry::init_tracing(filter, telemetry);
+    roostbot_telemetry_otlp::init_tracing(filter, telemetry);
 }
 
 /// Ctrl-C 或 SIGTERM 时开始优雅关停：停止接受新连接，等在途请求结束。

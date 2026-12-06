@@ -36,7 +36,7 @@ use roostbot_db::{
     NewSandboxRun, RunSettlementRepo, RunSettlementRow, SandboxRunRepo, SandboxRunRow,
 };
 use roostbot_store::ApprovalStore;
-use roostbot_telemetry::TelemetryConfig;
+use roostbot_telemetry_otlp::TelemetryConfig;
 use tracing::Instrument;
 
 const LEASE: TimeDelta = TimeDelta::seconds(60);
@@ -120,7 +120,7 @@ async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     let settings = Settings::from_env().context("读取配置失败")?;
     // 与 API 同一套 no-op 语义；worker 的指标端口是 9093（见 observability.md）。
-    let telemetry = roostbot_telemetry::init(&TelemetryConfig::from_env("roostbot-worker"))
+    let telemetry = roostbot_telemetry_otlp::init(&TelemetryConfig::from_env("roostbot-worker"))
         .context("初始化 telemetry 失败")?;
     init_tracing(&settings.log_filter, &telemetry);
     // 与 API 同一套失败语义：非 dev 缺 `ROOSTBOT_VAULT_KEY` → 启动失败。
@@ -151,14 +151,27 @@ async fn main() -> anyhow::Result<()> {
     // 自动化触发不能自己复制一份准入 / 落库逻辑。
     let mut builder = AppState::builder(settings.clone(), Some(pool.clone()))
         .with_telemetry(telemetry.telemetry())
-        .with_secret_box(Arc::new(secrets));
+        .with_secret_box(Arc::new(secrets))
+        // 与 server 一致：真实模型工厂由装配根注入（worker 也起回合）。
+        .with_model_factory(roostbot_assembly::provider_model_factory());
     // #231：配置了 Console 才启用 release / 沙箱上报 / charge；未配置保持惰性。
     let billing = ConsoleClient::from_env().context("读取 Console 计费配置失败")?;
     if billing.is_configured() {
         builder = builder.with_billing_backend(Arc::new(billing));
     }
     builder = with_gateway(builder, gateway);
+    // 沙箱 / 桌面：装配根注入（与 `apps/server` 同一套；原来靠 api 里的
+    // `SandboxChoice::FromEnv` 兜底，那个兜底已经删掉——控制面不构造实现）。
+    if let Some(provider) = roostbot_assembly::sandbox_provider() {
+        builder = builder.with_sandbox_provider(provider);
+    }
+    if let Some(runtime) = roostbot_assembly::desktop_runtime() {
+        builder = builder.with_desktop_runtime(runtime);
+    }
     let state = builder.build();
+    // pack 装配是**建状态之后的第一件事**：后面的 job 播种、自动化触发都可能起回合，
+    // 而回合的工具面按 `state.tool_packs()` 建。与 `apps/server` 共用同一份装配。
+    roostbot_assembly::install_tool_packs(&state);
     // jobs / approvals / inbox / 连接池的 15s 采样（worker 也开：两个进程各报一份，
     // 进程级 gauge 本来就该按实例区分）。
     roostbot_api::telemetry_sampler::spawn(&state);
@@ -1203,8 +1216,8 @@ async fn reschedule_billing(
 }
 
 /// JSON 日志 + 可选 OTel 层（实现与 API 共用 `roostbot-telemetry`）。
-fn init_tracing(filter: &str, telemetry: &roostbot_telemetry::TelemetryGuard) {
-    roostbot_telemetry::init_tracing(filter, telemetry);
+fn init_tracing(filter: &str, telemetry: &roostbot_telemetry_otlp::TelemetryGuard) {
+    roostbot_telemetry_otlp::init_tracing(filter, telemetry);
 }
 
 #[cfg(test)]

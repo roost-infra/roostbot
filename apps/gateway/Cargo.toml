@@ -25,7 +25,7 @@ roostbot-policy = { workspace = true }
 roostbot-vault = { workspace = true }
 roostbot-grant = { workspace = true }
 # 指标 / trace / 日志初始化（与 api、worker 共用同一套；未配置 = no-op）。
-roostbot-telemetry = { workspace = true }
+roostbot-telemetry-otlp = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

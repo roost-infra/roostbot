@@ -121,7 +121,7 @@ pub struct GatewayState {
     pub signer: GrantSigner,
     pub config: Arc<GatewayConfig>,
     /// 指标句柄（未配置 telemetry 时是 no-op）。RED 中间件与内部 span 共用。
-    pub telemetry: roostbot_telemetry::Telemetry,
+    pub telemetry: roostbot_telemetry_otlp::Telemetry,
 }
 
 impl std::fmt::Debug for GatewayState {

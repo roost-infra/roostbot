@@ -233,7 +233,7 @@ pub fn evict_large_result(
         return output;
     };
     // **`preview` 也要换**：`ItemKind::ToolResult` 只持久化 `preview`，
-    // `HistoryProjection` 回放历史时用的也是它。只改 `content` 的话，下一回合
+    // `roostbot_history::project` 回放历史时用的也是它。只改 `content` 的话，下一回合
     // 的模型只看得到原始 200 字预览，路径丢了 —— 全文就再也取不回来了。
     output.preview = evicted_preview(&spilled);
     output.content = evicted_notice(&spilled, &output.content);

@@ -23,14 +23,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use roostbot_exec::{
+use roostbot_policy::SandboxPolicy;
+use roostbot_ports::{
     EnvProvider, EnvUpdate, ExecError, ExecRequest, ExecResult, ExecServer, FileInfo,
     FileTransferProvider, MetricsProvider, RecoveryProvider, SandboxFailureKind, SandboxHandle,
     SandboxMetrics, SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState,
     SessionCommand, SessionLogs, SessionProvider, classify_exec_error, map_workspace_path,
     sandbox_join,
 };
-use roostbot_policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -244,33 +244,7 @@ async fn write_asset_sync_cache(
         .await
 }
 
-/// 宿主工作区根在沙箱里的路径：`<root>/<目录名>`。
-///
-/// 一个工作区一台沙箱（`roostbot-ws-<id>`），所以目录名不会在沙箱里撞车。
-/// 目录名只保留可安全放进路径的字符，其余替换成 `_`。
-#[must_use]
-pub fn sandbox_workspace_path(root: &str, host_root: &Path) -> String {
-    let raw = host_root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let dir: String = raw
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let dir = if dir.is_empty() || dir == "." || dir == ".." {
-        "workspace".to_owned()
-    } else {
-        dir
-    };
-    sandbox_join(root, &dir)
-}
+pub use roostbot_ports::sandbox::sandbox_workspace_path;
 
 /// toolbox exec 的默认超时是 10 秒（`ExecuteRequest.timeout` 的说明，见
 /// `daytona_toolbox_api_client/models/execute_request.py:35`），我们自己按请求给。
@@ -1997,7 +1971,7 @@ impl SandboxProvider for DaytonaProvider {
     /// `docs/design/sandbox-providers.md` §5 明确不迁的能力（没有 Rust 端点抄写目标、
     /// 也没有前端 iframe 契约）。返回 `None` → HTTP 501 `preview_unsupported`，
     /// 而不是拼一个 `https://<port>-<id>.proxy.daytona.work` 猜出来的地址。
-    fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_exec::PreviewProvider>> {
+    fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_ports::PreviewProvider>> {
         None
     }
 

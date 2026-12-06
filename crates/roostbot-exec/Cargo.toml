@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# 契约（trait + 值类型）在端口 crate；本 crate 只放实现。
+roostbot-ports = { workspace = true }
 roostbot-policy = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }

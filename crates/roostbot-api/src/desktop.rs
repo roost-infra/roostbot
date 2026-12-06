@@ -39,8 +39,8 @@ use chrono::{DateTime, Utc};
 use ring::rand::{SecureRandom, SystemRandom};
 use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolSpec};
 use roostbot_core::{ComputerId, WorkspaceId};
-use roostbot_exec::SandboxHandle;
-use roostbot_sandbox::{DesktopError, DesktopInput, DesktopRuntime, MouseButton};
+use roostbot_ports::SandboxHandle;
+use roostbot_ports::desktop::{DesktopError, DesktopInput, DesktopRuntime, MouseButton};
 use roostbot_store::{
     CONTROL_IDLE_TIMEOUT, ComputerRecord, ComputerStatus, DESKTOP_HISTORY_LIMIT, DesktopRole,
     DesktopSession, NewDesktopSession, StoreError, TICKET_BYTES, TICKET_TTL,
@@ -1442,12 +1442,12 @@ impl Tool for HumanControlGuard {
     }
 }
 
-fn sandbox_kind(kind: roostbot_store::ComputerKind) -> roostbot_exec::SandboxProviderKind {
+fn sandbox_kind(kind: roostbot_store::ComputerKind) -> roostbot_ports::SandboxProviderKind {
     match kind {
-        roostbot_store::ComputerKind::Docker => roostbot_exec::SandboxProviderKind::Docker,
-        roostbot_store::ComputerKind::Daytona => roostbot_exec::SandboxProviderKind::Daytona,
-        roostbot_store::ComputerKind::E2b => roostbot_exec::SandboxProviderKind::E2b,
-        roostbot_store::ComputerKind::Ssh => roostbot_exec::SandboxProviderKind::Ssh,
+        roostbot_store::ComputerKind::Docker => roostbot_ports::SandboxProviderKind::Docker,
+        roostbot_store::ComputerKind::Daytona => roostbot_ports::SandboxProviderKind::Daytona,
+        roostbot_store::ComputerKind::E2b => roostbot_ports::SandboxProviderKind::E2b,
+        roostbot_store::ComputerKind::Ssh => roostbot_ports::SandboxProviderKind::Ssh,
     }
 }
 
@@ -1485,8 +1485,8 @@ pub(crate) mod test_support {
 
     use async_trait::async_trait;
     use roostbot_core::{ComputerId, Env, Settings};
-    use roostbot_exec::SandboxHandle;
-    use roostbot_sandbox::{DesktopError, DesktopRuntime, DesktopStatus};
+    use roostbot_ports::SandboxHandle;
+    use roostbot_ports::desktop::{DesktopError, DesktopRuntime, DesktopStatus};
     use roostbot_store::{
         ComputerKind, ComputerStatus, ComputerStore, MemoryComputerStore, NewComputer, ResourceTier,
     };
@@ -1571,7 +1571,7 @@ pub(crate) mod test_support {
         pub screenshot_calls: AtomicUsize,
         pub input_calls: AtomicUsize,
         /// 按到达顺序记录输入（断言 gate 之后的注入形状）。
-        pub inputs: std::sync::Mutex<Vec<roostbot_sandbox::DesktopInput>>,
+        pub inputs: std::sync::Mutex<Vec<roostbot_ports::desktop::DesktopInput>>,
         /// 置 true 时所有方法都回 Unavailable（模拟 docker / local）。
         pub unavailable: bool,
     }
@@ -1600,7 +1600,7 @@ pub(crate) mod test_support {
             self.input_calls.load(Ordering::SeqCst)
         }
 
-        pub fn inputs(&self) -> Vec<roostbot_sandbox::DesktopInput> {
+        pub fn inputs(&self) -> Vec<roostbot_ports::desktop::DesktopInput> {
             self.inputs.lock().expect("输入记录锁未被毒化").clone()
         }
     }
@@ -1638,7 +1638,7 @@ pub(crate) mod test_support {
         async fn input(
             &self,
             _handle: &SandboxHandle,
-            input: &roostbot_sandbox::DesktopInput,
+            input: &roostbot_ports::desktop::DesktopInput,
         ) -> Result<(), DesktopError> {
             self.input_calls.fetch_add(1, Ordering::SeqCst);
             if self.unavailable {

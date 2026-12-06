@@ -7,10 +7,6 @@
 //! 镜像内容与 CI 见 issue #96 / `deploy/sandbox/`；本模块只做"名字与资源"的纯逻辑，
 //! 不发 HTTP。
 
-use std::fmt;
-use std::str::FromStr;
-
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// 快照名前缀。
@@ -18,89 +14,18 @@ pub const SNAPSHOT_PREFIX: &str = "roostbot";
 /// 快照名里保留的 hash 字符数。
 pub const SNAPSHOT_HASH_LEN: usize = 12;
 
-/// 资源档位。hosted Daytona 的 CPU/内存只能在 snapshot 里定，所以一档一份快照。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum SandboxTier {
-    /// 默认：适合大多数 PTC / 文件任务。
-    #[default]
-    Standard,
-    /// 性能档：更大的数据栈 / 浏览器并发。
-    Performance,
-    /// 最大档：重计算或桌面。
-    Max,
-}
+// 资源档位与它的字面量已在 `roostbot-ports::sandbox`（控制面要按档位算资源，
+// 不该依赖沙箱实现）。
+pub use roostbot_ports::sandbox::{SandboxTier, TierResources};
 
-/// 一档的默认资源。`disk_gb` 用于 snapshot recipe 的磁盘配额；create 请求不传
-/// disk（Daytona hosted 的 create body 没有这个字段，见 `create_body`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierResources {
-    pub cpu: u16,
-    pub memory_mb: u32,
-    pub disk_gb: u32,
-}
-
-impl SandboxTier {
-    /// 全部档位（UI / 文档用）。
-    pub const ALL: [Self; 3] = [Self::Standard, Self::Performance, Self::Max];
-
-    /// 稳定字符串（env / snapshot 名 / JSON）。
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Performance => "performance",
-            Self::Max => "max",
-        }
-    }
-
-    /// 这一档的默认资源。
-    #[must_use]
-    pub const fn resources(self) -> TierResources {
-        match self {
-            Self::Standard => TierResources {
-                cpu: 2,
-                memory_mb: 4096,
-                disk_gb: 10,
-            },
-            Self::Performance => TierResources {
-                cpu: 4,
-                memory_mb: 8192,
-                disk_gb: 20,
-            },
-            Self::Max => TierResources {
-                cpu: 8,
-                memory_mb: 16384,
-                disk_gb: 40,
-            },
-        }
-    }
-
-    /// 这一档 + recipe 的快照名：`roostbot-<tier>-<hash12>`。
-    #[must_use]
-    pub fn snapshot_name(self, identity: &str) -> String {
-        let hash: String = identity.chars().take(SNAPSHOT_HASH_LEN).collect();
-        format!("{SNAPSHOT_PREFIX}-{}-{hash}", self.as_str())
-    }
-}
-
-impl fmt::Display for SandboxTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for SandboxTier {
-    type Err = ();
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "standard" => Ok(Self::Standard),
-            "performance" => Ok(Self::Performance),
-            "max" => Ok(Self::Max),
-            _ => Err(()),
-        }
-    }
+/// 这一档 + recipe 的快照名：`roostbot-<tier>-<hash12>`。
+///
+/// 命名是**部署细节**（`SNAPSHOT_PREFIX` 与 hash 长度都在本 crate），所以它留在
+/// 这里而不是接口层：接口层只认"档位 → 资源"。
+#[must_use]
+pub fn tier_snapshot_name(tier: SandboxTier, identity: &str) -> String {
+    let hash: String = identity.chars().take(SNAPSHOT_HASH_LEN).collect();
+    format!("{SNAPSHOT_PREFIX}-{}-{hash}", tier.as_str())
 }
 
 /// 一份镜像 recipe。字段必须**完整**进 hash：漏一个就会把不同的镜像算成同一个
@@ -165,7 +90,7 @@ pub fn image_identity(recipe: &ImageRecipe) -> String {
 /// 默认 tier + v1 recipe 的快照名。
 #[must_use]
 pub fn default_snapshot_name(tier: SandboxTier) -> String {
-    tier.snapshot_name(&image_identity(&V1_RECIPE))
+    tier_snapshot_name(tier, &image_identity(&V1_RECIPE))
 }
 
 #[cfg(test)]
@@ -223,7 +148,7 @@ mod tests {
         assert!(standard.starts_with("roostbot-standard-"));
         assert_ne!(standard, default_snapshot_name(SandboxTier::Max));
         assert_eq!(
-            SandboxTier::Max.snapshot_name("abcdef0123456789"),
+            tier_snapshot_name(SandboxTier::Max, "abcdef0123456789"),
             "roostbot-max-abcdef012345"
         );
     }

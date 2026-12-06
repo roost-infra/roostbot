@@ -15,12 +15,15 @@ name = "roostbot-server"
 path = "src/main.rs"
 
 [dependencies]
+# 装配根（apps 面）：这里构造数据面实现并注入控制面。
+roostbot-assembly = { workspace = true }
+# 领域 pack 的装配（行情 / SEC 工具）：pack 自己实现 `ToolPack`，这里只负责注入网关。
 roostbot-core = { workspace = true }
 roostbot-api = { workspace = true }
 roostbot-billing = { workspace = true }
 roostbot-db = { workspace = true }
 # 可观测：OTLP trace + Prometheus 指标（未配置时 no-op）。
-roostbot-telemetry = { workspace = true }
+roostbot-telemetry-otlp = { workspace = true }
 # 启动时构造 sandbox provider 注册表（配置错就快速失败，不静默回退）。
 roostbot-sandbox = { workspace = true }
 # 行情实时推送（WS）：开关开着就构造并启动 poller；连不上 Redis 只降级。
@@ -34,6 +37,9 @@ anyhow = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# 形状契约测试断言行情/SEC 工具名（生产路径走 roostbot-assembly）。
+roostbot-finance-tools = { workspace = true }
+roostbot-history = { workspace = true }
 # 插件上传契约测试要现场打 zip / 读 export 回来的 zip。
 base64 = { workspace = true }
 zip = { workspace = true }
@@ -44,7 +50,6 @@ http-body-util = { workspace = true }
 serde_json = { workspace = true }
 roostbot-agent = { workspace = true }
 roostbot-tools = { workspace = true }
-roostbot-finance-tools = { workspace = true }
 # coding 契约测试注入假 GitHub 传输（离网）。
 roostbot-coding = { workspace = true }
 roostbot-protocol = { workspace = true }

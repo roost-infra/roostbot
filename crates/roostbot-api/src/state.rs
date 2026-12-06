@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use roostbot_agent::model::Model;
 use roostbot_core::{Integrations, Settings, WorkspaceId};
-use roostbot_exec::ExecServer;
-use roostbot_exec::sandbox::SandboxProvider;
-use roostbot_sandbox::DesktopRuntime;
+use roostbot_ports::ExecServer;
+use roostbot_ports::desktop::DesktopRuntime;
+use roostbot_ports::sandbox::SandboxProvider;
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BlobStore, BotMarketStore, BotStore,
     ChartAnnotationStore, CodeReviewStore, ComputerStore, DesktopSessionStore, DiskMemoryStore,
@@ -43,7 +43,7 @@ use crate::browser_history::BrowserHistory;
 use crate::browser_lease::ControlLease;
 use crate::browser_mcp::BrowserMcpConfig;
 use crate::cancels::Cancels;
-use crate::catalog::{FixedModelFactory, ModelCatalog, ModelFactory, ProviderModelFactory};
+use crate::catalog::{FixedModelFactory, LocalOnlyModelFactory, ModelCatalog, ModelFactory};
 use crate::gateway::GrantIssuer;
 use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
 use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
@@ -336,6 +336,9 @@ pub struct AppState {
     /// `provider.exec_server(handle)`：`ExecRequest` 里没有 workspace 字段，
     /// 一个全局执行器无法在多工作区之间路由。
     pub exec: Option<Arc<dyn ExecServer>>,
+    /// 注册进来的工具 pack（`apps/*` 装配）。控制面只认 `ToolPack` 这个 trait，
+    /// 不认识任何具体 pack 的实现 crate —— 见 `roostbot_agent::tool_pack`。
+    tool_packs: ToolPacks,
     /// 交棒命令账本（`command_jobs`）。
     ///
     /// **故意不进 [`Stores`]**：它是任务账本（批次 11 会和 computers 一起收口），
@@ -478,7 +481,7 @@ pub struct AppStateBuilder {
 /// 三态的原因：`Option` 的 `None` 同时表示"没设置"与"显式关闭"，而这两件事
 /// 在测试里必须能区分（一个要用环境变量，一个要断言 503）。
 enum SandboxChoice {
-    FromEnv,
+    /// 没有沙箱。**默认值**：装配根负责按环境构造并注入（`apps/assembly`）。
     Disabled,
     Provider(Arc<dyn SandboxProvider>),
 }
@@ -975,18 +978,14 @@ impl AppStateBuilder {
 
         // 桌面跟随沙箱来源：生产（FromEnv）按同一份配置构造，测试注入的 provider
         // 不会偷偷读环境变量。判定要在 `self.sandbox` 被移走之前做。
-        let sandbox_from_env = matches!(self.sandbox, SandboxChoice::FromEnv);
         let sandbox = match self.sandbox {
             SandboxChoice::Provider(provider) => Some(provider),
             SandboxChoice::Disabled => None,
-            SandboxChoice::FromEnv => crate::sandbox::provider_from_env(),
         };
         let desktop = match self.desktop {
             DesktopChoice::Runtime(runtime) => Some(runtime),
             DesktopChoice::Disabled => None,
-            DesktopChoice::FollowSandbox if sandbox_from_env => {
-                roostbot_sandbox::desktop_runtime_from_env()
-            }
+            // 桌面同样由装配根注入（`apps/assembly::desktop_runtime`）。
             DesktopChoice::FollowSandbox => None,
         };
         // 交棒账本只在有数据库时存在（内存模式没有"另一个进程"来收命令）。
@@ -1104,9 +1103,11 @@ impl AppStateBuilder {
             mcp_discovery: self
                 .mcp_discovery
                 .unwrap_or_else(|| Arc::new(HttpMcpDiscovery::new())),
+            // 默认只认进程内的 `local` provider（测试与本地开发）；
+            // 真实 provider 必须由装配根注入（`apps/assembly`），否则第一次构造即报错。
             model_factory: self
                 .model_factory
-                .unwrap_or_else(|| Arc::new(ProviderModelFactory)),
+                .unwrap_or_else(|| Arc::new(LocalOnlyModelFactory)),
             artifact_source,
             artifact_blobs: self
                 .artifact_blobs
@@ -1130,6 +1131,7 @@ impl AppStateBuilder {
             ptc_runs,
             failed_models: Arc::new(Mutex::new(HashSet::new())),
             telemetry: self.telemetry,
+            tool_packs: ToolPacks::default(),
         };
         // 浏览器运行时最后挂：先用 `browser: None` 的状态 clone 一份交给运行时的
         // 内层快照，再把运行时挂到外层。反过来会形成 `AppState → runtime → AppState`
@@ -1151,7 +1153,38 @@ impl AppStateBuilder {
     }
 }
 
+/// 注册进来的工具 pack 集合。
+///
+/// 用 `OnceLock` 而不是构造参数：pack 的网关实现要拿到 `AppState`（代理层转发、
+/// SEC 抓取都用它），所以只能**先建状态、再装 pack**。装配根按这个顺序调用即可。
+#[derive(Debug, Clone, Default)]
+pub struct ToolPacks(Arc<std::sync::OnceLock<Vec<Arc<dyn roostbot_agent::ToolPack>>>>);
+
+impl ToolPacks {
+    /// 注册（只允许一次；重复调用保留第一次的内容）。
+    pub fn install(&self, packs: Vec<Arc<dyn roostbot_agent::ToolPack>>) {
+        let _ = self.0.set(packs);
+    }
+
+    /// 本轮要询问的 pack。
+    #[must_use]
+    pub fn all(&self) -> &[Arc<dyn roostbot_agent::ToolPack>] {
+        self.0.get().map_or(&[], Vec::as_slice)
+    }
+}
+
 impl AppState {
+    /// 安装工具 pack（装配根调用；重复调用是 no-op）。
+    pub fn install_tool_packs(&self, packs: Vec<Arc<dyn roostbot_agent::ToolPack>>) {
+        self.tool_packs.install(packs);
+    }
+
+    /// 已安装的工具 pack。
+    #[must_use]
+    pub fn tool_packs(&self) -> &[Arc<dyn roostbot_agent::ToolPack>] {
+        self.tool_packs.all()
+    }
+
     /// 用默认存储、目录、工厂构造（生产入口）。
     #[must_use]
     pub fn new(settings: Settings, db: Option<PgPool>) -> Self {
@@ -1261,7 +1294,7 @@ impl AppState {
             secrets: None,
             subagent: None,
             insight: None,
-            sandbox: SandboxChoice::FromEnv,
+            sandbox: SandboxChoice::Disabled,
             desktop: DesktopChoice::FollowSandbox,
             browser: BrowserChoice::FromEnv,
             browser_mcp: None,

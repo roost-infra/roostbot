@@ -31,7 +31,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// 模型模式开关：`live`（默认）/ `record` / `replay`。
-pub const MODEL_MODE_ENV: &str = "ROOSTBOT_MODEL_MODE";
+pub use roostbot_agent::MODEL_MODE_ENV;
+pub use roostbot_agent::ModelMode;
 
 /// transcript 目录。默认 `contract/transcripts`（相对进程工作目录）。
 pub const TRANSCRIPT_DIR_ENV: &str = "ROOSTBOT_TRANSCRIPT_DIR";
@@ -43,38 +44,6 @@ pub const TRANSCRIPT_NAME_ENV: &str = "ROOSTBOT_TRANSCRIPT";
 pub const TRANSCRIPT_VERSION: u32 = 1;
 
 const DEFAULT_TRANSCRIPT_DIR: &str = "contract/transcripts";
-
-/// `ROOSTBOT_MODEL_MODE` 的取值。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ModelMode {
-    /// 直连 provider（默认）。
-    #[default]
-    Live,
-    /// 直连 provider，并把每次调用追加进 transcript。
-    Record,
-    /// 只读 transcript；缺一条就失败。
-    Replay,
-}
-
-impl ModelMode {
-    /// 解析环境变量值。空白 / `live` = [`Self::Live`]。
-    pub fn parse(raw: Option<&str>) -> Result<Self, ModelError> {
-        let raw = raw.map(str::trim).unwrap_or_default();
-        match raw.to_ascii_lowercase().as_str() {
-            "" | "live" => Ok(Self::Live),
-            "record" => Ok(Self::Record),
-            "replay" => Ok(Self::Replay),
-            other => Err(ModelError::Config(format!(
-                "未知的 {MODEL_MODE_ENV}={other}（可选 live / record / replay）"
-            ))),
-        }
-    }
-
-    pub fn from_env() -> Result<Self, ModelError> {
-        let raw = std::env::var(MODEL_MODE_ENV).ok();
-        Self::parse(raw.as_deref())
-    }
-}
 
 /// 一份 transcript：一条链路（回合）里的全部模型调用。
 #[derive(Debug, Clone, Serialize, Deserialize)]

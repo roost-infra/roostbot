@@ -28,7 +28,7 @@ pub fn router(state: GatewayState) -> Router {
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
             telemetry,
-            roostbot_telemetry::http::track,
+            roostbot_telemetry_otlp::http::track,
         ))
 }
 

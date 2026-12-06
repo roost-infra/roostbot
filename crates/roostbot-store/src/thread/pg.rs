@@ -869,8 +869,8 @@ mod tests {
     use roostbot_protocol::{Item, ItemKind, ItemStatus, Turn, TurnStatus};
 
     use super::*;
-    use crate::{HistoryProjection, ProjectionPolicy};
     use roostbot_core::{RunId, TurnId};
+    use roostbot_history::{ProjectionPolicy, project};
 
     fn test_thread(id: ThreadId, title: Option<&str>) -> Thread {
         Thread {
@@ -950,7 +950,7 @@ mod tests {
             &stored.items[1].kind,
             ItemKind::UserMessage { text, .. } if text == "第二句"
         ));
-        let messages = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
+        let messages = project(&stored.items, &ProjectionPolicy::default());
         assert_eq!(messages.len(), 2);
 
         // 清理：级联删掉 run / items。
