@@ -63,15 +63,62 @@
 |---|---|---|
 | `model_calls_total` | counter | `provider, model, outcome` |
 | `model_duration_seconds` | histogram | `model, kind=complete\|stream` |
-| `model_tokens_total` | counter | `model, kind=input\|output\|cache_read` |
+| `model_tokens_total` | counter | `model, kind=input\|output\|cache_read\|cache_write` |
+| `model_prefix_cache_hit_ratio` | gauge | `model` |
 | `model_ttft_seconds` | histogram | `model` |
 | `model_chunk_gap_seconds` | histogram | `model` |
 | `model_chars_total` | counter | `model` |
 | `model_retries_total` | counter | `model, reason` |
 | `model_fallbacks_total` | counter | `from, to` |
 
-`model_tokens_total{kind=cache_read} / model_tokens_total{kind=input}` = **缓存命中率**，
-和 `stream_metrics` 里的 `cache_hit_ratio` 同源，别算两遍。
+### 前缀缓存：怎么读、怎么排查
+
+**两个出口同源**，别算两遍：
+
+- `model_prefix_cache_hit_ratio{model}`（gauge，0..1）——**单次调用**的命中率，是"此刻"
+  的状态，直接告警用这个；
+- `model_tokens_total{kind="cache_read"} / {kind="input"}`——**累计**口径，看趋势。
+  累计比值掩盖"最近掉下来了"，所以别用它做告警。
+
+**口径**（有个坑，踩过）：`input_tokens` **含**命中部分。Anthropic 上报的
+`input_tokens` 不含缓存，所以在 `roostbot-providers` 的适配层就把
+`input + cache_read + cache_creation` 合成总输入；OpenAI 兼容家本来就含。
+由此：
+
+| 现象 | 含义 |
+|---|---|
+| 比值 > 1 | **口径没统一**（历史 bug：Anthropic 上出现过 1832%） |
+| 只有 `cache_write` 涨、`cache_read` 不动 | 前缀一直在变，或根本没复用 |
+| 两个都恒为 0 | provider 那边没开缓存（见下表） |
+
+**provider 差异**：
+
+| provider | 缓存怎么生效 | 报写入量 |
+|---|---|---|
+| OpenAI 兼容（含 DeepSeek） | 自动按前缀命中；我们额外带 `prompt_cache_key`（前缀指纹）改善**路由亲和** | ❌ 不报（`cache_write` 恒 0） |
+| Anthropic | **必须显式** `cache_control` 断点，否则永不命中 | ✅ 报 |
+
+开关：`ROOSTBOT_ANTHROPIC_PROMPT_CACHE`、`ROOSTBOT_OPENAI_PROMPT_CACHE_KEY`
+（都默认开，置 `0` 关）。策略读 env 在装配根（`apps/assembly`），provider 层保持纯。
+
+**真实基线**（2026-12-06，DeepSeek `deepseek-chat`，18k token 的 system+工具表前缀）：
+
+| 回合 | input | cache_read | 命中率 |
+|---|---|---|---|
+| 1（新前缀） | 18,099 | 896 | 4.95% |
+| 2 | 18,099 | 17,920 | **99.01%** |
+| 3 | 18,099 | 17,920 | **99.01%** |
+
+新前缀第一次只有零星命中（同一段 system 在别的线程里被缓存过——DeepSeek 的缓存是
+**内容寻址、跨线程**的）；第二回合起稳定 99%。命中部分按 1/10 价计费，等于每回合省下
+约 16k token 的全价成本。
+
+**命中率掉下来该查什么**（按可能性排序）：
+
+1. **工具表变了** —— pack 按 bot 启停、MCP 连上/断开，都会改 `tools` 数组；
+2. **会话头被重写** —— 头部应当是"写一次 + 追加"，不是每回合重算；
+3. **窗口裁剪 / 上下文压缩** 动了历史前缀（默认 1000 轮 / 2000 条才裁，正常不会）；
+4. 换了 provider 或模型（缓存按 provider + 模型分开）。
 
 ## 5. 工具 / 沙箱 / MCP
 
@@ -148,6 +195,7 @@ PG 自身的连接数/锁等待/慢查询建议接 **postgres_exporter**，不�
 - tool_calls_total{ok="false"} 比例 > 5% (15m)   # 工具失败率
 - sandbox_errors_total 10m 内 > 5                 # 执行面故障
 - job_claim_latency_seconds p95 > 30s (10m)      # worker 认领延迟（队列堆积）
+- model_prefix_cache_hit_ratio < 0.5 (30m)        # 前缀缓存掉下来（先是钱，再是疑似前缀被打碎）
 ```
 
 ## 10. 交付物
