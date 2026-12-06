@@ -160,6 +160,61 @@ fn ephemeral() -> Value {
     json!({ "type": "ephemeral" })
 }
 
+/// 把请求里的 `cache_control` 断点裁到 `budget` 个以内。
+///
+/// 让位顺序（先让"我们自动加的"）：最后一条消息的尾块 → 最后一个工具 → system。
+/// `extra` 里手动写的断点（例如自定义 system 块）优先级最高，不会被裁。
+fn trim_cache_breakpoints(body: &mut Value, budget: usize) {
+    fn count(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => {
+                usize::from(map.contains_key("cache_control"))
+                    + map.values().map(count).sum::<usize>()
+            }
+            Value::Array(items) => items.iter().map(count).sum(),
+            _ => 0,
+        }
+    }
+    let mut excess = count(body).saturating_sub(budget);
+    if excess == 0 {
+        return;
+    }
+    // 1) 最后一条消息的最后一个块
+    if let Some(last_block) = body["messages"]
+        .as_array_mut()
+        .and_then(|messages| messages.last_mut())
+        .and_then(|message| message["content"].as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+        && let Some(map) = last_block.as_object_mut()
+        && map.remove("cache_control").is_some()
+    {
+        excess -= 1;
+    }
+    if excess == 0 {
+        return;
+    }
+    // 2) 最后一个工具
+    if let Some(last_tool) = body["tools"]
+        .as_array_mut()
+        .and_then(|tools| tools.last_mut())
+        && let Some(map) = last_tool.as_object_mut()
+        && map.remove("cache_control").is_some()
+    {
+        excess -= 1;
+    }
+    if excess == 0 {
+        return;
+    }
+    // 3) system 的最后一块
+    if let Some(last_system) = body["system"]
+        .as_array_mut()
+        .and_then(|blocks| blocks.last_mut())
+        && let Some(map) = last_system.as_object_mut()
+    {
+        let _ = map.remove("cache_control");
+    }
+}
+
 pub struct AnthropicCompatModel {
     client: reqwest::Client,
     endpoint: String,
@@ -343,6 +398,12 @@ impl AnthropicCompatModel {
             for (key, value) in extra {
                 body[key] = value.clone();
             }
+        }
+        // 断点预算是硬上限（Anthropic 最多 4 个），超了整条请求 400。
+        // 调用方可以通过 `extra` 自己塞带 `cache_control` 的 system 块，所以必须在
+        // **合并之后**统一结算：先让手动断点站着，自动断点从尾部往前让位。
+        if self.prompt_cache {
+            trim_cache_breakpoints(&mut body, 4);
         }
         // `stream` 决定**响应是 SSE 还是普通 JSON**，是调用形态的一部分：
         // `extra` 覆盖它会让 `stream()` 收到 JSON / `complete()` 收到 SSE，两条
@@ -1367,6 +1428,33 @@ mod tests {
             "Anthropic 最多 4 个断点，实际 {}: {body}",
             count_breakpoints(&body)
         );
+    }
+
+    /// 调用方通过 `extra` 自带断点时，总数不能超 4（超了整条请求 400）。
+    #[test]
+    fn prompt_cache_trims_manual_breakpoints_to_the_budget() {
+        // 手动塞 4 个带断点的 system 块 + 我们自动加的工具/消息断点 = 6 → 必须裁到 4。
+        let mut config = config();
+        config.extra = json!({
+            "system": [
+                {"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "b", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "c", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "d", "cache_control": {"type": "ephemeral"}}
+            ]
+        });
+        let model = AnthropicCompatModel::new(&config).expect("构造");
+        let body = model.body(&sample_request(), true);
+        assert_eq!(count_breakpoints(&body), 4, "断点必须裁到上限: {body}");
+        // 手动那四个优先保留（system 里块的断点不动）。
+        let system = body["system"].as_array().expect("system 是数组");
+        assert!(
+            system.iter().all(|b| b.get("cache_control").is_some()),
+            "手动断点不该被裁: {system:?}"
+        );
+        // 自动加的（工具 / 消息尾）先让位。
+        let tools = body["tools"].as_array().expect("tools");
+        assert!(tools.last().expect("t").get("cache_control").is_none());
     }
 
     /// 关掉时不发任何 `cache_control`，system 回到字符串形态（老报文形状）。

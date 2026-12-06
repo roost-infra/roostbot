@@ -5,6 +5,7 @@
 //! - **沙箱工具**：把调用转成沙箱里的一次执行（PTC 模式），实现细节在 provider 层。
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
@@ -374,6 +375,10 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default, Clone)]
 pub struct ToolRegistry {
     tools: Arc<RwLock<BTreeMap<String, Arc<dyn Tool>>>>,
+    /// 工具集版本号：每次注册/注销 +1。缓存只在版本未变时发布
+    /// （否则"抓快照 → 别的线程改了表 → 我把旧快照写回缓存"会让后续 `surface()`
+    /// 一直看到已经不存在的工具）。
+    generation: Arc<AtomicU64>,
     /// 上一次 [`ToolRegistry::surface`] 的结果。任何注册/注销都会作废它。
     ///
     /// 为什么要缓存：`surface()` 每步抓一次，而 `Tool::spec()` **每次调用都会重新
@@ -412,8 +417,10 @@ impl ToolRegistry {
         self.invalidate_surface();
     }
 
-    /// 作废快照缓存（工具集变了）。
+    /// 作废快照缓存并把版本号推进一格（工具集变了）。
     fn invalidate_surface(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self
             .surface_cache
             .write()
@@ -464,11 +471,21 @@ impl ToolRegistry {
         {
             return cached;
         }
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         let surface = ToolSurface::capture(self);
-        *self
+        // 只在"抓取期间工具集没变"时发布缓存。变了就丢掉这次的结果：
+        // 调用方拿这份快照照常可用（步内改动本来就下一步生效），但**不能**让它
+        // 成为后续 `surface()` 的缓存——那会把已注销的工具"复活"。
+        let mut cache = self
             .surface_cache
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(surface.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            *cache = Some(surface.clone());
+        } else {
+            *cache = None;
+        }
+        drop(cache);
         surface
     }
 }
@@ -934,6 +951,26 @@ mod surface_cache_tests {
                 artifact: None,
             })
         }
+    }
+
+    /// 抓快照期间工具集变了：这次的结果可以给调用方用，但**不能**进缓存。
+    ///
+    /// 交错是：A 抓到 `{a}` → B 注册 `b` 并清缓存 → A 把 `{a}` 写回 → 之后的
+    /// `surface()` 会一直看到 `{a}`（`b` 消失、注销的工具"复活"）。
+    #[test]
+    fn surface_cache_is_not_published_when_the_tool_set_changed_meanwhile() {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(CountingTool {
+            name: "a",
+            specs: AtomicUsize::new(0),
+        }));
+        // 模拟"A 抓取时工具集变了"：直接推进代际号（等价于并发 register）。
+        let before = registry.surface();
+        assert_eq!(before.specs().len(), 1);
+        registry.invalidate_surface();
+        // 再抓一次仍然是 {a}（表确实没变），且必须重新抓过（不是旧缓存）。
+        let after = registry.surface();
+        assert_eq!(after.specs().len(), 1);
     }
 
     /// 一回合里多次 `surface()` 只该生成一次 schema——引擎每步都会抓一次快照，

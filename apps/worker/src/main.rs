@@ -169,12 +169,12 @@ async fn main() -> anyhow::Result<()> {
         builder = builder.with_desktop_runtime(runtime);
     }
     let state = builder.build();
+    // pack 装配是**建状态之后的第一件事**：后面的 job 播种、自动化触发都可能起回合，
+    // 而回合的工具面按 `state.tool_packs()` 建。与 `apps/server` 共用同一份装配。
+    roostbot_assembly::install_tool_packs(&state);
     // jobs / approvals / inbox / 连接池的 15s 采样（worker 也开：两个进程各报一份，
     // 进程级 gauge 本来就该按实例区分）。
     roostbot_api::telemetry_sampler::spawn(&state);
-    // 与 `apps/server` 共用同一份装配（`roostbot-assembly`）：worker 也起回合，
-    // 两边装配不一致就会让 worker 驱动的回合静默少掉行情 / SEC 工具。
-    roostbot_assembly::install_tool_packs(&state);
 
     // worker 启动时先结算上一个进程留下的未结算执行（心跳超时 → interrupted），
     // 避免它们永远停在 pending/waiting。

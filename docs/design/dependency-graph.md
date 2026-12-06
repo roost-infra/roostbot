@@ -44,6 +44,7 @@ flowchart LR
     p_roostbot_mcp_overlay["roostbot-mcp-overlay"]
     p_roostbot_patch["roostbot-patch"]
     p_roostbot_policy["roostbot-policy"]
+    p_roostbot_ports["roostbot-ports"]
     p_roostbot_providers["roostbot-providers"]
     p_roostbot_sandbox["roostbot-sandbox"]
     p_roostbot_store["roostbot-store"]
@@ -53,6 +54,7 @@ flowchart LR
   subgraph app["apps（装配与 HTTP）"]
     p_roostbot_api["roostbot-api"]
     p_roostbot_api_core["roostbot-api-core"]
+    p_roostbot_assembly["roostbot-assembly"]
     p_roostbot_gateway["roostbot-gateway"]
     p_roostbot_server["roostbot-server"]
     p_roostbot_worker["roostbot-worker"]
@@ -74,11 +76,11 @@ flowchart LR
   p_roostbot_db --> p_roostbot_protocol
   p_roostbot_billing --> p_roostbot_core
   p_roostbot_models --> p_roostbot_agent
-  p_roostbot_models --> p_roostbot_providers
-  p_roostbot_providers --> p_roostbot_agent
   p_roostbot_finance_tools --> p_roostbot_agent
   p_roostbot_finance_tools --> p_roostbot_core
+  p_roostbot_finance_tools --> p_roostbot_ports
   p_roostbot_finance_tools --> p_roostbot_tools
+  p_roostbot_ports --> p_roostbot_policy
   p_roostbot_tools --> p_roostbot_agent
   p_roostbot_tools --> p_roostbot_core
   p_roostbot_tools --> p_roostbot_exec
@@ -86,7 +88,9 @@ flowchart LR
   p_roostbot_tools --> p_roostbot_telemetry
   p_roostbot_tools --> p_roostbot_workflow
   p_roostbot_exec --> p_roostbot_policy
+  p_roostbot_exec --> p_roostbot_ports
   p_roostbot_coding --> p_roostbot_agent
+  p_roostbot_providers --> p_roostbot_agent
   p_roostbot_market_stream --> p_roostbot_market
   p_roostbot_mcp_overlay --> p_roostbot_core
   p_roostbot_mcp_overlay --> p_roostbot_exec
@@ -100,8 +104,6 @@ flowchart LR
   p_roostbot_api --> p_roostbot_compaction
   p_roostbot_api --> p_roostbot_core
   p_roostbot_api --> p_roostbot_db
-  p_roostbot_api --> p_roostbot_exec
-  p_roostbot_api --> p_roostbot_finance_tools
   p_roostbot_api --> p_roostbot_frame
   p_roostbot_api --> p_roostbot_frame_nats
   p_roostbot_api --> p_roostbot_frame_redis
@@ -113,12 +115,10 @@ flowchart LR
   p_roostbot_api --> p_roostbot_mcp_overlay
   p_roostbot_api --> p_roostbot_models
   p_roostbot_api --> p_roostbot_policy
+  p_roostbot_api --> p_roostbot_ports
   p_roostbot_api --> p_roostbot_protocol
-  p_roostbot_api --> p_roostbot_providers
-  p_roostbot_api --> p_roostbot_sandbox
   p_roostbot_api --> p_roostbot_store
   p_roostbot_api --> p_roostbot_telemetry
-  p_roostbot_api --> p_roostbot_telemetry_otlp
   p_roostbot_api --> p_roostbot_tools
   p_roostbot_api --> p_roostbot_vault
   p_roostbot_api --> p_roostbot_wire
@@ -136,14 +136,22 @@ flowchart LR
   p_roostbot_frame_redis --> p_roostbot_protocol
   p_roostbot_grant --> p_roostbot_core
   p_roostbot_grant --> p_roostbot_policy
-  p_roostbot_sandbox --> p_roostbot_exec
-  p_roostbot_sandbox --> p_roostbot_policy
-  p_roostbot_sandbox --> p_roostbot_telemetry
-  p_roostbot_telemetry_otlp --> p_roostbot_telemetry
   p_roostbot_vault --> p_roostbot_core
   p_roostbot_vault --> p_roostbot_store
-  p_roostbot_vault --> p_roostbot_tools
+  p_roostbot_sandbox --> p_roostbot_core
+  p_roostbot_sandbox --> p_roostbot_policy
+  p_roostbot_sandbox --> p_roostbot_ports
+  p_roostbot_sandbox --> p_roostbot_telemetry
+  p_roostbot_assembly --> p_roostbot_agent
+  p_roostbot_assembly --> p_roostbot_api
+  p_roostbot_assembly --> p_roostbot_finance_tools
+  p_roostbot_assembly --> p_roostbot_models
+  p_roostbot_assembly --> p_roostbot_ports
+  p_roostbot_assembly --> p_roostbot_providers
+  p_roostbot_assembly --> p_roostbot_sandbox
+  p_roostbot_telemetry_otlp --> p_roostbot_telemetry
   p_roostbot_server --> p_roostbot_api
+  p_roostbot_server --> p_roostbot_assembly
   p_roostbot_server --> p_roostbot_billing
   p_roostbot_server --> p_roostbot_core
   p_roostbot_server --> p_roostbot_db
@@ -159,6 +167,7 @@ flowchart LR
   p_roostbot_gateway --> p_roostbot_telemetry_otlp
   p_roostbot_gateway --> p_roostbot_vault
   p_roostbot_worker --> p_roostbot_api
+  p_roostbot_worker --> p_roostbot_assembly
   p_roostbot_worker --> p_roostbot_billing
   p_roostbot_worker --> p_roostbot_core
   p_roostbot_worker --> p_roostbot_db
@@ -263,14 +272,14 @@ node scripts/gen-dependency-graph.mjs > /tmp/deps.mmd
 - **归属轴**（上图）：crate 属于哪个业务层，决定"谁能 import 谁的业务"；
 - **责任轴**（下表）：crate 能不能做 IO / 做决定 / 写真相表，决定"改一处还是改四处"。
 
-| 面 | 成员（34 crate + 3 apps） | 判定 |
+| 面 | 成员（35 crate + 4 apps） | 判定 |
 |---|---|---|
-| **K 契约**（6） | `core` `protocol` `policy` `api-core` `workflow` `telemetry` | 零 IO、零决策 |
+| **K 契约**（7） | `core` `protocol` `policy` `api-core` `workflow` `telemetry` **`ports`** | 零 IO、零决策 |
 | **H harness**（4） | `agent` `wire` `compaction` `history` | 只判断，零 IO |
 | **C 控制面**（11） | `api` `store` `db` `identity` `billing` `models` `vault` `grant` `frame` `frame-redis` `frame-nats` | 决定 + 记账；唯一写真相表 |
 | **D 数据面**（11） | `exec` `sandbox` `providers` `tools` `mcp-overlay` `coding` `client` `finance-tools` `market` `market-stream` `telemetry-otlp` | 执行 + 外部 IO |
 | **X 待删**（2） | `config` `patch` | 零消费者的占位骨架；任何 crate 不得依赖（删不删是 §10 决策 4） |
-| **apps**（3） | `server` `worker` `gateway` | 唯一装配根 |
+| **apps**（4） | `server` `worker` `gateway` **`assembly`** | 唯一装配根（`assembly` = 唯一 new 出实现的地方） |
 
 两条轴的差别有实例：`client` 归属 harness（它是 agent 的客户端骨架），责任上是 **D**
 （`reqwest` 传输）；`telemetry` 归属 harness，责任上是 **K**（导出器已拆到

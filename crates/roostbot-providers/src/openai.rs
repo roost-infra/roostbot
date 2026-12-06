@@ -111,6 +111,12 @@ pub struct OpenAiCompatModel {
     extra: Value,
     /// 带不带 `prompt_cache_key`（见 [`prompt_cache_key_from_env`]）。
     prompt_cache_key: bool,
+    /// 运行时探测：这个网关明确拒绝过 `prompt_cache_key`（400）。一旦置位就不再发。
+    ///
+    /// 为什么需要：该字段是 OpenAI 的新增字段，严格网关会 400。默认开是为了命中率，
+    /// 但不能因为一个可选字段让整个部署不可用——所以第一次被拒就永久降级，
+    /// 并且**这一回合的那次调用本身**也要能成功（下面重试一次）。
+    cache_key_rejected: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for OpenAiCompatModel {
@@ -134,10 +140,12 @@ impl OpenAiCompatModel {
             model: config.model.clone(),
             extra: config.extra.clone(),
             prompt_cache_key: config.prompt_cache_key,
+            cache_key_rejected: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    fn body(&self, request: &ModelRequest, stream: bool) -> Value {
+    /// 请求体。`without_cache_key`：重试路径用（网关刚拒过这个字段）。
+    fn body_ex(&self, request: &ModelRequest, stream: bool, without_cache_key: bool) -> Value {
         let mut body = json!({
             "model": self.model,
             "messages": request.messages.iter().map(to_sdk_message).collect::<Vec<_>>(),
@@ -178,7 +186,7 @@ impl OpenAiCompatModel {
             // 不声明这个，多数 provider 不会在流末尾给 usage。
             body["stream_options"] = json!({"include_usage": true});
         }
-        if self.prompt_cache_key {
+        if self.should_send_cache_key() && !without_cache_key {
             // 缓存键标识**前缀**而不是会话：同一段 system+tools 的请求必须落在同一台
             // 机器上才能命中同一份前缀缓存。所以用它们（+ 模型名）的指纹，而不是
             // thread/run id —— 那样同一前缀的不同线程会被打散到不同机器。
@@ -476,7 +484,74 @@ impl Model for OpenAiCompatModel {
     }
 
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
-        let body = self.body(request, false);
+        match self.complete_once(request, false).await {
+            Err(err) if self.is_rejected_cache_key(&err) => {
+                self.note_cache_key_rejected();
+                self.complete_once(request, true).await
+            }
+            other => other,
+        }
+    }
+
+    async fn stream(
+        &self,
+        request: &ModelRequest,
+        sink: PieceSink<'_>,
+    ) -> Result<ModelResponse, ModelError> {
+        match self.stream_once(request, sink, false).await {
+            Err(err) if self.is_rejected_cache_key(&err) => {
+                self.note_cache_key_rejected();
+                self.stream_once(request, sink, true).await
+            }
+            other => other,
+        }
+    }
+}
+
+impl OpenAiCompatModel {
+    /// 请求体（测试用；正式路径走 `body_ex`，以便重试时不带缓存键）。
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn body(&self, request: &ModelRequest, stream: bool) -> Value {
+        self.body_ex(request, stream, false)
+    }
+
+    /// 这次要不要带 `prompt_cache_key`：开关开着、且没被这个网关拒过。
+    fn should_send_cache_key(&self) -> bool {
+        self.prompt_cache_key
+            && !self
+                .cache_key_rejected
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 400 且正文点名这个字段：说明网关不认识它（而不是我们的请求有别的毛病）。
+    fn is_rejected_cache_key(&self, err: &ModelError) -> bool {
+        if !self.prompt_cache_key || !self.should_send_cache_key() {
+            return false;
+        }
+        let text = err.to_string();
+        text.contains("prompt_cache_key") || (text.contains("unknown") && text.contains("field"))
+    }
+
+    fn note_cache_key_rejected(&self) {
+        if !self
+            .cache_key_rejected
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(
+                model = %self.model,
+                "网关拒绝 prompt_cache_key（400）：本进程后续请求不再带该字段\
+                 （命中率略低，但请求可用）"
+            );
+        }
+    }
+
+    async fn complete_once(
+        &self,
+        request: &ModelRequest,
+        without_cache_key: bool,
+    ) -> Result<ModelResponse, ModelError> {
+        let body = self.body_ex(request, false, without_cache_key);
         let response: ChatResponse = self
             .client
             .chat()
@@ -512,12 +587,13 @@ impl Model for OpenAiCompatModel {
         })
     }
 
-    async fn stream(
+    async fn stream_once(
         &self,
         request: &ModelRequest,
         sink: PieceSink<'_>,
+        without_cache_key: bool,
     ) -> Result<ModelResponse, ModelError> {
-        let body = self.body(request, true);
+        let body = self.body_ex(request, true, without_cache_key);
         let mut stream = self
             .client
             .chat()

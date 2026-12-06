@@ -221,9 +221,10 @@ for (const from of members) {
       continue;
     }
 
-    // R3'：pack 内的 C 面可以依赖本 pack 的 D 面（限域豁免，只许同域）
+    // R3'：pack 内的 **C 面**可以依赖本 pack 的 **D 面**（限域豁免）。
+    // 只豁免这一个方向：同域的 D→C 是反向依赖，必须继续走下面的矩阵判断。
     const df = packDomain(from);
-    if (df && df === packDomain(to) && df === packDomain(from)) continue;
+    if (pf === 'C' && pt === 'D' && df && df === packDomain(to)) continue;
 
     if (!ALLOWED[pf]?.has(pt)) {
       fail(key, `${from}(${pf}) → ${to}(${pt})：${pf} 不允许依赖 ${pt} 面（见 06 §2 的菱形边集）`);
@@ -283,25 +284,30 @@ function walkRs(dir) {
   return out;
 }
 
-// 1) agent 的 Cargo.toml 不得给 tokio 开 process
-const agentManifest = path.join(root, 'crates/roostbot-agent/Cargo.toml');
-if (existsSync(agentManifest)) {
-  const text = readFileSync(agentManifest, 'utf8');
-  for (const m of text.matchAll(/tokio\s*=\s*\{([^}]*)\}/g)) {
-    if (/features\s*=\s*\[[^\]]*['"]process['"]/.test(m[1])) {
-      fail('struct:agent-tokio-process', 'crates/roostbot-agent/Cargo.toml 给 tokio 开了 process feature（harness 不得起进程）');
-    }
-  }
+// 1) agent 的 tokio 不得含 process（查 metadata：workspace 继承与 [dependencies.tokio]
+//    表写法都会合并进 `features`，比解析清单文本可靠）
+const agentTokio = (byName.get('roostbot-agent')?.dependencies ?? []).find((d) => d.name === 'tokio');
+if (agentTokio?.features?.includes('process')) {
+  fail(
+    'struct:agent-tokio-process',
+    'roostbot-agent 的 tokio 带 process feature（harness 不得起进程）；workspace 继承也算',
+  );
 }
 
-// 2) agent 源码不得出现起进程的三件套
+// 2) agent 源码不得起进程。
+//
+// 只匹配 `Command::new(` 不够：分组导入 + 别名（`use std::process::{self as child};`
+// 然后 `child::Command::new(...)`）能完全绕过它。所以同时抓"导入了 process 模块"。
 const hits = [];
+const processImport = /^\s*use\s+(std|tokio)::process\b|^\s*use\s+(std|tokio)::\{[^}]*\bprocess\b/;
 for (const file of walkRs(path.join(root, 'crates/roostbot-agent/src'))) {
   const lines = readFileSync(file, 'utf8').split('\n');
   lines.forEach((line, i) => {
-    if (/\b(tokio::process|std::process::Command|std::process::exit)\b/.test(line) || /\bCommand::new\s*\(/.test(line)) {
-      hits.push(`${path.relative(root, file)}:${i + 1}`);
-    }
+    const startsProcess =
+      /\b(tokio::process|std::process::Command|std::process::exit)\b/.test(line) ||
+      /\bCommand::new\s*\(/.test(line) ||
+      processImport.test(line);
+    if (startsProcess) hits.push(`${path.relative(root, file)}:${i + 1}`);
   });
 }
 if (hits.length > 0) {

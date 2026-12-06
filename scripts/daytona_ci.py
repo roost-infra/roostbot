@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 import time
 import urllib.request
@@ -93,7 +94,7 @@ cd /opt
 rm -rf repo
 git clone --filter=blob:none https://github.com/{repo}.git repo
 cd repo
-git fetch -q origin {ref}
+git fetch -q origin {shlex.quote(str(ref))}
 git reset -q --hard FETCH_HEAD
 {command}
 """
@@ -107,9 +108,12 @@ git reset -q --hard FETCH_HEAD
         # 不会在“已占锁、还没起 worker”的窗口里中断而留下无人执行的任务。
         exec_cmd(
             sid,
+            # 日志重定向必须在**拿到锁之后**：否则重发启动请求时的第二个 worker
+            # 会在 mkdir 失败退出之前就把已有的 ci.log 清空，前一个 worker 的错误
+            # 信息就没了（CI 不会重跑，但现场丢了）。
             "nohup sh -c 'mkdir /root/ci.lock 2>/dev/null && "
-            "{ /root/ci.sh; echo $? > /root/ci.exit; }' "
-            "> /root/ci.log 2>&1 & echo started",
+            "{ /root/ci.sh; echo $? > /root/ci.exit; } > /root/ci.log 2>&1' "
+            "> /dev/null 2>&1 & echo started",
             30,
         )
         rc = None

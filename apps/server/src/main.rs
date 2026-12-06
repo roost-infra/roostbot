@@ -209,6 +209,9 @@ async fn main() -> anyhow::Result<()> {
         stream.start();
     }
     state.market_stream = market_stream;
+    // 领域 pack 必须在**任何可能起回合的启动逻辑之前**装配（下面的崩溃恢复与
+    // `wake_ready_now` 都会为续跑起回合，它们建工具面时读 `state.tool_packs()`）。
+    roostbot_assembly::install_tool_packs(&state);
     // 崩溃恢复（issue #55）：进程在回合中途死掉留下的 `running` 行，靠租约判定
     // 谁有资格收口。启动时先扫一次，让"重启后线程立刻能起回合"；之后由 worker 的
     // `run_reaper` 每 60 秒扫一次（数据库是唯一调度器，多副本重复扫是幂等的）。
@@ -259,9 +262,6 @@ async fn main() -> anyhow::Result<()> {
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);
-    // 领域 pack 与其它数据面实现：装配逻辑在 `roostbot-assembly`（apps 面），
-    // server 与 worker 共用同一份，避免"一边改了另一边漏了"。
-    roostbot_assembly::install_tool_packs(&state);
     // 指标层在装配根挂：它是 D 面（axum RED 中间件），控制面不该依赖导出器。
     // `Router::layer` 只包已匹配的路由，所以中间件一定拿得到 `MatchedPath`
     // （route 模板）；未匹配的 404 不进这里，不产生 label 基数。

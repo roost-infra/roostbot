@@ -80,6 +80,21 @@ SDK 响应/流           →  ModelResponse（文本、tool_calls、usage、fini
 | **provider 专属字段** | 例如 `reasoning_effort`、`parallel_tool_calls`、`response_format`。留一个 `extra: serde_json::Value` 透传口，不要为每个字段加一个 Rust 字段 |
 | **provider 不透明内容** | Anthropic 扩展思考的 `thinking` + `signature` 必须在下一次请求里**原样回放**（工具循环尤其如此）。放在 `Message::opaque` / `ModelResponse::opaque`（`ProviderOpaqueBlock`），不要混进 `content` / `reasoning` 正文；跨回合由 `ItemKind::ProviderOpaque` + `HistoryProjection` 恢复。见 ADR 0041 |
 
+## 4.5 提示词缓存的字段与开关
+
+模型层会**按 provider 决定**是否在请求里加缓存相关字段。默认开，都能关：
+
+| provider | 请求字段 | 关闭 |
+|---|---|---|
+| Anthropic 兼容 | `cache_control: {type: "ephemeral"}` 断点（system / 最后一个工具 / 消息尾，合计 ≤4） | `ROOSTBOT_ANTHROPIC_PROMPT_CACHE=0\|false\|no\|off` |
+| OpenAI 兼容 | `prompt_cache_key`（前缀指纹 `sha256(model+system+tools)` 前 16 hex） | `ROOSTBOT_OPENAI_PROMPT_CACHE_KEY=0\|false\|no\|off` |
+
+- 这两个字段**不影响响应形状**，也不进 `request_digest`（回放指纹只覆盖
+  `system / messages / tools / temperature / max_output_tokens`），所以录制回放不受影响；
+- 严格网关拒绝 `prompt_cache_key`（400）时，适配器去掉该字段重试一次并永久降级；
+- 口径：`Usage.input_tokens` **含**命中部分（Anthropic 适配层已把
+  `input + cache_read + cache_creation` 合成），所以 `cache_hit_ratio ≤ 1`。
+
 ## 5. 测试策略：录制回放
 
 SDK 让"调真模型"变容易，但 CI 不能依赖网络与配额。做法：

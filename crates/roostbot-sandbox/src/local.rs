@@ -39,7 +39,9 @@ fn default_path() -> String {
     format!("{}:{DEFAULT_PATH}", user_bin.display())
 }
 
-use roostbot_core::flags::allow_local_exec_from_env;
+// 保留 `roostbot_sandbox::local::allow_local_exec_from_env` 这个旧路径：
+// 实现搬到了 core（控制面也要问同一个问题），但模块路径是既有调用方可见的 API。
+pub use roostbot_core::flags::allow_local_exec_from_env;
 
 fn denied(message: impl Into<String>) -> ExecError {
     ExecError::Denied(message.into())

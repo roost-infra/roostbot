@@ -68,6 +68,8 @@ const layers = {
     'roostbot-api',
     // API 的 HTTP 契约层（Route/Module）。
     'roostbot-api-core',
+    // 装配根：唯一允许 new 出数据面实现的地方，跟其它 apps 一层。
+    'roostbot-assembly',
   ]),
 };
 

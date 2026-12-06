@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 import time
 import urllib.request
@@ -74,15 +75,17 @@ def main() -> int:
             ref = f"refs/pull/{args[i + 1]}/head"
         elif a == "--cmd":
             cmd = args[i + 1]
-    ensure_started()
+    # 启动也放进 try：`ensure_started()` 成功后，后续轮询若抛异常，
+    # 机器已经开着，必须走 finally 的停止路径，不能把机器丢在那儿。
     try:
+        ensure_started()
         script = f"""#!/bin/sh
 set -e
 export HOME=/home/ubuntu
 export PATH=/home/ubuntu/.cargo/bin:$PATH
-export CARGO_TARGET_DIR={TARGET}
+export CARGO_TARGET_DIR={shlex.quote(TARGET)}
 export CARGO_BUILD_JOBS=4
-cd {REPO_DIR}
+cd {shlex.quote(REPO_DIR)}
 git fetch -q origin "{ref}"
 git reset -q --hard FETCH_HEAD
 cargo fmt --check
