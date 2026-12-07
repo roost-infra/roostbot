@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   workspaces: [{ workspace_id: 'ws-1', name: 'Workspace 1' }],
   ws: {
     prices: new Map(),
+    orderBooks: new Map(),
     connectionStatus: 'connected',
     dataLevel: null,
     ginlixDataEnabled: false,

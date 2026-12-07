@@ -11,6 +11,7 @@ import ChatInput from '../../components/ui/chat-input';
 import type { ComposerScope, ComposerSend } from '../../components/ui/chat-input.types';
 import MarketChatPanel from './components/MarketChatPanel';
 import MarketSidebarPanel from './components/MarketSidebarPanel';
+import { MarketFlowDock } from './components/MarketFlowDock';
 import { INTERVALS } from './utils/chartConstants';
 import { MARKET_VIEW_ROUTE_PARAMS, readMarketViewRoute } from './utils/marketRoute';
 import { useWorkspaces } from '@/hooks/useWorkspaces';
@@ -636,6 +637,9 @@ function MarketViewInner() {
             />
           </div>
 
+          {/* Depth / tape / flow / indicators: folded on a phone, one tap open. */}
+          <MarketFlowDock symbol={selectedStock} snapshot={snapshotData} defaultCollapsed />
+
           {/* Floating chat input — FAB on mobile, expands on tap */}
           <MobileFabChat
             expanded={chatExpanded}
@@ -785,6 +789,7 @@ function MarketViewInner() {
                   selectionTools
                 />
               </div>
+              <MarketFlowDock symbol={selectedStock} snapshot={snapshotData} />
             </div>
             <MarketSidebarPanel
               activeSymbol={selectedStock}

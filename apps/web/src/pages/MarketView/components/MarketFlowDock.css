@@ -1,0 +1,458 @@
+/*
+ * The depth dock under the chart. Tokens only (DESIGN.md): the dock is a quiet
+ * strip, so it uses the card ground, the muted borders and the profit/loss
+ * pair for the two sides of the book.
+ */
+.market-flow-dock {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid var(--color-border-muted);
+  background-color: var(--color-bg-card);
+}
+
+.market-flow-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 8px;
+}
+
+.market-flow-title {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--color-text-tertiary);
+}
+
+.market-flow-tabs {
+  display: flex;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.market-flow-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.market-flow-tab:hover {
+  color: var(--color-text-primary);
+}
+
+.market-flow-tab[aria-selected='true'] {
+  color: var(--color-text-primary);
+  border-color: var(--color-border-muted);
+  background-color: var(--color-bg-hover);
+}
+
+.market-flow-collapse {
+  margin-left: auto;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+}
+
+.market-flow-collapse:hover {
+  color: var(--color-text-primary);
+  background-color: var(--color-bg-hover);
+}
+
+.market-flow-body {
+  display: flex;
+  height: 230px;
+  min-height: 0;
+  padding: 0 8px 6px;
+  overflow: hidden;
+}
+
+/* --- shared panel chrome ------------------------------------------------ */
+
+.flow-panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.flow-panel-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 2px 0 4px;
+  font-size: 10px;
+  color: var(--color-text-tertiary);
+}
+
+.flow-panel-title {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.flow-panel-hint {
+  color: var(--color-text-tertiary);
+}
+
+.flow-panel-asof {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-tag {
+  padding: 0 4px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 3px;
+  color: var(--color-warning);
+  font-size: 9px;
+  text-transform: uppercase;
+}
+
+.flow-retry {
+  border: 0;
+  background: none;
+  color: var(--color-accent-primary);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.flow-panel-empty {
+  padding: 10px 0;
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+}
+
+/* --- order book --------------------------------------------------------- */
+
+.flow-book {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  font-size: 11px;
+}
+
+.flow-book-head,
+.flow-depth-row {
+  display: grid;
+  grid-template-columns: 1fr 64px 72px;
+  gap: 6px;
+  align-items: center;
+  padding: 1px 4px;
+}
+
+.flow-book-head {
+  padding-bottom: 3px;
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-text-tertiary);
+}
+
+.flow-depth-price,
+.flow-depth-volume {
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-depth-volume {
+  text-align: right;
+  color: var(--color-text-secondary);
+}
+
+.flow-depth-row--bid .flow-depth-price {
+  color: var(--color-profit);
+}
+
+.flow-depth-row--ask .flow-depth-price {
+  color: var(--color-loss);
+}
+
+.flow-depth-bar-cell {
+  position: relative;
+  height: 9px;
+  border-radius: 2px;
+  background-color: var(--color-bg-subtle);
+  overflow: hidden;
+}
+
+.flow-depth-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 2px;
+  opacity: 0.35;
+}
+
+.flow-depth-row--bid .flow-depth-bar {
+  right: 0;
+  background-color: var(--color-profit);
+}
+
+.flow-depth-row--ask .flow-depth-bar {
+  left: 0;
+  background-color: var(--color-loss);
+}
+
+.flow-book-spread {
+  display: flex;
+  justify-content: space-between;
+  margin: 2px 0;
+  padding: 1px 4px;
+  border-top: 1px solid var(--color-border-muted);
+  border-bottom: 1px solid var(--color-border-muted);
+  font-size: 10px;
+  color: var(--color-text-tertiary);
+}
+
+.flow-book-spread-value {
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- tape --------------------------------------------------------------- */
+
+.flow-threshold {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.flow-threshold input {
+  width: 78px;
+  padding: 1px 4px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 3px;
+  background-color: var(--color-bg-input);
+  color: var(--color-text-primary);
+  font-size: 10px;
+}
+
+.flow-tape {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.flow-tape-head,
+.flow-tape-row {
+  display: grid;
+  grid-template-columns: 58px 1fr 1fr 1fr 42px;
+  gap: 6px;
+  align-items: center;
+  padding: 1px 4px;
+}
+
+.flow-tape-head {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--color-border-muted);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-text-tertiary);
+}
+
+.flow-tape-body {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.flow-tape-row {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-tape-time {
+  color: var(--color-text-tertiary);
+}
+
+.flow-tape-row--buy .flow-tape-side {
+  color: var(--color-profit);
+}
+
+.flow-tape-row--sell .flow-tape-side {
+  color: var(--color-loss);
+}
+
+.flow-tape-row--neutral .flow-tape-side {
+  color: var(--color-text-tertiary);
+}
+
+/* --- order flow / volume profile --------------------------------------- */
+
+.flow-profile {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.flow-profile-head,
+.flow-profile-row {
+  display: grid;
+  grid-template-columns: 86px 1fr 1fr 52px;
+  gap: 6px;
+  align-items: center;
+  padding: 1px 4px;
+}
+
+.flow-profile-head {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--color-border-muted);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-text-tertiary);
+}
+
+.flow-profile-body {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.flow-profile-row {
+  font-size: 11px;
+}
+
+.flow-profile-price {
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-profile-side {
+  position: relative;
+  height: 10px;
+  border-radius: 2px;
+  background-color: var(--color-bg-subtle);
+  overflow: hidden;
+}
+
+.flow-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: block;
+  opacity: 0.55;
+}
+
+.flow-profile-side--sell .flow-bar {
+  right: 0;
+  background-color: var(--color-loss);
+}
+
+.flow-profile-side--buy .flow-bar {
+  left: 0;
+  background-color: var(--color-profit);
+}
+
+.flow-profile-total {
+  text-align: right;
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-profile-foot {
+  flex-shrink: 0;
+  padding-top: 2px;
+  font-size: 10px;
+  color: var(--color-text-tertiary);
+}
+
+/* --- indicators --------------------------------------------------------- */
+
+.flow-periods {
+  display: flex;
+  gap: 2px;
+}
+
+.flow-period {
+  padding: 1px 6px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 3px;
+  background: none;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.flow-period[aria-pressed='true'] {
+  color: var(--color-text-primary);
+  background-color: var(--color-bg-hover);
+}
+
+.flow-indicators-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.flow-indicator-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px 12px;
+}
+
+.flow-indicator-group h3 {
+  margin: 0 0 2px;
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--color-text-tertiary);
+}
+
+.flow-indicator-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-indicator-label {
+  color: var(--color-text-tertiary);
+}
+
+.flow-indicator-value {
+  color: var(--color-text-primary);
+}
+
+.flow-indicator-note {
+  margin-top: 6px;
+  font-size: 10px;
+  color: var(--color-text-tertiary);
+}
+
+@media (max-width: 767px) {
+  .market-flow-body {
+    height: 210px;
+  }
+}

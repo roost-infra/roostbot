@@ -262,6 +262,12 @@ tick 的当日字段与首帧 `snapshot` 同源、同一时刻：`open` / `high`
 - **前端 `ginlixDataEnabled` / `dataLevel` 是历史字段名**：形状保留给现有组件，
   语义已是"推送是否可用 / 粒度"；改名会波及 StockHeader / LegendStrip，
   不在本批。
+- **#110 的盘口 / 逐笔 / 订单流不扩协议**：盘口直接读 v1 帧已有的 `bids` /
+  `asks`（首帧与每个 tick 覆盖，源没有就是 null，回退到轮询快照）；逐笔与
+  订单流**不用** `tick` 的当日累计 `volume` / `amount`，而是轮询已有
+  `details/{stocks|indexes}/{symbol}`（1s，只在该面板打开时、只读当前 symbol）；
+  指标读 #104 已合入的 `/market-data/indicators/{symbol}`（日 / 周 / 月），
+  分时指标仍走图表自身的叠加。TradingView 条款未确认，不接入。
 
 ## 12. 压测（本地基线）
 

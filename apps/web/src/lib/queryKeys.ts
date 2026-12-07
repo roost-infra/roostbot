@@ -392,6 +392,15 @@ export const queryKeys = {
     // Today's market-wide brief, as markdown for the agent.
     marketBrief: () => [...queryKeys.insights.all, 'market-brief'],
   },
+  // The market page's own reads (issue #110). Parameters are part of the key:
+  // one entry is exactly one symbol's tape, or one symbol/period's indicators.
+  // `marketView`, not `market`: the plugin store already owns `['market']`.
+  marketView: {
+    all:        ['marketView'],
+    ticks:      (symbol: string) => [...queryKeys.marketView.all, 'ticks', symbol],
+    indicators: (symbol: string, period: string) =>
+      [...queryKeys.marketView.all, 'indicators', symbol, period],
+  },
   // The A-share dashboard contribution. Its own root: the reads are this
   // instance's own view of its upstreams, so nothing else invalidates them and
   // a plugin switch leaves every other page's cache alone.

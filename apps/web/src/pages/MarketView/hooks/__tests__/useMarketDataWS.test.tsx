@@ -215,6 +215,62 @@ describe('useMarketDataWS quotes', () => {
     expect(FakeWebSocket.last!.readyState).toBe(1);
     expect(result.current.prices.size).toBe(0);
   });
+
+  it('exposes sorted depth from the snapshot frame', async () => {
+    const { result } = await mountHook();
+    push(snapshotFrame({
+      bids: [{ price: 99.8, volume: 2 }, { price: 99.9, volume: 4 }],
+      asks: [{ price: 100.2, volume: 1 }, { price: 100.1, volume: 3 }],
+    }));
+
+    expect(result.current.orderBooks.get('AAPL')).toEqual({
+      bids: [{ price: 99.9, volume: 4 }, { price: 99.8, volume: 2 }],
+      asks: [{ price: 100.1, volume: 3 }, { price: 100.2, volume: 1 }],
+    });
+  });
+
+  it('replaces depth from every tick and drops it when the source sends none', async () => {
+    const { result } = await mountHook();
+    push(snapshotFrame({
+      bids: [{ price: 99.9, volume: 4 }],
+      asks: [{ price: 100.1, volume: 3 }],
+    }));
+    push(tickFrame({
+      seq: 3,
+      bids: [{ price: 109.9, volume: 7 }],
+      asks: [{ price: 110.1, volume: 2 }],
+    }));
+    expect(result.current.orderBooks.get('AAPL')).toEqual({
+      bids: [{ price: 109.9, volume: 7 }],
+      asks: [{ price: 110.1, volume: 2 }],
+    });
+
+    push(tickFrame({ seq: 4, bids: null, asks: null }));
+    expect(result.current.orderBooks.has('AAPL')).toBe(false);
+  });
+
+  it('drops depth on close and on unsubscribe', async () => {
+    const { result } = await mountHook();
+    act(() => { result.current.subscribe(['AAPL']); });
+    push(snapshotFrame({
+      bids: [{ price: 99.9, volume: 4 }],
+      asks: [{ price: 100.1, volume: 3 }],
+    }));
+    expect(result.current.orderBooks.size).toBe(1);
+
+    act(() => { FakeWebSocket.last!.close(); });
+    expect(result.current.orderBooks.size).toBe(0);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    push(snapshotFrame({
+      bids: [{ price: 99.9, volume: 4 }],
+      asks: [{ price: 100.1, volume: 3 }],
+    }));
+    expect(result.current.orderBooks.size).toBe(1);
+
+    act(() => { result.current.unsubscribe(['AAPL']); });
+    expect(result.current.orderBooks.size).toBe(0);
+  });
 });
 
 describe('useMarketDataWS reconnect', () => {
