@@ -26,13 +26,30 @@ describe('fetchTicks', () => {
       volume_unit: 'lot',
       details: [{ time: 1_764_300_000_000, price: 1472.36, volume: 3, side: 'buy' }],
     };
-    get.mockResolvedValue({ data: payload });
+    get.mockResolvedValue({ data: payload, headers: {} });
 
-    await expect(fetchTicks('600519.sh', 999)).resolves.toEqual(payload);
+    await expect(fetchTicks('600519.sh', 999)).resolves.toEqual({ ...payload, stale: false });
     expect(get).toHaveBeenCalledWith(
       '/api/v1/market-data/details/stocks/600519.SH',
       { params: { limit: 100 }, signal: undefined },
     );
+  });
+
+  it('flags a cached tape from the body flag or the Warning header', async () => {
+    const payload = {
+      symbol: '600519.SH',
+      count: 1,
+      volume_unit: 'lot',
+      details: [{ time: 1_764_300_000_000, price: 1472.36, volume: 3, side: 'buy' }],
+    };
+    get.mockResolvedValueOnce({ data: { ...payload, stale: true }, headers: {} });
+    await expect(fetchTicks('600519.SH')).resolves.toMatchObject({ stale: true });
+
+    get.mockResolvedValueOnce({
+      data: payload,
+      headers: { warning: '110 - "Response is stale"' },
+    });
+    await expect(fetchTicks('600519.SH')).resolves.toMatchObject({ stale: true });
   });
 
   it('uses the indexes route for an index spelling', async () => {

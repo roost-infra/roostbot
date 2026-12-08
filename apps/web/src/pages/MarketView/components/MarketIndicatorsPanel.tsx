@@ -11,7 +11,6 @@ import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocale } from '@/hooks/useLocale';
 import { clockTime, createFormatter } from '@/lib/format';
-import type { SnapshotData } from '@/types/market';
 import type { IndicatorLine, IndicatorPeriod } from '../utils/api';
 import { useMarketIndicators } from '../hooks/useMarketIndicators';
 
@@ -43,17 +42,11 @@ function latest(line: IndicatorLine | undefined): number | null {
   return null;
 }
 
-function snapshotMetric(snapshot: SnapshotData | null, key: string): number | null {
-  const value = snapshot?.[key];
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
 export interface MarketIndicatorsPanelProps {
   symbol: string;
-  snapshot: SnapshotData | null;
 }
 
-export function MarketIndicatorsPanel({ symbol, snapshot }: MarketIndicatorsPanelProps) {
+export function MarketIndicatorsPanel({ symbol }: MarketIndicatorsPanelProps) {
   const { t } = useTranslation();
   const locale = useLocale();
   const [period, setPeriod] = useState<IndicatorPeriod>('1day');
@@ -73,9 +66,6 @@ export function MarketIndicatorsPanel({ symbol, snapshot }: MarketIndicatorsPane
 
   const asOf = data?.as_of ? new Date(data.as_of) : null;
   const asOfValid = asOf && !Number.isNaN(asOf.getTime()) ? asOf : null;
-  const volumeRatio = snapshotMetric(snapshot, 'volume_ratio');
-  const turnoverRate = snapshotMetric(snapshot, 'turnover_rate');
-  const notProvided = t('marketView.flow.notProvided');
 
   return (
     <div className="flow-panel" data-testid="market-indicators">
@@ -125,21 +115,6 @@ export function MarketIndicatorsPanel({ symbol, snapshot }: MarketIndicatorsPane
                 ))}
               </section>
             ))}
-            <section className="flow-indicator-group">
-              <h3>{t('marketView.flow.turnover')}</h3>
-              <div className="flow-indicator-row">
-                <span className="flow-indicator-label">{t('marketView.flow.volumeRatio')}</span>
-                <span className="flow-indicator-value" title={volumeRatio == null ? notProvided : undefined}>
-                  {volumeRatio != null ? number2(volumeRatio, locale) : '—'}
-                </span>
-              </div>
-              <div className="flow-indicator-row">
-                <span className="flow-indicator-label">{t('marketView.flow.turnoverRate')}</span>
-                <span className="flow-indicator-value" title={turnoverRate == null ? notProvided : undefined}>
-                  {turnoverRate != null ? `${number2(turnoverRate, locale)}%` : '—'}
-                </span>
-              </div>
-            </section>
           </div>
           <p className="flow-indicator-note">{t('marketView.flow.intradayNote')}</p>
         </div>

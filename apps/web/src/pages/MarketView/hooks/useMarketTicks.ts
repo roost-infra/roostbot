@@ -24,7 +24,11 @@ export interface MarketTicksResult {
   volumeUnit: string;
   loading: boolean;
   error: Error | null;
-  /** A poll failed after an earlier answer landed; the old tape stays up. */
+  /**
+   * The backend served a cached tape (`stale: true` / `Warning: 110`), or a
+   * poll failed after an earlier answer landed. The old tape stays up and the
+   * panel labels it rather than blanking.
+   */
   stale: boolean;
   refetch: () => void;
 }
@@ -47,7 +51,7 @@ export function useMarketTicks(symbol: string, { enabled }: { enabled: boolean }
     volumeUnit: query.data?.volume_unit ?? 'share',
     loading: query.isLoading,
     error: query.error,
-    stale: query.isError && query.data != null,
+    stale: query.data?.stale === true || (query.isError && query.data != null),
     refetch: () => { void query.refetch(); },
   };
 }

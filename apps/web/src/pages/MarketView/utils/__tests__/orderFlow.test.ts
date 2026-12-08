@@ -7,6 +7,7 @@ import {
   filterTicksByAmount,
   maxFlowVolume,
   tickAmount,
+  volumeInUnit,
 } from '../orderFlow';
 
 const tick = (over: Partial<MarketTick> = {}): MarketTick => ({
@@ -24,6 +25,13 @@ describe('tickAmount', () => {
 
   it('uses the share count as-is for a share-quoted venue', () => {
     expect(tickAmount(tick({ price: 10, volume: 500 }), 'share')).toBe(5000);
+  });
+});
+
+describe('volumeInUnit', () => {
+  it('prints a shares-normalized aggregate back in the venue unit', () => {
+    expect(volumeInUnit(20_000, 'lot')).toBe(200);
+    expect(volumeInUnit(20_000, 'share')).toBe(20_000);
   });
 });
 

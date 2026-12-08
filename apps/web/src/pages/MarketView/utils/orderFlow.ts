@@ -27,6 +27,16 @@ export function tickAmount(tick: MarketTick, volumeUnit: string): number {
   return tick.price * shares;
 }
 
+/**
+ * A shares-normalized volume back in the venue's own unit. The profile
+ * aggregates in shares (so lot- and share-quoted venues scale alike), but the
+ * panel prints figures beside the `volume_unit` label: showing the share count
+ * as "lots" would overstate an A-share tape by 100×.
+ */
+export function volumeInUnit(shares: number, volumeUnit: string): number {
+  return volumeUnit === 'lot' ? shares / 100 : shares;
+}
+
 /** Trades at or above `minAmount`; a non-positive threshold keeps every trade. */
 export function filterTicksByAmount(
   ticks: readonly MarketTick[],

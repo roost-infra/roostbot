@@ -128,13 +128,14 @@ export function MarketFlowDock({ symbol, snapshot, defaultCollapsed = false }: M
               volumeUnit={tape.volumeUnit}
               currency={currency}
               minAmount={minAmount}
+              onMinAmountChange={setMinAmount}
               loading={tape.loading}
               error={tape.error}
               stale={tape.stale}
               refetch={tape.refetch}
             />
           )}
-          {tab === 'indicators' && <MarketIndicatorsPanel symbol={symbol} snapshot={snapshot} />}
+          {tab === 'indicators' && <MarketIndicatorsPanel symbol={symbol} />}
         </div>
       )}
     </section>

@@ -228,6 +228,9 @@ export interface MarketTicksResponse {
   count: number;
   volume_unit: 'lot' | 'share' | string;
   details: MarketTick[];
+  /** The upstream served a cached answer; the backend also adds `Warning: 110`. */
+  stale?: boolean | null;
+  source?: string | null;
 }
 
 /**
@@ -247,11 +250,17 @@ export async function fetchTicks(
   const symbolUpper = symbol.trim().toUpperCase();
   const market = isIndexFamilySpelling(symbolUpper) ? 'indexes' : 'stocks';
   const clamped = Math.min(100, Math.max(1, Math.trunc(limit)));
-  const { data } = await api.get<MarketTicksResponse>(
+  const { data, headers } = await api.get<MarketTicksResponse>(
     `/api/v1/market-data/details/${market}/${encodeURIComponent(symbolUpper)}`,
     { params: { limit: clamped }, signal },
   );
-  return data;
+  // A degraded upstream is a 200 with a cached body (`stale: true`) plus the
+  // same `Warning: 110` the indicator endpoint uses. Either signal is enough:
+  // the panel must say "stale" rather than pass the old tape off as live.
+  return {
+    ...data,
+    stale: data.stale === true || (headers?.warning ?? '').includes('110'),
+  };
 }
 
 export type IndicatorPeriod = '1day' | '1week' | '1month';

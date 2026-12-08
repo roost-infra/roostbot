@@ -4981,10 +4981,6 @@
       "week": "周",
       "month": "月",
       "indicatorsFailed": "读取指标失败。",
-      "turnover": "量价",
-      "volumeRatio": "量比",
-      "turnoverRate": "换手率",
-      "notProvided": "该数据源未提供",
       "intradayNote": "分时指标用图表叠加；本面板为后端的日/周/月序列。"
     },
     "companyOverview": "公司概览",

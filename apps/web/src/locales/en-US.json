@@ -4995,10 +4995,6 @@
       "week": "Week",
       "month": "Month",
       "indicatorsFailed": "Could not read indicators.",
-      "turnover": "Turnover",
-      "volumeRatio": "Volume ratio",
-      "turnoverRate": "Turnover rate",
-      "notProvided": "Not provided by this source",
       "intradayNote": "Intraday indicators stay on the chart overlays; this panel reads the backend's day/week/month series."
     },
     "companyOverview": "Company Overview",

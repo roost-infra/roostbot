@@ -13,6 +13,7 @@ import { compactNumber, paddedClockTime } from '@/lib/format';
 import { formatMoney } from '@/lib/bars';
 import type { MarketTick } from '../utils/api';
 import { filterTicksByAmount, tickAmount } from '../utils/orderFlow';
+import { FlowThresholdInput } from './FlowThresholdInput';
 
 function tickTime(tick: MarketTick, locale: string): string {
   if (typeof tick.time_iso === 'string' && tick.time_iso.length >= 19) return tick.time_iso.slice(11, 19);
@@ -61,22 +62,7 @@ export function TickTapePanel({
     <div className="flow-panel" data-testid="market-tick-tape">
       <div className="flow-panel-head">
         <span className="flow-panel-title">{t('marketView.flow.ticks')}</span>
-        <label className="flow-threshold">
-          <span>{t('marketView.flow.bigOrder')}</span>
-          <input
-            type="number"
-            min={0}
-            step={1000}
-            inputMode="numeric"
-            value={minAmount > 0 ? minAmount : ''}
-            placeholder={t('marketView.flow.allOrders')}
-            onChange={(event) => {
-              const next = Number(event.target.value);
-              onMinAmountChange(Number.isFinite(next) && next > 0 ? next : 0);
-            }}
-            aria-label={t('marketView.flow.bigOrderHint')}
-          />
-        </label>
+        <FlowThresholdInput minAmount={minAmount} onMinAmountChange={onMinAmountChange} />
         <span className="flow-panel-hint">
           {t('marketView.flow.shown', { shown: visible.length, total: ticks.length })}
         </span>

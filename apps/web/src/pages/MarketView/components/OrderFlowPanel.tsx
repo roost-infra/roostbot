@@ -16,13 +16,16 @@ import {
   aggregateOrderFlow,
   filterTicksByAmount,
   maxFlowVolume,
+  volumeInUnit,
 } from '../utils/orderFlow';
+import { FlowThresholdInput } from './FlowThresholdInput';
 
 export interface OrderFlowPanelProps {
   ticks: readonly MarketTick[];
   volumeUnit: string;
   currency: string | null;
   minAmount: number;
+  onMinAmountChange: (value: number) => void;
   loading: boolean;
   error: Error | null;
   stale: boolean;
@@ -34,6 +37,7 @@ export function OrderFlowPanel({
   volumeUnit,
   currency,
   minAmount,
+  onMinAmountChange,
   loading,
   error,
   stale,
@@ -50,15 +54,15 @@ export function OrderFlowPanel({
     [visible, volumeUnit],
   );
   const max = maxFlowVolume(buckets);
-  const shownVolume = visible.reduce((sum, tick) => {
-    const shares = volumeUnit === 'lot' ? tick.volume * 100 : tick.volume;
-    return sum + shares;
-  }, 0);
+  // Ticks already arrive in the venue's unit; the buckets are shares, so print
+  // them back in `volume_unit` before labelling them.
+  const shownVolume = visible.reduce((sum, tick) => sum + tick.volume, 0);
 
   return (
     <div className="flow-panel" data-testid="market-order-flow">
       <div className="flow-panel-head">
         <span className="flow-panel-title">{t('marketView.flow.flow')}</span>
+        <FlowThresholdInput minAmount={minAmount} onMinAmountChange={onMinAmountChange} />
         <span className="flow-panel-hint">
           {t('marketView.flow.flowHint')} · {t('marketView.flow.shown', { shown: visible.length, total: ticks.length })}
         </span>
@@ -100,7 +104,7 @@ export function OrderFlowPanel({
                     <span className="flow-bar flow-bar--buy" style={{ width: `${buyWidth}%` }} />
                   </span>
                   <span className="flow-profile-total">
-                    {compactNumber(bucket.total, locale)}
+                    {compactNumber(volumeInUnit(bucket.total, volumeUnit), locale)}
                   </span>
                 </div>
               );
