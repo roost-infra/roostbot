@@ -675,8 +675,12 @@ pub(crate) async fn load_history(
 /// 为什么不能只取"窗口里最后一条 `Reasoning`"：被中断那步要是压根没产生推理
 /// （非思考模型 / 模型没想），最后一条就属于**更早的一步**。挂上去不会 400
 /// （DeepSeek 只校验"有没有"），但等于把上一步的思考塞给这一步。
-/// 判据是 `ToolResult`：被中断那步的工具还没执行、不会有结果，所以反向扫到
-/// `ToolResult` 就说明已经跨过一步边界，直接判无。
+///
+/// 两个边界，反向扫到就停，与 `roostbot_history::project` 的
+/// `pending_reasoning` 边界保持一致：
+/// - `ToolResult`：被中断那步的工具还没执行、不会有结果，扫到就说明跨过了步；
+/// - `UserMessage`：扫到就说明跨过了轮——上一轮"只留下推理、没有结果"（半途
+///   取消 / 模型报错）时，那段推理属于上一轮的模型步，不能借给这一轮。
 async fn last_reasoning_text(state: &AppState, thread_id: ThreadId) -> Option<String> {
     let stored = state
         .stores
@@ -688,7 +692,12 @@ async fn last_reasoning_text(state: &AppState, thread_id: ThreadId) -> Option<St
         .items
         .iter()
         .rev()
-        .take_while(|item| !matches!(item.kind, ItemKind::ToolResult { .. }))
+        .take_while(|item| {
+            !matches!(
+                item.kind,
+                ItemKind::ToolResult { .. } | ItemKind::UserMessage { .. }
+            )
+        })
         .find_map(|item| match &item.kind {
             ItemKind::Reasoning { text } if !text.is_empty() => Some(text.clone()),
             _ => None,
@@ -2595,6 +2604,51 @@ mod tests {
             last_reasoning_text(&state, without_reasoning).await,
             None,
             "跨过工具结果就说明那是更早一步的推理"
+        );
+
+        // 跨轮：上一轮想过、也答了，这一轮首步没推理就要审批——不能把上一轮的
+        // 推理当成这一步的。
+        let across_turns = ThreadId::now();
+        store
+            .create(thread(across_turns), "user-a")
+            .await
+            .expect("建线程");
+        for kind in [
+            ItemKind::UserMessage {
+                text: "上一个问题".to_owned(),
+                images: Vec::new(),
+            },
+            ItemKind::Reasoning {
+                text: "上一轮的思考".to_owned(),
+            },
+            ItemKind::AgentMessage {
+                text: "上一轮的回答".to_owned(),
+            },
+            ItemKind::UserMessage {
+                text: "这一轮".to_owned(),
+                images: Vec::new(),
+            },
+            ItemKind::ToolCall {
+                call_id: "c9".to_owned(),
+                name: "place_order".to_owned(),
+                args: serde_json::json!({}),
+            },
+        ] {
+            store
+                .append(
+                    across_turns,
+                    ThreadEvent::ItemUpserted {
+                        run_id,
+                        item: item(turn_id, kind),
+                    },
+                )
+                .await
+                .expect("写 item");
+        }
+        assert_eq!(
+            last_reasoning_text(&state, across_turns).await,
+            None,
+            "跨过 user 就说明那是上一轮的推理"
         );
     }
 

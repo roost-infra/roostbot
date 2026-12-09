@@ -74,7 +74,7 @@ SDK 响应/流           →  ModelResponse（文本、tool_calls、usage、fini
 | 事项 | 为什么必须自己做 |
 |---|---|
 | **usage 归一化** | 计费要求每个 token 都看得见；不同 provider 字段名与粒度不同（有的给 cache 读写分开计） |
-| **reasoning 内容** | DeepSeek 的 `reasoning_content`、Anthropic 的 thinking block、OpenAI 的 reasoning summary，需要统一成一个 `reasoning` 字段 |
+| **reasoning 内容** | DeepSeek 的 `reasoning_content`、Anthropic 的 thinking block、OpenAI 的 reasoning summary，需要统一成一个 `reasoning` 字段。**写回条件**：OpenAI 兼容适配器在该字段非空时把它写回 assistant 的 `reasoning_content`（空串是 no-op，非思考模型请求体逐字节不变）；`HistoryProjection` 只把它留给带 `tool_calls` 的 assistant——DeepSeek 思考模式要求"以工具结果结尾"的请求里**每一条** `tool_calls` assistant 都带上它，缺一条整条 400，而纯文本回复带着它只是烧 token。步骤边界：不跨 `user`（换轮）、不跨 `ToolResult`（下一步）。该字段参与 `request_digest`；旧 transcript 全为 `null`，空值不写键，历史指纹不变。见 ADR 0055 |
 | **prompt 缓存标记** | Anthropic 的 `cache_control` 断点、OpenAI 的自动缓存——前者必须透传原始 JSON，SDK 类型可能没暴露 |
 | **错误映射** | `429` / `5xx` / `context_length_exceeded` / `content_filter` → 我们的 `ModelError`（`Upstream` / `ContextOverflow` / `Refused`） |
 | **provider 专属字段** | 例如 `reasoning_effort`、`parallel_tool_calls`、`response_format`。留一个 `extra: serde_json::Value` 透传口，不要为每个字段加一个 Rust 字段 |
