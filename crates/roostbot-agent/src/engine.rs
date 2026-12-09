@@ -1265,6 +1265,10 @@ impl Engine {
         loop {
             let mut streamed_text = String::new();
             let mut streamed_reasoning = String::new();
+            // 推理增量先攒起来：`AgentEvent::Reasoning` 在投影层是**一次性快照**
+            // （一个事件 = 一个 item）。按 chunk 发会把一步的思考拆成几十条
+            // "Thought for <1s"，所以这里只在"正文要开始了"或"流结束"时发一次。
+            let mut pending_reasoning = String::new();
             let mut emitted_delta = false;
 
             // `model.call` span：一次**尝试**一个 span（重试是新的上游请求），
@@ -1276,12 +1280,18 @@ impl Engine {
                     emitted_delta = true;
                     match piece {
                         StreamPiece::Text(text) => {
+                            // 正文开始 = 思考结束：把攒好的推理发一条，顺序才不会倒。
+                            if !pending_reasoning.is_empty() {
+                                ctx.emit(AgentEvent::Reasoning {
+                                    text: std::mem::take(&mut pending_reasoning),
+                                });
+                            }
                             streamed_text.push_str(&text);
                             ctx.emit(AgentEvent::TextDelta { text });
                         }
                         StreamPiece::Reasoning(text) => {
                             streamed_reasoning.push_str(&text);
-                            ctx.emit(AgentEvent::Reasoning { text });
+                            pending_reasoning.push_str(&text);
                         }
                     }
                 };
@@ -1290,6 +1300,12 @@ impl Engine {
 
             match result {
                 Ok(response) => {
+                    // 整步只有推理、没有正文（例如纯工具调用步）：在这里补发。
+                    if !pending_reasoning.is_empty() {
+                        ctx.emit(AgentEvent::Reasoning {
+                            text: std::mem::take(&mut pending_reasoning),
+                        });
+                    }
                     return Ok(StreamedResponse {
                         response,
                         text: streamed_text,
@@ -2196,6 +2212,11 @@ mod tests {
         Fail(ModelError),
         /// 先发一段增量再失败（验证"已发增量不再重试"）。
         DeltaThenFail(ModelError),
+        /// 推理分多片推送、然后正文（验证推理被聚合成**一条**事件）。
+        ReasoningThenText {
+            reasoning: &'static [&'static str],
+            text: &'static str,
+        },
     }
 
     #[derive(Debug)]
@@ -2226,7 +2247,9 @@ mod tests {
         async fn complete(&self, _request: &ModelRequest) -> Result<ModelResponse, ModelError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.next() {
-                Some(FakeStep::Text(text)) => Ok(text_response(text)),
+                Some(FakeStep::Text(text) | FakeStep::ReasoningThenText { text, .. }) => {
+                    Ok(text_response(text))
+                }
                 Some(FakeStep::ToolCall(name)) => Ok(tool_call_response(name)),
                 Some(FakeStep::Fail(err) | FakeStep::DeltaThenFail(err)) => Err(err),
                 None => Err(ModelError::Upstream("脚本已耗尽".to_owned())),
@@ -2244,6 +2267,13 @@ mod tests {
                     sink(StreamPiece::Text(text.to_owned()));
                     Ok(text_response(text))
                 }
+                Some(FakeStep::ReasoningThenText { reasoning, text }) => {
+                    for piece in reasoning {
+                        sink(StreamPiece::Reasoning((*piece).to_owned()));
+                    }
+                    sink(StreamPiece::Text(text.to_owned()));
+                    Ok(text_response(text))
+                }
                 Some(FakeStep::ToolCall(name)) => Ok(tool_call_response(name)),
                 Some(FakeStep::DeltaThenFail(err)) => {
                     sink(StreamPiece::Text("半截".to_owned()));
@@ -2253,6 +2283,48 @@ mod tests {
                 None => Err(ModelError::Upstream("脚本已耗尽".to_owned())),
             }
         }
+    }
+
+    /// 推理按 chunk 进来，但只该产生**一条** `AgentEvent::Reasoning`。
+    ///
+    /// 回归现场：投影层把 `Reasoning` 当一次性快照（一个事件 = 一个 item），
+    /// 按 chunk 发会让前端出现几十条 "Thought for <1s"。
+    #[tokio::test]
+    async fn reasoning_chunks_are_coalesced_into_one_event() {
+        let engine = Engine::new(
+            Arc::new(FakeModel::new(vec![FakeStep::ReasoningThenText {
+                reasoning: &["先看", "用户", "在问", "什么"],
+                text: "答案是 7",
+            }])),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        engine.run(&mut ctx).await.expect("回合应成功");
+
+        let events = sink.events();
+        let reasoning: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Reasoning { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, vec!["先看用户在问什么"], "推理应合并成一条");
+
+        // 顺序：推理在正文之前（否则 UI 里正文会先出现、思考后补）。
+        let reasoning_at = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::Reasoning { .. }))
+            .expect("有推理事件");
+        let text_at = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::TextDelta { .. }))
+            .expect("有正文增量");
+        assert!(reasoning_at < text_at, "推理必须排在正文之前");
     }
 
     #[tokio::test]
