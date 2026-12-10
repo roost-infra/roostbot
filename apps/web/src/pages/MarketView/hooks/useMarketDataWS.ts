@@ -27,6 +27,7 @@ import { getAccessToken } from '@/lib/authToken';
 import { writeQuoteFromWs } from '@/lib/quotes';
 import { timezoneForSymbol, usClassShare } from '@/lib/bars/exchanges';
 import { utcMsToChartSec } from '@/lib/utils';
+import { parseOrderBook, type OrderBook } from '../utils/orderBook';
 
 // Reconnect parameters
 const INITIAL_BACKOFF_MS = 1000;
@@ -42,6 +43,8 @@ const TICK_SWEEP_MS = 30000;
 
 /** What a feature-off hook exposes: no prints, whatever an old socket buffered. */
 const EMPTY_PRICES: Map<string, PriceUpdate> = new Map();
+/** Depth is part of the same frames; a feature-off surface draws the polled snapshot. */
+const EMPTY_ORDER_BOOKS: Map<string, OrderBook> = new Map();
 
 /** The day's figures a quote row carries; ticks repeat them (same source). */
 interface SessionFigures {
@@ -96,6 +99,13 @@ export type DataLevel = 'second' | 'minute' | null;
 
 export interface UseMarketDataWSReturn {
   prices: Map<string, PriceUpdate>;
+  /**
+   * Live five-level depth per subscribed symbol, from the `bids` / `asks` the
+   * v1 `snapshot` / `tick` frames already carry. A symbol the source has no
+   * depth for is absent; the depth panel falls back to the polled snapshot.
+   * No frame field is added for this (issue #86 owns the tick shape).
+   */
+  orderBooks: Map<string, OrderBook>;
   connectionStatus: ConnectionStatus;
   dataLevel: DataLevel;
   ginlixDataEnabled: boolean;
@@ -117,6 +127,9 @@ interface SnapshotRow {
   amount?: number | null;
   vwap?: number | null;
   as_of?: number | null;
+  /** Five-level depth; null / absent when the source has none. */
+  bids?: unknown;
+  asks?: unknown;
 }
 
 /** A server frame, narrowed per `type`. */
@@ -135,6 +148,9 @@ interface WsFrame {
   volume?: number | null;
   amount?: number | null;
   vwap?: number | null;
+  /** Depth repeated by every tick, like the day's figures above. */
+  bids?: unknown;
+  asks?: unknown;
   ts?: number;
   seq?: number;
   code?: string;
@@ -165,6 +181,7 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
   const marketWsEnabled = useFeatureEnabled('market_ws');
   const wsEnabled = marketEnabled && marketWsEnabled;
   const [prices, setPrices] = useState<Map<string, PriceUpdate>>(() => new Map());
+  const [orderBooks, setOrderBooks] = useState<Map<string, OrderBook>>(() => new Map());
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
   const [dataLevel, setDataLevel] = useState<DataLevel>(null);
   const [ginlixDataEnabled, setGinlixDataEnabled] = useState(wsEnabled);
@@ -240,6 +257,18 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
       const rows = Array.isArray(frame.symbols) ? frame.symbols : [];
       if (rows.length === 0) return;
       const now = Date.now();
+      // Depth travels in the same rows as the quote; a null book in the frame
+      // means the source has none, so a previously drawn book is dropped rather
+      // than left to look live. Read it before the setState updater below: the
+      // updater runs on the next render, after this callback has returned.
+      const books = new Map<string, OrderBook | null>();
+      for (const row of rows) {
+        if (!row?.symbol || num(row.price) == null) continue;
+        const book = parseOrderBook(row.bids, row.asks);
+        for (const spelling of subscribedSpellings(subscribedRef.current, row.symbol)) {
+          books.set(spelling, book);
+        }
+      }
       setPrices((prev) => {
         const next = new Map(prev);
         for (const row of rows) {
@@ -268,6 +297,16 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
         }
         return next;
       });
+      if (books.size > 0) {
+        setOrderBooks((prev) => {
+          const next = new Map(prev);
+          for (const [spelling, book] of books) {
+            if (book) next.set(spelling, book);
+            else next.delete(spelling);
+          }
+          return next;
+        });
+      }
     },
     [priceUpdateOf, queryClient],
   );
@@ -306,11 +345,20 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
       };
       sessionDataRef.current.set(frame.symbol, figures);
       const spellings = subscribedSpellings(subscribedRef.current, frame.symbol);
+      const book = parseOrderBook(frame.bids, frame.asks);
       setPrices((prev) => {
         const next = new Map(prev);
         for (const spelling of spellings) {
           receivedAtRef.current.set(spelling, now);
           next.set(spelling, priceUpdateOf(spelling, price, change, changePercent, figures, timestamp));
+        }
+        return next;
+      });
+      setOrderBooks((prev) => {
+        const next = new Map(prev);
+        for (const spelling of spellings) {
+          if (book) next.set(spelling, book);
+          else next.delete(spelling);
         }
         return next;
       });
@@ -414,8 +462,9 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
       // first snapshot is the authority, so seq dedupe state does not survive it.
       lastSeqRef.current.clear();
       // A tick from a closed socket is history: the next connection is live
-      // only once it delivers one of its own.
+      // only once it delivers one of its own. Depth goes with it.
       setPrices((prev) => (prev.size ? new Map() : prev));
+      setOrderBooks((prev) => (prev.size ? new Map() : prev));
 
       if (!mountedRef.current) return;
 
@@ -506,6 +555,12 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
         sessionDataRef.current.delete(symbol);
         lastSeqRef.current.delete(symbol);
       }
+      setOrderBooks((prev) => {
+        if (!removedSymbols.some((symbol) => prev.has(symbol))) return prev;
+        const next = new Map(prev);
+        for (const symbol of removedSymbols) next.delete(symbol);
+        return next;
+      });
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ action: 'unsubscribe', symbols: removedSymbols }));
       }
@@ -538,6 +593,10 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
     const sweep = setInterval(() => {
       const cutoff = Date.now() - TICK_MAX_AGE_MS;
       setPrices((prev) => {
+        const fresh = [...prev].filter(([sym]) => (receivedAtRef.current.get(sym) ?? 0) >= cutoff);
+        return fresh.length === prev.size ? prev : new Map(fresh);
+      });
+      setOrderBooks((prev) => {
         const fresh = [...prev].filter(([sym]) => (receivedAtRef.current.get(sym) ?? 0) >= cutoff);
         return fresh.length === prev.size ? prev : new Map(fresh);
       });
@@ -575,6 +634,7 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
   // the (stateful) connect path: fail closed on the flags themselves.
   return {
     prices: wsEnabled ? prices : EMPTY_PRICES,
+    orderBooks: wsEnabled ? orderBooks : EMPTY_ORDER_BOOKS,
     connectionStatus: wsEnabled ? connectionStatus : 'disabled',
     dataLevel,
     ginlixDataEnabled: wsEnabled && ginlixDataEnabled,

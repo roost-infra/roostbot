@@ -57,6 +57,12 @@ export type QuoteTier = 'realtime' | 'delayed_15m' | 'eod';
 
 // --- Stock Snapshot ---
 
+/** One price level of an order book. Volume is in the venue's own unit. */
+export interface OrderBookLevel {
+  price: number;
+  volume: number;
+}
+
 /**
  * One snapshot row as the snapshot endpoints send it (batch and single-symbol
  * alike). The one wire type: the quote layer's `QuoteRow` and the dashboard's
@@ -96,6 +102,9 @@ export interface SnapshotData {
   as_of?: number | null;
   /** Freshness measured for this quote at response time. */
   freshness?: Freshness | null;
+  /** Five-level depth when the source has it; null/absent when it has none. */
+  bids?: OrderBookLevel[] | null;
+  asks?: OrderBookLevel[] | null;
   [key: string]: unknown;
 }
 

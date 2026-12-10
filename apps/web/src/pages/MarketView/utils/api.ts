@@ -205,6 +205,172 @@ export async function fetchAnalystData(symbol: string, { signal }: { signal?: Ab
   }
 }
 
+// --- Tape / order flow / indicators (issue #110) --------------------------
+
+/**
+ * One trade from `GET /market-data/details/{market}/{symbol}`.
+ *
+ * `time` is Unix milliseconds and `time_iso` the venue clock. Volume is in the
+ * unit the response names: A-share lots (`lot`) or shares (`share`); the tape
+ * converts a lot to 100 shares when it computes a trade's amount.
+ */
+export interface MarketTick {
+  time: number;
+  time_iso?: string | null;
+  price: number;
+  volume: number;
+  side?: 'buy' | 'sell' | 'neutral' | null;
+}
+
+export interface MarketTicksResponse {
+  symbol: string;
+  as_of?: string | null;
+  count: number;
+  volume_unit: 'lot' | 'share' | string;
+  details: MarketTick[];
+  /** The upstream served a cached answer; the backend also adds `Warning: 110`. */
+  stale?: boolean | null;
+  source?: string | null;
+}
+
+/**
+ * GET /api/v1/market-data/details/{stocks|indexes}/{symbol} — recent trades.
+ *
+ * The page polls this while the tape / order-flow tab is open. The WS tick
+ * frame is deliberately not extended for per-trade data: issue #86 owns the
+ * tick shape (OHLC / volume) and any push semantics; this reuses the existing
+ * REST endpoint, which issue #110 names as the fallback.
+ */
+export async function fetchTicks(
+  symbol: string,
+  limit = 100,
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<MarketTicksResponse> {
+  if (!symbol || !symbol.trim()) throw new Error('Symbol is required');
+  const symbolUpper = symbol.trim().toUpperCase();
+  const market = isIndexFamilySpelling(symbolUpper) ? 'indexes' : 'stocks';
+  const clamped = Math.min(100, Math.max(1, Math.trunc(limit)));
+  const { data, headers } = await api.get<MarketTicksResponse>(
+    `/api/v1/market-data/details/${market}/${encodeURIComponent(symbolUpper)}`,
+    { params: { limit: clamped }, signal },
+  );
+  // A degraded upstream is a 200 with a cached body (`stale: true`) plus the
+  // same `Warning: 110` the indicator endpoint uses. Either signal is enough:
+  // the panel must say "stale" rather than pass the old tape off as live.
+  return {
+    ...data,
+    stale: data.stale === true || (headers?.warning ?? '').includes('110'),
+  };
+}
+
+export type IndicatorPeriod = '1day' | '1week' | '1month';
+
+/** One daily/weekly/monthly bar of the indicator answer (the endpoint's `{t,o,h,l,c,v}`). */
+export interface IndicatorBar {
+  /** Trading date, `YYYY-MM-DD`. */
+  time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+/** One indicator line, aligned 1:1 with `bars`; warm-up values are null. */
+export type IndicatorLine = Array<number | null>;
+
+export interface MarketIndicatorsData {
+  symbol: string;
+  period: IndicatorPeriod;
+  as_of: string | null;
+  bars: IndicatorBar[];
+  /** Grouped by indicator (`MA`, `EMA`, `MACD`, …), then by line. */
+  indicators: Record<string, Record<string, IndicatorLine>>;
+}
+
+export interface MarketIndicatorsResult {
+  data: MarketIndicatorsData;
+  /** True when the endpoint served a stale daily series (`Warning: 110`). */
+  stale: boolean;
+}
+
+function indicatorBarOf(raw: unknown): IndicatorBar | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const time = typeof row.t === 'string' ? row.t : null;
+  const close = typeof row.c === 'number' && Number.isFinite(row.c) ? row.c : null;
+  if (!time || close === null) return null;
+  const numberOr = (value: unknown, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  return {
+    time,
+    open: numberOr(row.o, close),
+    high: numberOr(row.h, close),
+    low: numberOr(row.l, close),
+    close,
+    volume: numberOr(row.v, 0),
+  };
+}
+
+function indicatorLinesOf(raw: unknown): Record<string, Record<string, IndicatorLine>> {
+  if (!raw || typeof raw !== 'object') return {};
+  const groups: Record<string, Record<string, IndicatorLine>> = {};
+  for (const [group, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object') continue;
+    const lines: Record<string, IndicatorLine> = {};
+    for (const [name, line] of Object.entries(value as Record<string, unknown>)) {
+      lines[name] = Array.isArray(line)
+        ? line.map((point) => (typeof point === 'number' && Number.isFinite(point) ? point : null))
+        : [];
+    }
+    groups[group] = lines;
+  }
+  return groups;
+}
+
+/**
+ * GET /api/v1/market-data/indicators/{symbol} (ADR 0019 §6, #104 backend).
+ *
+ * Day / week / month only: the endpoint resamples daily bars server-side, and
+ * its shape is `{symbol, period, as_of, bars, indicators}` — no proxy envelope.
+ * The panel reads this instead of recomputing on the client, so its numbers
+ * stay the ones the backend's golden tests pin.
+ */
+export async function fetchIndicators(
+  symbol: string,
+  {
+    period = '1day',
+    days = 120,
+    periods = 'MA,EMA,MACD,KDJ,RSI,BOLL,ATR',
+    signal,
+  }: {
+    period?: IndicatorPeriod;
+    days?: number;
+    periods?: string;
+    signal?: AbortSignal;
+  } = {},
+): Promise<MarketIndicatorsResult> {
+  if (!symbol || !symbol.trim()) throw new Error('Symbol is required');
+  const symbolUpper = symbol.trim().toUpperCase();
+  const { data, headers } = await api.get<Record<string, unknown>>(
+    `/api/v1/market-data/indicators/${encodeURIComponent(symbolUpper)}`,
+    { params: { period, days, periods }, signal },
+  );
+  const bars = Array.isArray(data.bars)
+    ? data.bars.map(indicatorBarOf).filter((bar): bar is IndicatorBar => bar !== null)
+    : [];
+  return {
+    data: {
+      symbol: typeof data.symbol === 'string' ? data.symbol : symbolUpper,
+      period: typeof data.period === 'string' ? (data.period as IndicatorPeriod) : period,
+      as_of: typeof data.as_of === 'string' ? data.as_of : null,
+      bars,
+      indicators: indicatorLinesOf(data.indicators),
+    },
+    stale: (headers.warning ?? '').includes('110'),
+  };
+}
+
 /**
  * Delete a thread
  * @param {string} threadId - Thread ID to delete
