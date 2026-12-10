@@ -72,9 +72,13 @@ impl Default for ProjectionPolicy {
 /// 调用方负责保证 items 的顺序（`ItemRepo::list_by_thread` / 内存实现都按
 /// position 返回）；投影本身保持输入顺序。
 ///
-/// 丢弃：`reasoning` / `plan` / `approval_request` / `error`（不进入模型上下文）。
+/// 丢弃：`plan` / `approval_request` / `error`（不进入模型上下文）。
 ///
-/// `provider_opaque` 是例外：它不显示给用户，但必须挂回紧邻的 assistant
+/// `reasoning` 是**有条件保留**：挂回同一步的 assistant，但最后只留给带
+/// `tool_calls` 的那条。DeepSeek 思考模式要求"以工具结果结尾"的请求回传
+/// `reasoning_content`（缺了整条 400），而纯文本回复带着它只是烧 token。
+///
+/// `provider_opaque` 同理是例外：它不显示给用户，但必须挂回紧邻的 assistant
 /// 消息（Anthropic 工具循环要求回传 thinking 签名，见 ADR 0041）。
 ///
 /// T8b 的头部不变量：
@@ -93,6 +97,14 @@ pub fn project(items: &[Item], policy: &ProjectionPolicy) -> Vec<Message> {
     });
 
     let mut messages = Vec::with_capacity(items.len());
+    // 推理正文先攒着，挂到**紧接着的那条 assistant** 上；回合收尾时再把
+    // 没有 `tool_calls` 的去掉（provider 只校验工具续跑那条，留着纯属浪费 token）。
+    let mut pending_reasoning: Option<String> = None;
+    // 本轮**当前模型步**的推理正文。与 `pending_reasoning` 的差别只有一点：
+    // 它在被第一条 assistant 取走之后仍然留在这里，好让同一步的**其余**工具调用
+    // （一次响应里 `c1` / `c2` 会被拆成两条 assistant）也能补上。换步时由
+    // `Reasoning` 覆盖、换轮时由 `UserMessage` 清空。
+    let mut step_reasoning: Option<String> = None;
     // 当前 turn 的第一条消息下标；`tool_call` 只并入**本 turn** 的 assistant。
     // 前导 system 之后才是第一条 user，所以初值取 system 的数量。
     let mut turn_start = 0;
@@ -150,10 +162,29 @@ pub fn project(items: &[Item], policy: &ProjectionPolicy) -> Vec<Message> {
                     .collect();
                 messages.push(Message::user_with_images(text.clone(), images));
                 turn_start = messages.len();
+                // 推理只属于**同一个 turn 的同一步**：上一轮要是只留下推理
+                // （半途被取消 / 模型报错，assistant 没落 Completed），到这里
+                // 必须作废，否则会被挂到下一轮某条带 `tool_calls` 的 assistant
+                // 上——回传的是别人的推理。
+                pending_reasoning = None;
+                step_reasoning = None;
             }
             // 只有完成的回复进上下文：started 的快照是空串（正文还在流）。
+            ItemKind::Reasoning { text } => {
+                // 不单独成消息：它是**同一步**的 assistant 回合的一部分。
+                // 新的一条 `Reasoning` 就是新的一步（引擎每步先发推理），所以
+                // 这里**覆盖**而不是追加。
+                if !text.is_empty() {
+                    pending_reasoning = Some(text.clone());
+                    step_reasoning = Some(text.clone());
+                }
+            }
             ItemKind::AgentMessage { text } if item.status == ItemStatus::Completed => {
-                messages.push(Message::assistant(text.clone(), Vec::new()));
+                let mut message = Message::assistant(text.clone(), Vec::new());
+                if let Some(reasoning) = pending_reasoning.take() {
+                    message = message.with_reasoning(reasoning);
+                }
+                messages.push(message);
             }
             // provider 不透明内容属于紧邻的 assistant 回合：有文本就挂到那条
             // 消息上；没有文本（模型只想了再调工具）就先建一条空 assistant，
@@ -194,11 +225,46 @@ pub fn project(items: &[Item], policy: &ProjectionPolicy) -> Vec<Message> {
                     });
                 if merge_into_current_turn {
                     // 模型同一次响应里既说了话又调了工具：合成一条 assistant 消息。
+                    // 正常情况下这条 assistant 已经在上面 `AgentMessage` 分支里
+                    // 拿走 `pending_reasoning` 了；这里再补一次是为了对齐引擎的
+                    // 续跑合并路径（`Engine::run_resume_calls`），免得某种 item
+                    // 顺序下推理悬空、最后被剥掉，回放时变成"缺 reasoning_content"。
                     if let Some(message) = messages.last_mut() {
                         message.tool_calls.push(call);
+                        if message.reasoning.is_none()
+                            && let Some(reasoning) = pending_reasoning.take()
+                        {
+                            message.reasoning = Some(reasoning);
+                        }
                     }
                 } else {
-                    messages.push(Message::assistant(String::new(), vec![call]));
+                    let mut message = Message::assistant(String::new(), vec![call]);
+                    if let Some(reasoning) = pending_reasoning.take() {
+                        message = message.with_reasoning(reasoning);
+                    } else if let Some(reasoning) = step_reasoning.clone().filter(|step| {
+                        // 同一步的第二次及以后的调用：一次响应里的 `c1` / `c2`
+                        // 会被拆成两条 assistant（item 顺序是
+                        // `ToolCall(c1) / ToolResult(c1) / ToolCall(c2) / ...`），
+                        // 而推理已经被 `c1` 那条 `take` 走了。provider 要求**每
+                        // 一条**带 `tool_calls` 的 assistant 都回传
+                        // `reasoning_content`，所以这里要给 `c2` 补一份。
+                        //
+                        // 这里有个**没法从 item 流里消除的歧义**：上面这段顺序
+                        // 与"下一步没产生推理、又直接调了一次工具"逐字节相同
+                        // （两者之间没有任何标记能区分），所以只能选一个方向。
+                        // 选"补上"：少字段是 400（功能坏掉），多字段只是把一个
+                        // 字段重复一遍（DeepSeek 不校验内容）。思考模式的模型每
+                        // 步都会先发 `Reasoning`，真走到这个分支的绝大多数情况
+                        // 就是同一步的并行调用。
+                        //
+                        // `holds_step_reasoning` 挡的是另一种情形：更早那条带
+                        // `tool_calls` 的 assistant 拿着的已经是**别的**推理
+                        // （换步但 `pending_reasoning` 为空），这时不补。
+                        holds_step_reasoning(&messages, step)
+                    }) {
+                        message = message.with_reasoning(reasoning);
+                    }
+                    messages.push(message);
                 }
             }
             ItemKind::ToolResult {
@@ -248,7 +314,6 @@ pub fn project(items: &[Item], policy: &ProjectionPolicy) -> Vec<Message> {
             }
             // 未完成的回复与以下类型都不进模型上下文。
             ItemKind::AgentMessage { .. }
-            | ItemKind::Reasoning { .. }
             | ItemKind::Plan { .. }
             | ItemKind::ApprovalRequest { .. }
             // 交棒命令的输出是 UI 事实（`command_output`）；工具结果已经以
@@ -270,7 +335,36 @@ pub fn project(items: &[Item], policy: &ProjectionPolicy) -> Vec<Message> {
         }
     }
 
+    // 思考模式的校验只针对"带 `tool_calls`、后面跟着工具结果"的 assistant；
+    // 其余消息保留 reasoning 纯属烧 token，这里统一剥掉。
+    for message in &mut messages {
+        if message.role != Role::Assistant || message.tool_calls.is_empty() {
+            message.reasoning = None;
+        }
+    }
     trim_to_window(messages, policy)
+}
+
+/// 窗口里"最近那条带 `tool_calls` 的 assistant"是不是正好拿着这段推理。
+///
+/// 反向只跳过 `tool` 消息（同一步工具调用的结果）：越过它就不是同一步了，
+/// `user`（换轮）、`assistant`（换步）或任何别的角色都判否。所以它天然不会
+/// 跨 `user` 边界。
+///
+/// 注意它**不能**区分"同一步的第二个调用"和"下一步的调用"——这两者在 item 流
+/// 里完全同形，见调用处的说明。
+fn holds_step_reasoning(messages: &[Message], step: &str) -> bool {
+    for message in messages.iter().rev() {
+        match message.role {
+            Role::Tool => {}
+            Role::Assistant => {
+                return !message.tool_calls.is_empty()
+                    && message.reasoning.as_deref() == Some(step);
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// 在 `user_message` 边界上裁掉过老的 turn。
@@ -373,6 +467,10 @@ mod tests {
         item(turn_id, ItemKind::AgentMessage { text: text.into() })
     }
 
+    fn reasoning(turn_id: TurnId, text: &str) -> Item {
+        item(turn_id, ItemKind::Reasoning { text: text.into() })
+    }
+
     fn tool_call(turn_id: TurnId, call_id: &str) -> Item {
         item(
             turn_id,
@@ -401,6 +499,192 @@ mod tests {
     }
 
     // ------------------------------------------------------- 历史投影
+
+    /// 推理挂在**同一步的 assistant** 上，且只保留给"带 tool_calls"的消息。
+    ///
+    /// 背景：DeepSeek 思考模式要求"以工具结果结尾"的请求回传 `reasoning_content`；
+    /// 纯文本回复不需要，留着只会烧 token。
+    #[test]
+    fn projection_restores_reasoning_only_for_tool_call_messages() {
+        let turn_id = TurnId::now();
+        let items = vec![
+            user(turn_id, "查一下"),
+            reasoning(turn_id, "先看行情"),
+            tool_call(turn_id, "c1"),
+            tool_result(turn_id, "c1", true),
+            reasoning(turn_id, "再总结"),
+            assistant(turn_id, "查到了"),
+        ];
+
+        let messages = project(&items, &ProjectionPolicy::default());
+        let assistant_with_tools = messages
+            .iter()
+            .find(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+            .expect("有工具调用的 assistant");
+        assert_eq!(
+            assistant_with_tools.reasoning.as_deref(),
+            Some("先看行情"),
+            "工具续跑的那条必须带 reasoning"
+        );
+
+        let plain = messages
+            .iter()
+            .find(|m| m.role == Role::Assistant && m.tool_calls.is_empty())
+            .expect("纯文本 assistant");
+        assert_eq!(plain.reasoning, None, "纯文本回复不该带 reasoning");
+    }
+
+    /// 一次响应里的**多个**工具调用，全部都要带上同一步的推理。
+    ///
+    /// item 顺序是 `Reasoning(R) / ToolCall(c1) / ToolResult(c1) / ToolCall(c2) /
+    /// ToolResult(c2)`（见 `roostbot-wire` 的事件映射），投影会把它们拆成两条
+    /// assistant；推理被 `c1` 那条取走之后，`c2` 那条不能是空的——provider 要求
+    /// **每一条**带 `tool_calls` 的 assistant 都有 `reasoning_content`。
+    #[test]
+    fn projection_gives_every_parallel_call_the_step_reasoning() {
+        let turn_id = TurnId::now();
+        let items = vec![
+            user(turn_id, "查两个"),
+            reasoning(turn_id, "先看行情"),
+            tool_call(turn_id, "c1"),
+            tool_result(turn_id, "c1", true),
+            tool_call(turn_id, "c2"),
+            tool_result(turn_id, "c2", true),
+        ];
+
+        let messages = project(&items, &ProjectionPolicy::default());
+        let with_tools: Vec<_> = messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+            .collect();
+        assert_eq!(with_tools.len(), 2, "并行调用仍拆成两条 assistant");
+        for message in with_tools {
+            assert_eq!(
+                message.reasoning.as_deref(),
+                Some("先看行情"),
+                "同一步的每个调用都要带本步推理，否则工具续跑时整条请求 400"
+            );
+        }
+    }
+
+    /// 换步之后要用**新的**推理，不能沿用上一步的。
+    ///
+    /// 与上面那个测试在 item 流里几乎一样，区别只在两步之间多了一条新的
+    /// `Reasoning`——它标记换步，上一段的推理到此为止。
+    #[test]
+    fn projection_uses_the_new_step_reasoning() {
+        let turn_id = TurnId::now();
+        let items = vec![
+            user(turn_id, "查两个"),
+            reasoning(turn_id, "先看行情"),
+            tool_call(turn_id, "c1"),
+            tool_result(turn_id, "c1", true),
+            reasoning(turn_id, "再看看资金面"),
+            tool_call(turn_id, "c2"),
+            tool_result(turn_id, "c2", true),
+        ];
+
+        let messages = project(&items, &ProjectionPolicy::default());
+        let with_tools: Vec<_> = messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+            .collect();
+        assert_eq!(with_tools.len(), 2);
+        assert_eq!(with_tools[0].reasoning.as_deref(), Some("先看行情"));
+        assert_eq!(
+            with_tools[1].reasoning.as_deref(),
+            Some("再看看资金面"),
+            "换步之后要用新的推理，不能沿用上一步的"
+        );
+    }
+
+    /// 兜底方向的钉子：两步之间**没有**新的 `Reasoning` 时（模型这一步没想），
+    /// 同形的 item 流无法与"同一步的并行调用"区分，这里**故意**补上上一步的
+    /// 推理。
+    ///
+    /// 想清楚再改：去掉这一条会让并行调用的第二个 assistant 缺
+    /// `reasoning_content` → 整条请求 400。多带一个字段没有任何 provider 会拒绝。
+    #[test]
+    fn projection_backfills_reasoning_when_a_later_tool_step_has_none() {
+        let turn_id = TurnId::now();
+        let items = vec![
+            user(turn_id, "查两个"),
+            reasoning(turn_id, "先看行情"),
+            tool_call(turn_id, "c1"),
+            tool_result(turn_id, "c1", true),
+            // 第二步没有 Reasoning：与并行调用在 item 流里同形。
+            tool_call(turn_id, "c2"),
+            tool_result(turn_id, "c2", true),
+        ];
+
+        let messages = project(&items, &ProjectionPolicy::default());
+        let with_tools: Vec<_> = messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+            .collect();
+        assert_eq!(with_tools.len(), 2);
+        assert_eq!(with_tools[0].reasoning.as_deref(), Some("先看行情"));
+        assert_eq!(
+            with_tools[1].reasoning.as_deref(),
+            Some("先看行情"),
+            "缺字段会 400，多字段不会；拿不准时补上"
+        );
+    }
+
+    /// 跨轮不补：`user` 是硬边界，即使上一条带 `tool_calls` 的 assistant 仍在
+    /// 窗口里，也不把它的推理挂到新轮的 assistant 上。
+    #[test]
+    fn projection_never_backfills_across_a_user_boundary() {
+        let turn_id = TurnId::now();
+        let items = vec![
+            user(turn_id, "第一个问题"),
+            reasoning(turn_id, "第一轮的推理"),
+            tool_call(turn_id, "c1"),
+            tool_result(turn_id, "c1", true),
+            user(turn_id, "第二个问题"),
+            tool_call(turn_id, "c2"),
+            tool_result(turn_id, "c2", true),
+        ];
+
+        let messages = project(&items, &ProjectionPolicy::default());
+        let with_tools: Vec<_> = messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+            .collect();
+        assert_eq!(with_tools.len(), 2);
+        assert_eq!(with_tools[1].tool_calls[0].id, "c2");
+        assert_eq!(
+            with_tools[1].reasoning, None,
+            "上一个回合的推理不能跨 user 边界续用"
+        );
+    }
+
+    /// 上一轮"只留下推理"（半途取消 / 模型报错，assistant 没落 Completed）时，
+    /// 这条推理**不能**被下一轮的 assistant 捡走。
+    ///
+    /// 判据是 user 边界：推理只属于同一个 turn 的同一步。
+    #[test]
+    fn projection_does_not_carry_reasoning_across_turns() {
+        let turn_id = TurnId::now();
+        let items = vec![
+            user(turn_id, "第一个问题"),
+            reasoning(turn_id, "想了个开头就被打断了"),
+            // 这里本该有 assistant，但那一轮被取消，没落 Completed。
+            user(turn_id, "第二个问题"),
+            tool_call(turn_id, "c1"),
+            tool_result(turn_id, "c1", true),
+        ];
+
+        let messages = project(&items, &ProjectionPolicy::default());
+        let assistant_with_tools = messages
+            .iter()
+            .find(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+            .expect("有工具调用的 assistant");
+        assert_eq!(
+            assistant_with_tools.reasoning, None,
+            "上一轮的推理不能挂到这一轮的工具续跑消息上"
+        );
+    }
 
     #[test]
     fn projection_keeps_tool_pairs() {
@@ -482,6 +766,55 @@ mod tests {
         assert_eq!(messages[1].tool_calls[0].id, "c1");
     }
 
+    /// 同一步里"先推理、再 thinking 签名、再调工具"（引擎的事件顺序就是这样：
+    /// `Reasoning` → `ProviderOpaque` → `ToolCallStarted`）时，推理不能被那条
+    /// 由 `ProviderOpaque` 提前建出来的空 assistant 挡住而丢掉。
+    ///
+    /// 丢了的后果不是少显示一段文字，而是工具续跑时这条 assistant 缺
+    /// `reasoning_content` → 整条请求 400。
+    #[test]
+    fn projection_keeps_reasoning_when_opaque_content_precedes_the_tool_call() {
+        let turn_id = TurnId::now();
+        let items = vec![
+            user(turn_id, "查一下"),
+            reasoning(turn_id, "先看盘口"),
+            item(
+                turn_id,
+                ItemKind::ProviderOpaque {
+                    blocks: vec![roostbot_core::ProviderOpaqueBlock::Thinking {
+                        index: 0,
+                        thinking: "先看盘口".into(),
+                        signature: Some("sig-1".into()),
+                    }],
+                },
+            ),
+            tool_call(turn_id, "c1"),
+            tool_result(turn_id, "c1", true),
+        ];
+
+        let messages = project(&items, &ProjectionPolicy::default());
+
+        let assistant_with_tools = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
+            .expect("有工具调用的 assistant");
+        assert_eq!(assistant_with_tools.tool_calls[0].id, "c1");
+        assert_eq!(
+            assistant_with_tools.reasoning.as_deref(),
+            Some("先看盘口"),
+            "推理被 ProviderOpaque 建出来的空 assistant 吞掉了"
+        );
+        assert_eq!(assistant_with_tools.opaque.len(), 1, "签名块也要在");
+        // 不能因此多出一条 assistant（前缀会变，缓存与回放都对不上）。
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == Role::Assistant)
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn projection_synthesizes_assistant_when_tool_call_has_no_text() {
         let turn_id = TurnId::now();
@@ -504,6 +837,10 @@ mod tests {
         );
     }
 
+    /// `plan` / `approval_request` / `error` 一律丢弃；`reasoning` 是
+    /// **有条件保留**（只给带 `tool_calls` 的 assistant，见下面
+    /// `projection_restores_reasoning_only_for_tool_call_messages`），
+    /// 纯文本回复上的推理仍然被剥掉。
     #[test]
     fn projection_drops_reasoning_and_plan() {
         let turn_id = TurnId::now();

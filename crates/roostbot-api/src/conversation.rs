@@ -668,6 +668,42 @@ pub(crate) async fn load_history(
     Ok((history, turn_index))
 }
 
+/// **被中断那一步**的推理正文（审批续跑要把它补进 assistant 消息）。
+///
+/// 只读投影窗口内的尾巴：被中断的那一步就在最近几条 item 里。
+///
+/// 为什么不能只取"窗口里最后一条 `Reasoning`"：被中断那步要是压根没产生推理
+/// （非思考模型 / 模型没想），最后一条就属于**更早的一步**。挂上去不会 400
+/// （DeepSeek 只校验"有没有"），但等于把上一步的思考塞给这一步。
+///
+/// 两个边界，反向扫到就停，与 `roostbot_history::project` 的
+/// `pending_reasoning` 边界保持一致：
+/// - `ToolResult`：被中断那步的工具还没执行、不会有结果，扫到就说明跨过了步；
+/// - `UserMessage`：扫到就说明跨过了轮——上一轮"只留下推理、没有结果"（半途
+///   取消 / 模型报错）时，那段推理属于上一轮的模型步，不能借给这一轮。
+async fn last_reasoning_text(state: &AppState, thread_id: ThreadId) -> Option<String> {
+    let stored = state
+        .stores
+        .thread
+        .load_tail(thread_id, roostbot_history::PROJECTION_WINDOW_ITEMS)
+        .await
+        .ok()?;
+    stored
+        .items
+        .iter()
+        .rev()
+        .take_while(|item| {
+            !matches!(
+                item.kind,
+                ItemKind::ToolResult { .. } | ItemKind::UserMessage { .. }
+            )
+        })
+        .find_map(|item| match &item.kind {
+            ItemKind::Reasoning { text } if !text.is_empty() => Some(text.clone()),
+            _ => None,
+        })
+}
+
 /// 起跑前先把 turn 与用户消息落库（同步 await）。
 ///
 /// 必须在返回 202 **之前**完成：否则紧接着的第二个 POST / GET 可能读到旧历史
@@ -1681,7 +1717,16 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             engine = engine.with_max_wall_clock(limit);
         }
         // 续跑：审批已结算的调用在模型循环**之前**补结果（否则模型看不到这次调用）。
+        // 被中断那一步的推理要一起带上：下一跳请求以**工具结果**结尾，思考模式的
+        // provider（DeepSeek）要求每条带 `tool_calls` 的 assistant 回传
+        // `reasoning_content`，缺了就是 400（"must be passed back"）。
+        let resume_reasoning = if resume.is_empty() {
+            None
+        } else {
+            last_reasoning_text(&state, thread_id).await
+        };
         engine = engine.with_resume_calls(resume);
+        engine = engine.with_resume_reasoning(resume_reasoning);
         engine = engine.with_compression(Arc::new(compaction));
         // 大结果逐出（issue #189）：超过阈值的结果落到
         // `<workspace>/.roostbot/tool-results/`，上下文只留预览 + 路径 + 行数。
@@ -2439,6 +2484,172 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("回合 3s 内没有结束（后台任务可能失败了）");
+    }
+
+    /// 审批续跑只补**被中断那一步**的推理，不拿更早一步的顶替。
+    ///
+    /// 判据是 `ToolResult`：被中断那步的工具还没执行、不会有结果，所以反向
+    /// 扫到工具结果就说明已经跨过一步边界。DeepSeek 只校验"有没有"
+    /// `reasoning_content`（挂错了不会 400），但语义上不能把上一步的思考
+    /// 塞给这一步。
+    #[tokio::test]
+    async fn last_reasoning_text_stops_at_the_step_boundary() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let item = |turn_id: TurnId, kind: ItemKind| Item {
+            seq: None,
+            id: ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            kind,
+        };
+        let thread = |id: ThreadId| Thread {
+            id,
+            workspace_id: WorkspaceId::now(),
+            title: None,
+            parent_thread_id: None,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        };
+
+        // 第一步：想过、调了工具、拿到了结果。第二步（被中断的那一步）只留推理。
+        let with_reasoning = ThreadId::now();
+        let turn_id = TurnId::now();
+        let run_id = RunId::now();
+        store
+            .create(thread(with_reasoning), "user-a")
+            .await
+            .expect("建线程");
+        for kind in [
+            ItemKind::UserMessage {
+                text: "查一下".to_owned(),
+                images: Vec::new(),
+            },
+            ItemKind::Reasoning {
+                text: "先看行情".to_owned(),
+            },
+            ItemKind::ToolCall {
+                call_id: "c1".to_owned(),
+                name: "read_file".to_owned(),
+                args: serde_json::json!({}),
+            },
+            ItemKind::ToolResult {
+                call_id: "c1".to_owned(),
+                ok: true,
+                preview: "ok".to_owned(),
+                artifact: None,
+            },
+            ItemKind::Reasoning {
+                text: "再总结一次".to_owned(),
+            },
+        ] {
+            store
+                .append(
+                    with_reasoning,
+                    ThreadEvent::ItemUpserted {
+                        run_id,
+                        item: item(turn_id, kind),
+                    },
+                )
+                .await
+                .expect("写 item");
+        }
+        assert_eq!(
+            last_reasoning_text(&state, with_reasoning).await.as_deref(),
+            Some("再总结一次"),
+            "被中断那一步自己想过的，正是要回传的"
+        );
+
+        // 第二步压根没想（没产生 Reasoning）：不能把第一步的推理顶上来。
+        let without_reasoning = ThreadId::now();
+        store
+            .create(thread(without_reasoning), "user-a")
+            .await
+            .expect("建线程");
+        for kind in [
+            ItemKind::UserMessage {
+                text: "查一下".to_owned(),
+                images: Vec::new(),
+            },
+            ItemKind::Reasoning {
+                text: "先看行情".to_owned(),
+            },
+            ItemKind::ToolCall {
+                call_id: "c1".to_owned(),
+                name: "read_file".to_owned(),
+                args: serde_json::json!({}),
+            },
+            ItemKind::ToolResult {
+                call_id: "c1".to_owned(),
+                ok: true,
+                preview: "ok".to_owned(),
+                artifact: None,
+            },
+        ] {
+            store
+                .append(
+                    without_reasoning,
+                    ThreadEvent::ItemUpserted {
+                        run_id,
+                        item: item(turn_id, kind),
+                    },
+                )
+                .await
+                .expect("写 item");
+        }
+        assert_eq!(
+            last_reasoning_text(&state, without_reasoning).await,
+            None,
+            "跨过工具结果就说明那是更早一步的推理"
+        );
+
+        // 跨轮：上一轮想过、也答了，这一轮首步没推理就要审批——不能把上一轮的
+        // 推理当成这一步的。
+        let across_turns = ThreadId::now();
+        store
+            .create(thread(across_turns), "user-a")
+            .await
+            .expect("建线程");
+        for kind in [
+            ItemKind::UserMessage {
+                text: "上一个问题".to_owned(),
+                images: Vec::new(),
+            },
+            ItemKind::Reasoning {
+                text: "上一轮的思考".to_owned(),
+            },
+            ItemKind::AgentMessage {
+                text: "上一轮的回答".to_owned(),
+            },
+            ItemKind::UserMessage {
+                text: "这一轮".to_owned(),
+                images: Vec::new(),
+            },
+            ItemKind::ToolCall {
+                call_id: "c9".to_owned(),
+                name: "place_order".to_owned(),
+                args: serde_json::json!({}),
+            },
+        ] {
+            store
+                .append(
+                    across_turns,
+                    ThreadEvent::ItemUpserted {
+                        run_id,
+                        item: item(turn_id, kind),
+                    },
+                )
+                .await
+                .expect("写 item");
+        }
+        assert_eq!(
+            last_reasoning_text(&state, across_turns).await,
+            None,
+            "跨过 user 就说明那是上一轮的推理"
+        );
     }
 
     #[tokio::test]

@@ -179,6 +179,21 @@ impl Message {
         message
     }
 
+    /// 挂上这一步的推理正文（只对 assistant 有意义）。
+    ///
+    /// **为什么要存**：DeepSeek 的思考模式要求"以工具结果结尾的请求"把每条带
+    /// `tool_calls` 的 assistant 消息的 `reasoning_content` 原样回传，否则整条
+    /// 请求 400（`The reasoning_content in the thinking mode must be passed back`）。
+    /// 审批续跑正好是这个形状：批准 → 执行工具 → 带着工具结果再问模型。
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: impl Into<String>) -> Self {
+        let reasoning = reasoning.into();
+        if !reasoning.is_empty() {
+            self.reasoning = Some(reasoning);
+        }
+        self
+    }
+
     /// 挂上 provider 不透明内容（只对 assistant 有意义）。
     #[must_use]
     pub fn with_opaque(mut self, opaque: Vec<ProviderOpaqueBlock>) -> Self {
@@ -235,6 +250,17 @@ mod tests {
         let message = Message::tool_result("call-1", "ok");
         assert_eq!(message.role, Role::Tool);
         assert_eq!(message.tool_call_id.as_deref(), Some("call-1"));
+    }
+
+    /// 空推理不落成 `Some("")`：provider 那边"空的 reasoning_content"与
+    /// "没有这个字段"是两种形状，别让"没想过"变成"想了个空"。
+    #[test]
+    fn with_reasoning_ignores_empty_text() {
+        let message = Message::assistant("回答", Vec::new()).with_reasoning("");
+        assert_eq!(message.reasoning, None);
+
+        let message = Message::assistant("回答", Vec::new()).with_reasoning("想了一下");
+        assert_eq!(message.reasoning.as_deref(), Some("想了一下"));
     }
 
     fn png_image(data_url: &str) -> MessageImage {

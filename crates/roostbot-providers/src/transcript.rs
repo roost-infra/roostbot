@@ -15,9 +15,9 @@
 //!   `contract/transcripts/<name>.json`；
 //! - `replay`：只读 transcript。**缺失 / 不匹配一律报错，绝不回退到网络**。
 //!
-//! 匹配用请求指纹（见 [`request_digest`]）：消息 id / 时间戳 / reasoning 这类
-//! 每次运行都会变的字段不参与，真正发给 provider 的 system / messages / tools /
-//! 采样参数参与。所以同一段对话在两次运行里 uuid 不同也能命中。
+//! 匹配用请求指纹（见 [`request_digest`]）：消息 id / 时间戳这类每次运行都会变
+//! 的字段不参与，真正发给 provider 的 system / messages / tools / 采样参数参与。
+//! 所以同一段对话在两次运行里 uuid 不同也能命中。
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -180,11 +180,14 @@ impl Transcript {
 
 /// 请求指纹：只有真正发给 provider 的字节参与。
 ///
-/// 排除 `Message.id` / `created_at` / `reasoning`：前两个每次运行都变，
-/// `reasoning` 不会回传给模型（见 `openai::to_sdk_message`）。消息正文的形状
-/// 直接复用 `to_sdk_message`，与真实请求同源，避免两套映射漂移。
+/// 排除 `Message.id` / `created_at`：这两个每次运行都变。消息正文的形状直接
+/// 复用 `to_sdk_message`，与真实请求同源，避免两套映射漂移。
 ///
-/// `opaque`（Anthropic thinking + signature）**参与**指纹：它是真的会发给上游的
+/// `reasoning` **参与**指纹——它现在真的上 wire（assistant 分支会写成
+/// `reasoning_content`，见 `openai::to_sdk_message`）。旧 transcript 不受影响：
+/// 那时 `Message::reasoning` 恒为 `None`，空值不写键，指纹逐字节不变。
+///
+/// `opaque`（Anthropic thinking + signature）同理**参与**指纹：它是真的会发给上游的
 /// 字节，少了它回放就可能把"带签名 / 不带签名"的两条请求误判成同一条。
 /// 没有这个字段的旧 transcript 指纹不变（空数组不写键）。
 #[must_use]
@@ -474,10 +477,30 @@ mod tests {
     fn digest_ignores_volatile_message_fields() {
         let a = request("同一句话");
         let mut b = request("同一句话");
-        // 新构造的 Message 自带不同的 uuid 与 created_at；reasoning 不回传 provider。
+        // 新构造的 Message 自带不同的 uuid 与 created_at；user 消息上的 reasoning
+        // 本来就不上 wire（`to_sdk_message` 只有 assistant 分支写 reasoning_content）。
         b.messages = vec![Message::user("同一句话")];
         b.messages[0].reasoning = Some("每次生成的思考都不一样".to_owned());
         assert_eq!(request_digest(&a), request_digest(&b));
+    }
+
+    /// assistant 的 `reasoning` 真的会以 `reasoning_content` 发给上游，所以它
+    /// 必须进指纹；没有它就是旧形状，指纹不变（DeepSeek 思考模式的工具续跑
+    /// 依赖这个字段，回放要能把"带 reasoning / 不带"判成两条请求）。
+    #[test]
+    fn digest_covers_assistant_reasoning_only_when_present() {
+        let mut plain = request("问题");
+        plain.messages.push(Message::assistant("回答", Vec::new()));
+        let baseline = request_digest(&plain);
+
+        let mut with_reasoning = plain.clone();
+        with_reasoning.messages.last_mut().unwrap().reasoning = Some("想过一下".to_owned());
+        assert_ne!(request_digest(&with_reasoning), baseline);
+
+        // 纯文本 assistant 不携带 reasoning：与基线逐字节一致。
+        let mut cleared = with_reasoning.clone();
+        cleared.messages.last_mut().unwrap().reasoning = None;
+        assert_eq!(request_digest(&cleared), baseline);
     }
 
     /// provider 不透明内容真的发给上游，因此必须进请求指纹；空数组不改变旧指纹。

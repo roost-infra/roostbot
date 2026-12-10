@@ -218,6 +218,14 @@ pub(crate) fn to_sdk_message(message: &Message) -> Value {
         }),
         Role::Assistant => {
             let mut value = json!({"role": "assistant", "content": message.content});
+            // 思考模式要求"接着工具结果继续说"时回传上一步的 `reasoning_content`
+            // （DeepSeek：缺了会整条 400）。只在**上游给过**推理时才回传——非思考
+            // 模型的 `Message::reasoning` 恒为 `None`，请求体逐字节不变。
+            if let Some(reasoning) = &message.reasoning
+                && !reasoning.is_empty()
+            {
+                value["reasoning_content"] = json!(reasoning);
+            }
             if !message.tool_calls.is_empty() {
                 value["tool_calls"] = Value::Array(
                     message
@@ -464,7 +472,9 @@ impl Accumulator {
         ModelResponse {
             text: (!self.text.is_empty()).then_some(self.text),
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
-            // OpenAI 兼容协议没有需要原样回传的签名块（reasoning_content 不回传）。
+            // OpenAI 兼容协议没有"带签名、必须原样回传"的块：`reasoning_content`
+            // 是明文旁路字段，由 `Message::reasoning` 保管并在 `to_sdk_message`
+            // 里原样写回 wire（DeepSeek 思考模式的工具续跑要求）。
             opaque: Vec::new(),
             tool_calls,
             usage: self.usage.unwrap_or(Usage {
@@ -821,10 +831,34 @@ mod tests {
         assert_eq!(body["reasoning_effort"], "high");
     }
 
-    /// 无图请求体**逐字节不变**：整个对象做快照（多/少一个字段都会失败）。
-    ///
-    /// 这是"图片是加性能力"的硬约束：老的文本请求不能因为 message 上多了
-    /// `images` 字段而出现 `content: []` / 空数组之类的形状漂移。
+    /// 思考模式：assistant 消息带 `reasoning` 时，wire 上必须出现
+    /// `reasoning_content`（DeepSeek 在"以工具结果结尾"的请求里强制要求）。
+    #[test]
+    fn assistant_reasoning_reaches_the_wire_as_reasoning_content() {
+        let model = model();
+        let mut request = sample_request();
+        let assistant = roostbot_agent::message::Message::assistant(
+            "",
+            vec![roostbot_agent::message::ToolCall {
+                id: "call_1".to_owned(),
+                name: "read_file".to_owned(),
+                args: json!({"path": "a.rs"}),
+            }],
+        )
+        .with_reasoning("先读文件再回答");
+        request.messages.push(assistant);
+
+        let body = model.body(&request, false);
+        let messages = body["messages"].as_array().expect("messages");
+        let last = messages.last().expect("最后一条");
+        assert_eq!(last["reasoning_content"], "先读文件再回答");
+        assert_eq!(last["tool_calls"][0]["id"], "call_1");
+
+        // 没有 reasoning 的消息不能凭空多出这个字段（非思考模型请求体不变）。
+        let plain = model.body(&sample_request(), false);
+        assert!(!plain.to_string().contains("reasoning_content"));
+    }
+
     /// 缓存键：同一段前缀 → 同一个键；system 变了 → 键也变。
     #[test]
     fn prompt_cache_key_is_the_prefix_fingerprint() {

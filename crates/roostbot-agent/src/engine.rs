@@ -271,6 +271,9 @@ pub struct Engine {
     inbox: Option<Arc<dyn AgentInbox>>,
     /// 续跑开头要补结果的工具调用（审批作答后）。空 = 与接入前完全一样。
     resume_calls: Vec<ResumeCall>,
+    /// 被中断那一步的推理：审批续跑构造的 assistant 消息要带上它，
+    /// 否则"带着工具结果再问模型"会被思考模式判 400。
+    resume_reasoning: Option<String>,
     /// 大结果落盘的执行方（issue #189）。`None` = 不逐出（与接入前完全一样）。
     ///
     /// 以 trait 注入而不是让引擎写文件：工作区根目录只有装配方
@@ -320,6 +323,7 @@ impl Engine {
             compression: None,
             inbox: None,
             resume_calls: Vec::new(),
+            resume_reasoning: None,
             large_result_evictor: None,
             telemetry: Telemetry::disabled(),
         }
@@ -473,6 +477,15 @@ impl Engine {
     #[must_use]
     pub fn with_resume_calls(mut self, calls: Vec<ResumeCall>) -> Self {
         self.resume_calls = calls;
+        self
+    }
+
+    /// 续跑时补进 assistant 消息的推理（中断那一步的）。
+    ///
+    /// 只有思考模式的 provider 需要；普通模型传 `None` 即可（请求体不变）。
+    #[must_use]
+    pub fn with_resume_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.resume_reasoning = reasoning;
         self
     }
 
@@ -863,13 +876,17 @@ impl Engine {
             // 审批中间件要看到"本步全部调用"：同一次响应里需要审批的多个调用
             // 因此能进**同一个**中断，而不是一个个弹（见 `ApprovalGate`）。
             ctx.set_step_tool_calls(tool_calls.clone());
-            ctx.messages.push(
-                Message::assistant(
-                    response.text.clone().unwrap_or_default(),
-                    tool_calls.clone(),
-                )
-                .with_opaque(response.opaque.clone()),
-            );
+            let mut assistant = Message::assistant(
+                response.text.clone().unwrap_or_default(),
+                tool_calls.clone(),
+            )
+            .with_opaque(response.opaque.clone());
+            // 本步的推理跟着这条 assistant 走：下一步的请求以工具结果结尾，
+            // 思考模式要求这条消息带上 `reasoning_content`（见 `Message::with_reasoning`）。
+            if let Some(reasoning) = &response.reasoning {
+                assistant = assistant.with_reasoning(reasoning.clone());
+            }
+            ctx.messages.push(assistant);
 
             let flow = self.middlewares.after_model(ctx, &mut response).await;
             // 在 `after_model` **之后**汇总：中间件可能往 response.usage 里补
@@ -1265,6 +1282,10 @@ impl Engine {
         loop {
             let mut streamed_text = String::new();
             let mut streamed_reasoning = String::new();
+            // 推理增量先攒起来：`AgentEvent::Reasoning` 在投影层是**一次性快照**
+            // （一个事件 = 一个 item）。按 chunk 发会把一步的思考拆成几十条
+            // "Thought for <1s"，所以这里只在"正文要开始了"或"流结束"时发一次。
+            let mut pending_reasoning = String::new();
             let mut emitted_delta = false;
 
             // `model.call` span：一次**尝试**一个 span（重试是新的上游请求），
@@ -1276,12 +1297,18 @@ impl Engine {
                     emitted_delta = true;
                     match piece {
                         StreamPiece::Text(text) => {
+                            // 正文开始 = 思考结束：把攒好的推理发一条，顺序才不会倒。
+                            if !pending_reasoning.is_empty() {
+                                ctx.emit(AgentEvent::Reasoning {
+                                    text: std::mem::take(&mut pending_reasoning),
+                                });
+                            }
                             streamed_text.push_str(&text);
                             ctx.emit(AgentEvent::TextDelta { text });
                         }
                         StreamPiece::Reasoning(text) => {
                             streamed_reasoning.push_str(&text);
-                            ctx.emit(AgentEvent::Reasoning { text });
+                            pending_reasoning.push_str(&text);
                         }
                     }
                 };
@@ -1290,6 +1317,12 @@ impl Engine {
 
             match result {
                 Ok(response) => {
+                    // 整步只有推理、没有正文（例如纯工具调用步）：在这里补发。
+                    if !pending_reasoning.is_empty() {
+                        ctx.emit(AgentEvent::Reasoning {
+                            text: std::mem::take(&mut pending_reasoning),
+                        });
+                    }
                     return Ok(StreamedResponse {
                         response,
                         text: streamed_text,
@@ -1460,9 +1493,20 @@ impl Engine {
         if merge_into_last {
             if let Some(last) = ctx.messages.last_mut() {
                 last.tool_calls.extend(calls);
+                // 合并进"已经说过话"的那条 assistant：推理可能还没挂（历史投影
+                // 会带，旧数据不带），缺了就补上，避免下游 400。
+                if last.reasoning.is_none()
+                    && let Some(reasoning) = &self.resume_reasoning
+                {
+                    last.reasoning = Some(reasoning.clone());
+                }
             }
         } else {
-            ctx.messages.push(Message::assistant(String::new(), calls));
+            let mut assistant = Message::assistant(String::new(), calls);
+            if let Some(reasoning) = &self.resume_reasoning {
+                assistant = assistant.with_reasoning(reasoning.clone());
+            }
+            ctx.messages.push(assistant);
         }
 
         let surface = self.tools.surface();
@@ -2196,6 +2240,11 @@ mod tests {
         Fail(ModelError),
         /// 先发一段增量再失败（验证"已发增量不再重试"）。
         DeltaThenFail(ModelError),
+        /// 推理分多片推送、然后正文（验证推理被聚合成**一条**事件）。
+        ReasoningThenText {
+            reasoning: &'static [&'static str],
+            text: &'static str,
+        },
     }
 
     #[derive(Debug)]
@@ -2226,7 +2275,9 @@ mod tests {
         async fn complete(&self, _request: &ModelRequest) -> Result<ModelResponse, ModelError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.next() {
-                Some(FakeStep::Text(text)) => Ok(text_response(text)),
+                Some(FakeStep::Text(text) | FakeStep::ReasoningThenText { text, .. }) => {
+                    Ok(text_response(text))
+                }
                 Some(FakeStep::ToolCall(name)) => Ok(tool_call_response(name)),
                 Some(FakeStep::Fail(err) | FakeStep::DeltaThenFail(err)) => Err(err),
                 None => Err(ModelError::Upstream("脚本已耗尽".to_owned())),
@@ -2244,6 +2295,15 @@ mod tests {
                     sink(StreamPiece::Text(text.to_owned()));
                     Ok(text_response(text))
                 }
+                Some(FakeStep::ReasoningThenText { reasoning, text }) => {
+                    for piece in reasoning {
+                        sink(StreamPiece::Reasoning((*piece).to_owned()));
+                    }
+                    sink(StreamPiece::Text(text.to_owned()));
+                    let mut response = text_response(text);
+                    response.reasoning = Some(reasoning.join(""));
+                    Ok(response)
+                }
                 Some(FakeStep::ToolCall(name)) => Ok(tool_call_response(name)),
                 Some(FakeStep::DeltaThenFail(err)) => {
                     sink(StreamPiece::Text("半截".to_owned()));
@@ -2253,6 +2313,69 @@ mod tests {
                 None => Err(ModelError::Upstream("脚本已耗尽".to_owned())),
             }
         }
+    }
+
+    /// 本步推理要挂到那条 assistant 消息上（思考模式的 provider 续跑时要求回传）。
+    #[tokio::test]
+    async fn assistant_message_carries_step_reasoning() {
+        let engine = Engine::new(
+            Arc::new(FakeModel::new(vec![FakeStep::ReasoningThenText {
+                reasoning: &["先算", "一下"],
+                text: "答案是 7",
+            }])),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        engine.run(&mut ctx).await.expect("回合应成功");
+
+        let last = ctx.messages.last().expect("有 assistant 消息");
+        assert_eq!(last.role, Role::Assistant);
+        assert_eq!(last.reasoning.as_deref(), Some("先算一下"));
+    }
+
+    /// 推理按 chunk 进来，但只该产生**一条** `AgentEvent::Reasoning`。
+    ///
+    /// 回归现场：投影层把 `Reasoning` 当一次性快照（一个事件 = 一个 item），
+    /// 按 chunk 发会让前端出现几十条 "Thought for <1s"。
+    #[tokio::test]
+    async fn reasoning_chunks_are_coalesced_into_one_event() {
+        let engine = Engine::new(
+            Arc::new(FakeModel::new(vec![FakeStep::ReasoningThenText {
+                reasoning: &["先看", "用户", "在问", "什么"],
+                text: "答案是 7",
+            }])),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        engine.run(&mut ctx).await.expect("回合应成功");
+
+        let events = sink.events();
+        let reasoning: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Reasoning { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, vec!["先看用户在问什么"], "推理应合并成一条");
+
+        // 顺序：推理在正文之前（否则 UI 里正文会先出现、思考后补）。
+        let reasoning_at = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::Reasoning { .. }))
+            .expect("有推理事件");
+        let text_at = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::TextDelta { .. }))
+            .expect("有正文增量");
+        assert!(reasoning_at < text_at, "推理必须排在正文之前");
     }
 
     #[tokio::test]
@@ -3898,6 +4021,101 @@ mod tests {
             .expect("必须有 ToolCallFinished");
         assert!(finished.ok);
         assert_eq!(finished.preview, "子代理完成");
+    }
+
+    /// 审批续跑补出来的 assistant 必须带**被中断那一步**的推理。
+    ///
+    /// 回归现场：批准 → 执行工具 → 立刻带着工具结果再问模型，这个请求以
+    /// tool 消息结尾，DeepSeek 思考模式要求前面每条带 `tool_calls` 的
+    /// assistant 都有 `reasoning_content`，缺了整条请求 400
+    /// （`The reasoning_content in the thinking mode must be passed back`）。
+    #[tokio::test]
+    async fn resume_calls_carry_interrupted_step_reasoning() {
+        let tool = Arc::new(FixedTool::new("wait_agent", true));
+        let tools: Vec<Arc<dyn crate::tool::Tool>> = vec![tool];
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![text_response("收到")])),
+            Arc::new(registry_with(tools)),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_resume_calls(vec![ResumeCall::completed(
+            ToolCall {
+                id: "c1".to_owned(),
+                name: "wait_agent".to_owned(),
+                args: json!({ "target": "sa-1" }),
+            },
+            CompletedCall::ok(r#"{"message":"子代理完成"}"#, "子代理完成"),
+        )])
+        .with_resume_reasoning(Some("等一下子代理".to_owned()));
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        engine.run(&mut ctx).await.expect("续跑应成功");
+
+        let resumed = ctx
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
+            .expect("续跑要物化出带 tool_calls 的 assistant");
+        assert_eq!(resumed.tool_calls[0].id, "c1");
+        assert_eq!(
+            resumed.reasoning.as_deref(),
+            Some("等一下子代理"),
+            "续跑的 assistant 缺 reasoning_content 会被思考模式判 400"
+        );
+    }
+
+    /// 续跑调用并进"已经说过话"的那条 assistant 时，推理也要补上。
+    ///
+    /// 这条路径来自历史投影：模型同一步里既说了话又调了工具，回放时是**一条**
+    /// assistant（带正文 + tool_calls）。旧数据 / 未带 reasoning 的历史补上来时
+    /// 必须顺手把推理挂上，否则下游同样 400。
+    #[tokio::test]
+    async fn resume_calls_attach_reasoning_to_merged_assistant() {
+        let tool = Arc::new(FixedTool::new("wait_agent", true));
+        let tools: Vec<Arc<dyn crate::tool::Tool>> = vec![tool];
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![text_response("收到")])),
+            Arc::new(registry_with(tools)),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_resume_calls(vec![ResumeCall::completed(
+            ToolCall {
+                id: "c1".to_owned(),
+                name: "wait_agent".to_owned(),
+                args: json!({ "target": "sa-1" }),
+            },
+            CompletedCall::ok(r#"{"message":"子代理完成"}"#, "子代理完成"),
+        )])
+        .with_resume_reasoning(Some("等一下子代理".to_owned()));
+        let sink = MemorySink::default();
+        let mut ctx = TurnCtx::new(
+            AgentScope::root(ThreadId::now(), RunId::now()),
+            vec![
+                Message::user("hi"),
+                Message::assistant("我先去等一下子代理", Vec::new()),
+            ],
+            &sink,
+        );
+
+        engine.run(&mut ctx).await.expect("续跑应成功");
+
+        let merged = ctx
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
+            .expect("调用要并进已有的 assistant");
+        assert_eq!(merged.content, "我先去等一下子代理", "正文不能被覆盖");
+        assert_eq!(merged.reasoning.as_deref(), Some("等一下子代理"));
+        // 不能多出一条空的 assistant（实时上下文与下一回合投影会分叉）。
+        let with_calls = ctx
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
+            .count();
+        assert_eq!(with_calls, 1, "并进已有 assistant，不能再 push 一条");
     }
 
     /// 记录每次请求消息的模型：验证 80% handoff 注入。
