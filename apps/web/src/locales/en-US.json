@@ -2464,6 +2464,62 @@
         "context": "Context"
       }
     },
+    "trajectory": {
+      "conversation": "Chat",
+      "trajectory": "Trajectory",
+      "viewSwitch": "Conversation view",
+      "loading": "Loading the trajectory",
+      "empty": "No records yet",
+      "loadEarlier": "Load earlier records",
+      "loadingEarlier": "Loading earlier records",
+      "loadFailed": "The trajectory could not be loaded",
+      "turn": "Turn {{index}}",
+      "running": "In progress",
+      "failed": "Failed",
+      "completed": "Completed",
+      "ledger": "Trajectory ledger",
+      "kinds": {
+        "user": "User",
+        "assistant": "Assistant",
+        "reasoning": "Reasoning",
+        "tool": "Tool",
+        "compaction": "Compaction",
+        "summary": "Summary",
+        "system": "System",
+        "approval": "Approval",
+        "error": "Error",
+        "plan": "Plan",
+        "command": "Command",
+        "subagent": "Subagent",
+        "artifact": "Artifact",
+        "other": "Record"
+      },
+      "inspector": {
+        "title": "Record",
+        "empty": "Select a record",
+        "input": "Input",
+        "output": "Output",
+        "start": "Start",
+        "end": "End",
+        "duration": "Duration",
+        "notRecorded": "Not recorded",
+        "turnUsage": "This turn",
+        "inputTokens": "Input tokens",
+        "outputTokens": "Output tokens",
+        "cacheRead": "Cache read",
+        "cacheWrite": "Cache write",
+        "modelTime": "Model time",
+        "subagentUsage": "Subagent",
+        "images": "Images"
+      },
+      "overview": {
+        "label": "Time overview",
+        "noTimes": "No recorded times. Markers follow record order and have no duration.",
+        "untimed": "{{count}} records have no recorded time and are not on the time axis.",
+        "hoverNoTime": "Time not recorded",
+        "emptyRange": "No records were active in that range."
+      }
+    },
     "artifactComments": {
       "sendFailed": "These did not send, so they are still queued.",
       "message": {

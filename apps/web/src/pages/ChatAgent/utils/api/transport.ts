@@ -7,6 +7,7 @@ import { api } from '@/api/client';
 import { getAuthHeaders } from '@/lib/authToken';
 import type { RoostbotFrameWithEvent } from '@/lib/roostbot/frames';
 import { projectFrame, type FrontendEvent } from '@/lib/roostbot/projectFrame';
+import { publishTrajectoryFrame } from '../../trajectory/liveBus';
 import { holdReload } from '@/lib/reloadHolds';
 import { RUN_STREAM_BEAT_MS, watchStreamSilence, type StreamSilenceWatch } from '@/lib/streamSilence';
 
@@ -189,6 +190,7 @@ export async function streamFetch(
         const d = JSON.parse(line.slice(6));
         if (ev.event) d.event = ev.event;
         if (ev.id != null) d._eventId = parseInt(ev.id, 10) || ev.id;
+        publishTrajectoryFrame(d);
         onEvent(d);
       } catch (e: unknown) {
         console.warn('[api] SSE parse error', e, line);
