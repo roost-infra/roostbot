@@ -2508,6 +2508,62 @@
         "context": "上下文"
       }
     },
+    "trajectory": {
+      "conversation": "对话",
+      "trajectory": "轨迹",
+      "viewSwitch": "对话视图",
+      "loading": "正在加载轨迹",
+      "empty": "还没有记录",
+      "loadEarlier": "加载更早的记录",
+      "loadingEarlier": "正在加载更早的记录",
+      "loadFailed": "轨迹加载失败",
+      "turn": "回合 {{index}}",
+      "running": "进行中",
+      "failed": "失败",
+      "completed": "已完成",
+      "ledger": "轨迹记录",
+      "kinds": {
+        "user": "用户",
+        "assistant": "助手",
+        "reasoning": "思考",
+        "tool": "工具",
+        "compaction": "压缩",
+        "summary": "摘要",
+        "system": "系统",
+        "approval": "确认",
+        "error": "错误",
+        "plan": "计划",
+        "command": "命令",
+        "subagent": "子代理",
+        "artifact": "制品",
+        "other": "记录"
+      },
+      "inspector": {
+        "title": "记录",
+        "empty": "选择一条记录",
+        "input": "输入",
+        "output": "输出",
+        "start": "开始",
+        "end": "结束",
+        "duration": "耗时",
+        "notRecorded": "未记录",
+        "turnUsage": "本回合",
+        "inputTokens": "输入 token",
+        "outputTokens": "输出 token",
+        "cacheRead": "缓存读",
+        "cacheWrite": "缓存写",
+        "modelTime": "模型耗时",
+        "subagentUsage": "子代理",
+        "images": "图片"
+      },
+      "overview": {
+        "label": "时间概览",
+        "noTimes": "没有记录到时间。标记按记录顺序排列，没有耗时。",
+        "untimed": "{{count}} 条记录没有时间，不在时间轴上。",
+        "hoverNoTime": "时间未记录",
+        "emptyRange": "这个区间里没有处于活动状态的记录。"
+      }
+    },
     "artifactComments": {
       "sendFailed": "这些评论未能发送，仍在待发送中。",
       "message": {

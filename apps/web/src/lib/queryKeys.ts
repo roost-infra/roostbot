@@ -189,6 +189,9 @@ export const queryKeys = {
     // The thread's aggregate usage (composer status line). Fresh per turn, not
     // polled: the bar refetches when its own turn settles.
     usage:       (threadId: string) => [...queryKeys.threads.all, 'usage', threadId],
+    // Newest page of items for the trajectory ledger. `generation` bumps when
+    // the open turn settles, so the persisted snapshot is read again.
+    trajectory:  (threadId: string, generation: number) => [...queryKeys.threads.all, 'trajectory', threadId, generation],
     // Base for every recent-list variant — invalidation targets this prefix.
     recentAll:   () => [...queryKeys.threads.all, 'recent'],
     recent:      (limit: number) => [...queryKeys.threads.recentAll(), limit],

@@ -77,6 +77,8 @@ import type { BrowserUse } from '../session/stream/browserUse';
 import { RouteLeaveGuardContext } from '../contexts/RouteLeaveGuardContext';
 import SubagentStatusBar from './SubagentStatusBar';
 import { ThreadUsageBar } from './ThreadUsageBar';
+import { TrajectoryView } from '../trajectory/TrajectoryView';
+import { SegmentedControl } from '@/components/ui/segmented-control';
 import TodoDrawer from './TodoDrawer';
 import { ComposerTray, ReconnectingChip, TrayDock } from './chatView/ComposerTray';
 import { ThreadBotChip } from './chatView/ThreadBotChip';
@@ -151,6 +153,7 @@ const TRANSCRIPT_BOTTOM_PAD = 'pb-[calc(var(--composer-h,0px)+0.5rem)] *:[--comp
 function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName: initialWorkspaceName, isActive = true, onThreadResolved, warmingState = false }: ChatViewProps): React.ReactElement | null {
   const { t } = useTranslation();
   const isMobile = useIsMobile();
+  const [conversationView, setConversationView] = useState<'chat' | 'trajectory'>('chat');
   const containerRef = useRef<HTMLDivElement>(null);
   const rightPanelId = useId();
   const chatInputRef = useRef<ChatInputHandle>(null);
@@ -1556,6 +1559,18 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
             {/* The identity this thread answers as, once its row names one;
                 a thread with no bot keeps the header's generic shape. */}
             <ThreadBotChip threadId={currentThreadId || threadId} />
+            {activeAgentId === 'main' && currentThreadId && currentThreadId !== '__default__' && (
+              <SegmentedControl
+                size="compact"
+                label={t('chat.trajectory.viewSwitch')}
+                value={conversationView}
+                onChange={setConversationView}
+                options={[
+                  { value: 'chat', label: t('chat.trajectory.conversation'), testId: 'conversation-view-chat' },
+                  { value: 'trajectory', label: t('chat.trajectory.trajectory'), testId: 'conversation-view-trajectory' },
+                ]}
+              />
+            )}
             {isLoadingHistory ? (
               <span className="text-xs whitespace-nowrap" style={{ color: 'var(--color-text-tertiary)' }}>
                 {t('chat.loadingHistory')}
@@ -1627,12 +1642,24 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
               <MessageSelectionQuote
                 key={`${threadId}:${activeAgentId}:${isActive}`}
                 surfaceRef={msgAreaRef}
-                active={!!isActive && activeAgentId === 'main'}
+                active={!!isActive && activeAgentId === 'main' && conversationView === 'chat'}
                 agentName={isHome ? t('agents.chiefOfStaff') : t('agents.analyst')}
                 onAddContext={handleAddContext}
               />
               {activeAgentId === 'main' ? (
-                <ScrollArea ref={scrollAreaRef} className={`h-full w-full${!isMobile && !rightPanelType ? ' chat-scroll-hide-scrollbar' : ''}`}>
+                <>
+                {conversationView === 'trajectory' && (
+                  <div className="absolute inset-0 z-[1] flex min-h-0 flex-col bg-[var(--color-bg-page)]">
+                    <TrajectoryView
+                      key={currentThreadId || threadId}
+                      threadId={currentThreadId || threadId}
+                      running={isLoading}
+                      getSubagentHistory={getSubagentHistory}
+                      getTaskRuns={getTaskRuns}
+                    />
+                  </div>
+                )}
+                <ScrollArea ref={scrollAreaRef} className={`${conversationView === 'chat' ? 'h-full' : 'hidden'} w-full${!isMobile && !rightPanelType ? ' chat-scroll-hide-scrollbar' : ''}`}>
                   {/* The floor a pinned send holds open under its reply
                       (chatView/turnPin). Never a transition: the pin
                       measures the floor it has just written, and a transition
@@ -1679,6 +1706,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                     </div>
                   </div>
                 </ScrollArea>
+                </>
               ) : activeAgent && activeAgent.type === WORKFLOW_TASK_TYPE ? (
                 // Workflow run detail — a run has no transcript of its own;
                 // its progress console replaces the generic subagent layout.
@@ -1756,7 +1784,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                 </div>
               )}
               {/* Minimap TOC — desktop only, when no right panel open */}
-              {isActive && !isMobile && !rightPanelType && activeAgentId === 'main' && (
+              {conversationView === 'chat' && isActive && !isMobile && !rightPanelType && activeAgentId === 'main' && (
                 <ChatMinimap
                   store={liveMessages}
                   scrollAreaRef={scrollAreaRef}
@@ -1768,7 +1796,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
               {/* Jump-to-latest pill — coexists with the minimap (centered vs
                   right edge): the pill is the quick way down + new-message
                   count, the minimap is navigation. */}
-              {activeAgentId === 'main' && (
+              {conversationView === 'chat' && activeAgentId === 'main' && (
                 <JumpToLatestPill
                   visible={jumpPill.visible}
                   hasNew={jumpPill.hasNew}
