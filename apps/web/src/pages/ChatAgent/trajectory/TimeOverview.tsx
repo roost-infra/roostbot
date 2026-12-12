@@ -175,7 +175,7 @@ export function TimeOverview({
               style={{
                 left,
                 width: bar,
-                background: selected ? 'var(--color-accent)' : 'var(--color-border-strong, var(--color-border-muted))',
+                background: selected ? 'var(--color-accent-primary)' : 'var(--color-border-strong)',
                 opacity: selected ? 1 : 0.85,
               }}
               onPointerEnter={(event) => {
@@ -202,7 +202,7 @@ export function TimeOverview({
               style={{
                 left: `${index * slot}%`,
                 width: `max(2px, calc(${slot}% - 2px))`,
-                background: selected ? 'var(--color-accent)' : 'var(--color-border-muted)',
+                background: selected ? 'var(--color-accent-primary)' : 'var(--color-border-muted)',
               }}
               onPointerEnter={(event) => {
                 clearHover();
