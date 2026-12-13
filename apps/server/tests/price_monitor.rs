@@ -8,7 +8,8 @@
 //! - 同一个 tick 内多条股票自动化只打一次上游（用计数断言）；
 //! - 上游未配置 → `skipped = "unconfigured"`，不读库、不打上游、不报错；
 //! - 非法 `trigger_config` 跳过并记 warn，不影响同一 tick 的其他条；
-//! - 触发调用的参数是 `(id, None, false)`（价格触发不预排执行记录、不是手动触发）；
+//! - 触发调用的参数是 `(id, None, false)`（tick 不预排执行记录、不是手动触发；
+//!   执行记录由 `execute_fire` 在起回合前补上）；
 //! - 同一 tick 内同一自动化只触发一次（多条条件同时命中）。
 
 use std::collections::HashMap;

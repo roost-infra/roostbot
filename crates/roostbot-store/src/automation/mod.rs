@@ -7,7 +7,7 @@
 //! - **触发只排队**：`claim_due` / `trigger` 只写 `automation_executions` 与 `jobs`
 //!   （`kind = automation_fire`），回合由 worker 消费时再起；
 //! - **cron 带 IANA 时区**：`next_run_at` 按当地时钟换算成 UTC（chrono-tz），
-//!   `once` 触发后置 `NULL`，`price` 没有排程（价格监控由 B 批接管）；
+//!   `once` 触发后置 `NULL`，`price` 没有排程（由 `price_monitor_tick` 评估）；
 //! - **熔断在行上**：连续失败达到 `max_failures` 时同一条 update 写
 //!   `enabled = false`、`next_run_at = null` 与 `disable_reason = 'max_failures'`；
 //! - **线程忙不是失败**：执行记录进 `waiting`，由 worker 的 job 轮询等待；
@@ -450,6 +450,18 @@ pub trait AutomationStore: Send + Sync + std::fmt::Debug {
     async fn trigger(
         &self,
         automation_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationExecution, AutomationStoreError>;
+
+    /// 补一条尚未排 job 的 pending 执行记录。
+    ///
+    /// 价格命中在 tick 里直接 `execute_fire(..., None, false)`，不走调度器认领。
+    /// 起回合仍要有一行可结算，所以执行器在这里补记录；调用方马上就执行，
+    /// 不再另排一条 fire job。去重仍看 `metadata.price_monitor`，不读这行。
+    async fn open_execution(
+        &self,
+        automation_id: Uuid,
+        trigger: ExecutionTrigger,
         now: DateTime<Utc>,
     ) -> Result<AutomationExecution, AutomationStoreError>;
 

@@ -436,6 +436,41 @@ impl AutomationStore for PgAutomationStore {
         execution_from_row(execution)
     }
 
+    async fn open_execution(
+        &self,
+        automation_id: Uuid,
+        trigger: ExecutionTrigger,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationExecution, AutomationStoreError> {
+        if AutomationRepo::get(&self.pool, automation_id)
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))?
+            .is_none()
+        {
+            return Err(AutomationStoreError::NotFound(automation_id));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))?;
+        let new_execution = NewExecutionRow {
+            id: Uuid::now_v7(),
+            automation_id,
+            status: ExecutionStatus::Pending.as_str().to_owned(),
+            trigger_kind: trigger.as_str().to_owned(),
+            scheduled_for: now,
+        };
+        let execution = AutomationRepo::insert_execution(&mut tx, &new_execution)
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))?;
+        tx.commit()
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))?;
+        execution_from_row(execution)
+    }
+
     async fn mark_running(
         &self,
         automation_id: Uuid,

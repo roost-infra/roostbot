@@ -13,16 +13,17 @@
 //!   起回合的校验 / 准入 / 落库全部在那边，这里不复制。
 //!
 //! 去重与冷却存在 `automations.metadata.price_monitor.last_trigger_at`：
-//! `execute_fire(.., None, ..)` 不写执行记录，所以不能靠 `automation_executions`
-//! 查"最近一次"。写回用 CAS（`claim`：只有存储里的值仍等于读到的值才写），
-//! 多副本同时命中时只有一个能拿到触发权。语义见 `docs/design/automations.md`。
+//! 认领发生在起回合之前，冷却判定不读执行记录。`execute_fire(.., None, ..)`
+//! 会补一条执行记录用来结算回合，不替代这份去重状态。写回用 CAS
+//! （`claim`：只有存储里的值仍等于读到的值才写），多副本同时命中时只有一个
+//! 能拿到触发权。语义见 `docs/design/automations.md`。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::Method;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row as _;
@@ -44,6 +45,8 @@ pub const DEFAULT_COOLDOWN_SECONDS: i64 = 3600;
 
 /// 一个 tick 最多评估多少条价格自动化，避免一条脏数据卡住整轮。
 const CANDIDATE_LIMIT: i64 = 500;
+/// 目标线程忙时，下一次 `automation_fire` 的间隔。与 worker 的等待轮询相同。
+const WAIT_POLL: TimeDelta = TimeDelta::seconds(5);
 /// 批量快照响应的大小上限（只防上游返回异常大的响应，不是业务限制）。
 const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -528,11 +531,51 @@ impl PriceFire for ExecuteFire {
     ) -> Result<bool, String> {
         let outcome =
             crate::automations::execute_fire(state, automation_id, execution_id, manual).await?;
-        Ok(matches!(
-            outcome,
-            crate::automations::FireOutcome::Fired { .. }
-        ))
+        match outcome {
+            crate::automations::FireOutcome::Fired { .. } => Ok(true),
+            crate::automations::FireOutcome::Waiting { execution_id, .. } => {
+                // 命中是在 tick 里同步起的回合，没有外层 job 会来轮询等待。
+                // 线程忙时补排一条与 cron 相同的 `automation_fire`，空出来再起。
+                requeue_waiting(state, automation_id, execution_id, manual).await?;
+                Ok(true)
+            }
+            crate::automations::FireOutcome::Failed { .. } => Err("价格触发起回合失败".to_owned()),
+            crate::automations::FireOutcome::Skipped | crate::automations::FireOutcome::Missing => {
+                Ok(false)
+            }
+        }
     }
+}
+
+/// 线程忙时把同一条执行再排进 `jobs`。没有数据库（内存模式）就只留 waiting 行，
+/// 由 abandoned 清扫收口——生产 worker 一定有库。
+async fn requeue_waiting(
+    state: &AppState,
+    automation_id: Uuid,
+    execution_id: Uuid,
+    manual: bool,
+) -> Result<(), String> {
+    let Some(pool) = state.db.as_ref() else {
+        tracing::warn!(
+            %automation_id,
+            %execution_id,
+            "价格触发在等线程，但没有 jobs 队列可重排"
+        );
+        return Ok(());
+    };
+    roostbot_db::JobRepo::enqueue(
+        pool,
+        roostbot_db::AUTOMATION_FIRE_JOB,
+        &json!({
+            "automation_id": automation_id,
+            "execution_id": execution_id,
+            "manual": manual,
+        }),
+        Some(Utc::now() + WAIT_POLL),
+    )
+    .await
+    .map_err(|err| format!("重排等待中的价格触发失败: {err}"))?;
+    Ok(())
 }
 
 // ------------------------------------------------------------ tick
