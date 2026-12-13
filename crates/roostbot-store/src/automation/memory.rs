@@ -403,6 +403,22 @@ impl AutomationStore for MemoryAutomationStore {
         Ok(record)
     }
 
+    async fn open_execution(
+        &self,
+        automation_id: Uuid,
+        trigger: ExecutionTrigger,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationExecution, AutomationStoreError> {
+        let mut inner = self.lock();
+        if !inner.automations.contains_key(&automation_id) {
+            return Err(AutomationStoreError::NotFound(automation_id));
+        }
+        let record = execution(Uuid::now_v7(), automation_id, trigger, now);
+        inner.heartbeats.insert(record.id, now_rfc3339());
+        inner.executions.insert(record.id, record.clone());
+        Ok(record)
+    }
+
     async fn mark_running(
         &self,
         automation_id: Uuid,

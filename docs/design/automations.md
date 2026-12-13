@@ -30,7 +30,12 @@
   `price_monitor_tick` 负责。
 - 价格触发命中后只做两件事：写去重记录（§4），调
   `crate::automations::execute_fire(state, id, None, false)` 起回合。
-  `execution_id = None`、`manual = false`。
+  `execution_id = None`、`manual = false`。`execute_fire` 看到 price 且没有
+  执行记录时，先补一条 `trigger_kind = scheduled` 的 pending 记录再起回合
+  （成功 / 失败 / 等待都要有行可结算）。去重不读这行。目标线程忙时，
+  `price_monitor::ExecuteFire` 按 5 秒补排一条 `automation_fire`，与 cron 的
+  等待轮询相同；起回合失败不另加重试，下一轮只看冷却。手动点「运行」走
+  既有的执行记录 + job，同样起回合，不再结算成 `price_monitor_not_ready`。
 
 ### 1.1 worker 注册
 
@@ -127,9 +132,9 @@ job kind:  price_monitor_tick
 { "price_monitor": { "last_trigger_at": "2026-11-28T01:02:03.000Z", "last_price": 123.4 } }
 ```
 
-为什么不是 `automation_executions`：价格触发调 `execute_fire(id, None, false)`，
-**不预排执行记录**（执行记录是调度器认领 / 手动触发的产物）。没有行可查，
-所以"最近一次触发"必须自己记。
+为什么不是 `automation_executions`：认领发生在起回合之前，那时还没有行。
+`execute_fire` 随后会补一条执行记录用来结算回合，但冷却 / `one_shot` 仍只读
+`last_trigger_at`——执行记录是结果，不是去重依据。
 
 ### 4.2 规则
 
@@ -172,8 +177,9 @@ limit 500;
 - 候选读取失败（没有数据库 / 迁移还没到 / 列名不一致）→ 记 `warn`，本轮当
   "没有候选"处理，**不 panic、不反复重试**。
 - `execute_fire` 的签名由 A 批拥有：B 批只在 `price_monitor::ExecuteFire` 一个
-  适配器里调它（`(state, id, None, false)`）。A 批若改成"自动创建执行记录"或
-  换参数顺序，只需要改这一个适配器；去重仍在 `metadata`，不依赖执行记录。
+  适配器里调它（`(state, id, None, false)`）。执行记录由 `execute_fire` 在
+  `execution_id` 为空且触发类型是 price 时补上；适配器只在线程忙时补排等待
+  job。去重仍在 `metadata`，不依赖执行记录。
 
 ---
 

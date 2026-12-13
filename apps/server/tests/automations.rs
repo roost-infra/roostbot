@@ -6,7 +6,7 @@
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use chrono::Timelike;
+use chrono::{Datelike, Timelike};
 use http_body_util::BodyExt;
 use roostbot_api::AppState;
 use roostbot_core::{Env, Settings, WorkspaceId};
@@ -205,7 +205,7 @@ async fn create_accepts_the_frontend_payload_and_returns_the_automation_shape() 
     assert_eq!(body["max_failures"], 3);
     assert_eq!(body["failure_count"], 0);
     assert_eq!(body["last_execution"], Value::Null);
-    assert_eq!(body["price_monitor_ready"], false);
+    assert_eq!(body["price_monitor_ready"], true);
     assert!(!body["next_run_at"].is_null());
 }
 
@@ -261,7 +261,7 @@ async fn create_once_takes_next_run_at_and_rejects_the_past() {
 }
 
 #[tokio::test]
-async fn create_price_stores_the_config_and_says_the_monitor_is_not_ready() {
+async fn create_price_stores_the_config_and_says_the_monitor_is_ready() {
     let harness = Harness::new().await;
     let mut payload = harness.payload();
     payload["trigger_type"] = json!("price");
@@ -276,7 +276,7 @@ async fn create_price_stores_the_config_and_says_the_monitor_is_not_ready() {
     assert_eq!(body["trigger_type"], "price");
     assert_eq!(body["next_run_at"], Value::Null, "price 没有排程");
     assert_eq!(body["trigger_config"]["symbol"], "AAPL");
-    assert_eq!(body["price_monitor_ready"], false, "B 批还没接运行时");
+    assert_eq!(body["price_monitor_ready"], true, "价格监控运行时已接上");
 
     let mut invalid = harness.payload();
     invalid["trigger_type"] = json!("price");
@@ -448,7 +448,7 @@ async fn trigger_returns_manifest_and_executions_use_the_frontend_shape() {
     assert_eq!(status, StatusCode::ACCEPTED);
     assert!(headers.contains_key(header::CONTENT_LOCATION));
     assert_eq!(body["status"], "pending");
-    assert_eq!(body["price_monitor_ready"], false);
+    assert_eq!(body["price_monitor_ready"], true);
 
     let (status, _, body) = harness
         .call(
@@ -596,7 +596,15 @@ async fn ownership_is_enforced_on_every_automation_route() {
 #[tokio::test]
 async fn invalid_cron_returns_400_invalid_cron() {
     let harness = Harness::new().await;
-    for cron in ["* * * *", "60 * * * *", "*/0 * * * *", "1-5 * * * *"] {
+    for cron in [
+        "* * * *",
+        "60 * * * *",
+        "*/0 * * * *",
+        "5-1 * * * *",
+        "1-5/2 * * * *",
+        "0 0 * * L",
+        "L * * * *",
+    ] {
         let mut payload = harness.payload();
         payload["cron_expression"] = json!(cron);
         let (status, _, body) = harness
@@ -610,4 +618,41 @@ async fn invalid_cron_returns_400_invalid_cron() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "cron={cron}");
         assert_eq!(body["detail"]["code"], "invalid_cron", "cron={cron}");
     }
+}
+
+#[tokio::test]
+async fn weekday_range_and_month_end_schedules_save() {
+    let harness = Harness::new().await;
+    let timezone = roostbot_store::parse_timezone("America/New_York").expect("时区合法");
+
+    let mut weekdays = harness.payload();
+    weekdays["cron_expression"] = json!("0 7 * * 1-5");
+    let body = harness.create(weekdays).await;
+    assert_eq!(body["cron_expression"], "0 7 * * 1-5");
+    let local = next_run(&body).with_timezone(&timezone);
+    assert_eq!(local.hour(), 7);
+    assert_eq!(local.minute(), 0);
+    let dow = local.weekday().num_days_from_sunday();
+    assert!(
+        (1..=5).contains(&dow),
+        "工作日排班的下一次必须落在周一到周五，实际 {local}"
+    );
+
+    let mut month_end = harness.payload();
+    month_end["name"] = json!("月末");
+    month_end["cron_expression"] = json!("30 18 L * *");
+    let body = harness.create(month_end).await;
+    assert_eq!(body["cron_expression"], "30 18 L * *");
+    let local = next_run(&body).with_timezone(&timezone);
+    assert_eq!(local.hour(), 18);
+    assert_eq!(local.minute(), 30);
+    let tomorrow = local
+        .date_naive()
+        .checked_add_days(chrono::Days::new(1))
+        .expect("下一天存在");
+    assert_ne!(
+        tomorrow.month(),
+        local.month(),
+        "月末排班的下一次必须落在当月最后一天，实际 {local}"
+    );
 }

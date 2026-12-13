@@ -32,38 +32,17 @@ use roostbot_core::{BotId, RunId, ThreadId, WorkspaceId};
 use roostbot_protocol::item::ThreadSettings;
 use roostbot_protocol::{Thread, ThreadMetadata, ThreadOrigin, Workspace};
 use roostbot_store::{
-    ABANDONED_AFTER, Automation, ExecutionStatus, ThreadStrategy, TriggerType, WAIT_CAP, local_date,
+    ABANDONED_AFTER, Automation, AutomationStoreError, ExecutionStatus, ExecutionTrigger,
+    ThreadStrategy, TriggerType, WAIT_CAP, local_date,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::state::AppState;
 
-/// B 批（价格监控）是否已接上运行时。A 批固定为 false，响应里透给前端。
-pub const PRICE_MONITOR_READY: bool = false;
-
-/// 价格监控的运行时入口：**B 批在这里接管**。
-///
-/// A 批只保证调用点存在且不会误跑：价格自动化没有 `next_run_at`，调度器不会
-/// 认领；如果有人手动触发，执行记录结算成 `skipped`（`price_monitor_not_ready`），
-/// 明确说"还没启用"，而不是假装跑了一个价格评估。
-pub async fn execute_price_fire(
-    state: &AppState,
-    automation_id: Uuid,
-    execution_id: Uuid,
-) -> Result<FireOutcome, String> {
-    let store = state.stores.automations.clone();
-    store
-        .settle_skipped(
-            automation_id,
-            execution_id,
-            "price_monitor_not_ready",
-            Utc::now(),
-        )
-        .await
-        .map_err(|err| err.to_string())?;
-    Ok(FireOutcome::Skipped)
-}
+/// 价格监控运行时已接上：行情评估在 [`crate::price_monitor::tick`]，
+/// 手动触发与行情命中都走 [`execute_fire`] 起回合。响应里透给调用方。
+pub const PRICE_MONITOR_READY: bool = true;
 
 /// 一次 `automation_fire` 的结局。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +56,7 @@ pub enum FireOutcome {
     },
     /// 起回合失败；`disabled` = 这次失败触发了熔断。
     Failed { disabled: bool },
-    /// 未执行（停用、价格未启用、等待超时、被更早的 waiting 挤掉…）。
+    /// 未执行（停用、等待超时、被更早的 waiting 挤掉、调度触发却没有执行记录…）。
     Skipped,
     /// 自动化在排队期间被删除。
     Missing,
@@ -192,9 +171,22 @@ pub async fn execute_fire_with(
     else {
         return Ok(FireOutcome::Missing);
     };
-    // 正常链路一定带执行记录；没有记录时不能凭空起一个无人结算的回合。
-    let Some(execution_id) = execution_id else {
-        return Ok(FireOutcome::Skipped);
+    // 调度器与手动触发一定带执行记录。价格命中按设计以 `None` 调用：补一条
+    // scheduled 记录再起回合，这样成功 / 失败 / 等待都有行可结算。去重仍在
+    // `metadata.price_monitor`，不读这行。其它触发类型没有记录就不能凭空起回合。
+    let execution_id = match execution_id {
+        Some(id) => id,
+        None if automation.trigger_type == TriggerType::Price => {
+            match store
+                .open_execution(automation_id, ExecutionTrigger::Scheduled, Utc::now())
+                .await
+            {
+                Ok(execution) => execution.id,
+                Err(AutomationStoreError::NotFound(_)) => return Ok(FireOutcome::Missing),
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        None => return Ok(FireOutcome::Skipped),
     };
     let Some(execution) = store
         .get_execution(automation_id, execution_id)
@@ -205,11 +197,6 @@ pub async fn execute_fire_with(
     };
     if execution.status.is_terminal() {
         return Ok(FireOutcome::Skipped);
-    }
-
-    // ─── 价格自动化：B 批的运行时入口 ─────────────────────────────
-    if automation.trigger_type == TriggerType::Price {
-        return execute_price_fire(state, automation_id, execution_id).await;
     }
 
     let now = Utc::now();
@@ -1246,17 +1233,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn price_fire_is_skipped_and_never_creates_a_thread() {
+    async fn price_manual_fire_starts_a_turn() {
         let harness = Harness::new().await;
         let id = harness
             .create_automation(ThreadStrategy::New, TriggerType::Price, 3)
             .await;
         let executor = FakeExecutor::ok();
         let execution = harness.trigger(id).await;
-        let outcome = execute_fire_with(&executor, &harness.state, id, Some(execution), false)
+        // 手动触发的 job 带 manual=true：点「运行」就要起回合，不等行情条件。
+        let outcome = execute_fire_with(&executor, &harness.state, id, Some(execution), true)
             .await
             .expect("执行");
-        assert_eq!(outcome, FireOutcome::Skipped);
+        assert!(matches!(outcome, FireOutcome::Fired { .. }), "{outcome:?}");
+        assert_eq!(executor.seen().len(), 1, "手动运行必须起一个回合");
         let record = harness
             .state
             .stores
@@ -1265,12 +1254,60 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(record.status, ExecutionStatus::Skipped);
-        assert_eq!(
-            record.skip_reason.as_deref(),
-            Some("price_monitor_not_ready")
+        assert_eq!(record.status, ExecutionStatus::Completed);
+        assert!(record.skip_reason.is_none());
+        assert!(record.run_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn price_hit_without_execution_opens_one_and_starts_a_turn() {
+        let harness = Harness::new().await;
+        let id = harness
+            .create_automation(ThreadStrategy::New, TriggerType::Price, 3)
+            .await;
+        let executor = FakeExecutor::ok();
+        // 行情命中按设计调用 execute_fire(id, None, false)。
+        let outcome = execute_fire_with(&executor, &harness.state, id, None, false)
+            .await
+            .expect("执行");
+        assert!(matches!(outcome, FireOutcome::Fired { .. }), "{outcome:?}");
+        assert_eq!(executor.seen().len(), 1);
+        let executions = harness
+            .state
+            .stores
+            .automations
+            .list_executions(id, 10)
+            .await
+            .unwrap();
+        assert_eq!(executions.len(), 1, "命中必须补一条可结算的执行记录");
+        assert_eq!(executions[0].status, ExecutionStatus::Completed);
+        assert_eq!(executions[0].trigger_kind, ExecutionTrigger::Scheduled);
+        assert!(executions[0].skip_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_execution_on_a_scheduled_automation_still_skips() {
+        let harness = Harness::new().await;
+        let id = harness
+            .create_automation(ThreadStrategy::New, TriggerType::Cron, 3)
+            .await;
+        let executor = FakeExecutor::ok();
+        let outcome = execute_fire_with(&executor, &harness.state, id, None, false)
+            .await
+            .expect("执行");
+        assert_eq!(outcome, FireOutcome::Skipped);
+        assert!(
+            executor.seen().is_empty(),
+            "cron / once 没有执行记录时不能凭空起回合"
         );
-        assert!(executor.seen().is_empty());
+        let executions = harness
+            .state
+            .stores
+            .automations
+            .list_executions(id, 10)
+            .await
+            .unwrap();
+        assert!(executions.is_empty());
     }
 
     #[test]

@@ -52,6 +52,7 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0049 | 插件 URL 安装支持 forge tree URL（archive + subdir）（#312） | `agent/remote-312-mx3y6iw2` / #312 | 待合入 |
 | 0050 | 技能工具门控（S3，gated/switched tools）（#93） | `agent/remote-93-mx3yb9ub` | 待合入 |
 | 0055 | assistant 的 `reasoning_content` 只在带工具调用时随消息回放（#372） | `fix/reasoning-coalesce` / #372 | 待合入 |
+| 0056 | cron 接受范围与月末 `L`，价格命中补执行记录后起回合 | `cursor/fix-automation-cron-price-5a4b` | 待合入 |
 
 
 

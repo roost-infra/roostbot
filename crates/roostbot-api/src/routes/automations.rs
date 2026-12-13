@@ -8,8 +8,8 @@
 //! - 两个 list 是 `{automations,total}` / `{executions,has_more}`；
 //! - `next_run_at` **由服务端**按 `cron_expression + timezone` 计算，客户端传的
 //!   时间只在 `once` 上生效；
-//! - `trigger_type='price'` 落库并校验 `trigger_config` 结构，运行由 B 批接管
-//!   （响应里 `price_monitor_ready: false`）；`connector` 不做 → 400
+//! - `trigger_type='price'` 落库并校验 `trigger_config` 结构，运行时已接上
+//!   （响应里 `price_monitor_ready: true`）；`connector` 不做 → 400
 //!   `unsupported_trigger`；
 //! - `delivery_config.methods` 里非线程渠道 → 501 `delivery_unsupported`，
 //!   不假装发出去了。
@@ -606,7 +606,7 @@ fn automation_json(automation: &Automation, last_execution: Option<&AutomationEx
         "created_at": automation.created_at,
         "updated_at": automation.updated_at,
         "last_execution": last_execution.map(execution_json),
-        // B 批（价格监控）还没接运行时；前端不依赖，但别让调用方以为已启用。
+        // 价格监控运行时是否已接上。前端类型不读这个字段。
         "price_monitor_ready": crate::automations::PRICE_MONITOR_READY,
     })
 }
@@ -1026,7 +1026,7 @@ pub async fn trigger_automation(
             "automation_execution_id": execution.id,
             "status": execution.status.as_str(),
             "scheduled_at": execution.scheduled_for,
-            // price 的运行由 B 批接管；明确告诉调用方现在不会跑评估。
+            // 手动触发已经入队；价格自动化同样会起回合，不再因运行时未接而跳过。
             "price_monitor_ready": crate::automations::PRICE_MONITOR_READY,
         })),
     )
